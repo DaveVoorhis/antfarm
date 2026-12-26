@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const VALID_LIGHT_MODES = new Set(['auto', 'auto-red', 'on', 'red', 'off']);
-const VALID_GL_MODES = new Set(['auto', 'egl', 'swiftshader', 'default']);
+const VALID_GL_MODES = new Set(['auto', 'egl', 'vulkan', 'swiftshader', 'default']);
 const VALID_SHADOW_SIZES = new Set([0, 512, 1024, 2048]);
 
 const CORS_HEADERS = Object.freeze({
@@ -89,7 +89,8 @@ export function parseRtspConfig(argv = process.argv.slice(2), env = process.env)
   let ffmpegBin = String(env.ANTFARM_FFMPEG_BIN || 'ffmpeg').trim();
 
   const rawEnvGl = String(env.ANTFARM_RTSP_GL || 'auto').toLowerCase();
-  let gl = VALID_GL_MODES.has(rawEnvGl) ? rawEnvGl : 'auto';
+  const normalizedEnvGl = rawEnvGl === 'gles-egl' ? 'egl' : rawEnvGl;
+  let gl = VALID_GL_MODES.has(normalizedEnvGl) ? normalizedEnvGl : 'auto';
 
   let outputFile = '';
   let durationSec = 0;
@@ -148,7 +149,8 @@ export function parseRtspConfig(argv = process.argv.slice(2), env = process.env)
       ffmpegBin = String(argv[++i]).trim();
     } else if (arg === '--gl' && next !== undefined) {
       const candidate = String(argv[++i]).toLowerCase();
-      if (VALID_GL_MODES.has(candidate)) gl = candidate;
+      const normalized = candidate === 'gles-egl' ? 'egl' : candidate;
+      if (VALID_GL_MODES.has(normalized)) gl = normalized;
     } else if (arg === '--output-file' && next !== undefined) {
       outputFile = String(argv[++i]).trim();
     } else if (arg === '--duration' && next !== undefined) {
@@ -292,13 +294,33 @@ export function buildChromeArgs(config, profileDir, glMode, pageUrl, options = {
     args.push('--no-sandbox');
   }
 
-  if (glMode === 'swiftshader') {
+  if (platform === 'linux' && glMode === 'egl') {
+    args.push(
+      '--ozone-platform=headless',
+      '--ignore-gpu-blocklist',
+      '--disable-software-rasterizer',
+      '--use-gl=angle',
+      '--use-angle=gles-egl',
+      '--enable-webgl'
+    );
+  } else if (platform === 'linux' && glMode === 'vulkan') {
+    args.push(
+      '--ozone-platform=headless',
+      '--ignore-gpu-blocklist',
+      '--disable-software-rasterizer',
+      '--use-gl=angle',
+      '--use-angle=vulkan',
+      '--enable-features=Vulkan',
+      '--enable-webgl'
+    );
+  } else if (glMode === 'swiftshader') {
+    if (platform === 'linux') {
+      args.push('--ozone-platform=headless');
+    }
     args.push('--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader');
     if (platform === 'linux') {
       args.push('--enable-webgl');
     }
-  } else if (platform === 'linux' && glMode === 'egl') {
-    args.push('--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=gles', '--enable-webgl');
   } else if (platform === 'darwin' && (glMode === 'auto' || glMode === 'default')) {
     args.push('--ignore-gpu-blocklist');
   } else if (glMode !== 'default') {
@@ -495,7 +517,6 @@ export function createRtspStreamer(config, options = {}) {
   let chromeBackoffMs = 2000;
   let activeGlMode =
     config.gl === 'auto' ? (platform === 'linux' ? 'egl' : 'auto') : config.gl;
-  let usedSwiftshaderFallback = false;
   let activeShadowSize = config.shadowSize;
   let activeSamples = config.samples;
   let chromeSpawnStartedAt = 0;
@@ -506,20 +527,28 @@ export function createRtspStreamer(config, options = {}) {
     return null;
   }
 
-  function triggerSwiftshaderFallback(reason) {
+  function advanceLinuxGlFallback(reason) {
     if (stopping || !spawnBrowser) return false;
-    if (platform !== 'linux' || config.gl !== 'auto' || activeGlMode !== 'egl' || usedSwiftshaderFallback) {
+    if (platform !== 'linux' || config.gl !== 'auto') {
       return false;
     }
-    usedSwiftshaderFallback = true;
-    activeGlMode = 'swiftshader';
-    if (!config.shadowSizeExplicit) activeShadowSize = 512;
-    if (!config.samplesExplicit) activeSamples = 0;
-    logger.warn(
-      `[rtsp] Hardware EGL WebGL unavailable (${reason}); falling back to SwiftShader (shadowSize=${activeShadowSize}, samples=${activeSamples}).`
-    );
-    restartChromeNow();
-    return true;
+    if (activeGlMode === 'egl') {
+      activeGlMode = 'vulkan';
+      logger.warn(`[rtsp] Hardware gles-egl WebGL unavailable (${reason}); trying vulkan backend.`);
+      restartChromeNow();
+      return true;
+    }
+    if (activeGlMode === 'vulkan') {
+      activeGlMode = 'swiftshader';
+      if (!config.shadowSizeExplicit) activeShadowSize = 512;
+      if (!config.samplesExplicit) activeSamples = 0;
+      logger.warn(
+        `[rtsp] Hardware vulkan WebGL unavailable (${reason}); falling back to SwiftShader (shadowSize=${activeShadowSize}, samples=${activeSamples}).`
+      );
+      restartChromeNow();
+      return true;
+    }
+    return false;
   }
 
   function handleFrameAccepted(buf) {
@@ -672,7 +701,7 @@ export function createRtspStreamer(config, options = {}) {
     firstFrameTimer = setTimeout(() => {
       firstFrameTimer = null;
       if (stopping || chromeProc !== proc || framesSinceChromeSpawn > 0) return;
-      if (!triggerSwiftshaderFallback(`no frame within ${Math.round(firstFrameTimeoutMs / 1000)}s`)) {
+      if (!advanceLinuxGlFallback(`no frame within ${Math.round(firstFrameTimeoutMs / 1000)}s`)) {
         logger.warn(`[rtsp] No frames received within ${Math.round(firstFrameTimeoutMs / 1000)}s; restarting Chromium.`);
         restartChromeNow();
       }
@@ -698,7 +727,7 @@ export function createRtspStreamer(config, options = {}) {
       cleanupProfileDir(profileDir);
       if (stopping || restartingChrome) return;
       logger.warn(`[rtsp] Chromium exited (code=${code}, signal=${signal})`);
-      if (framesSinceChromeSpawn === 0 && triggerSwiftshaderFallback(`exited with code ${code}`)) {
+      if (framesSinceChromeSpawn === 0 && advanceLinuxGlFallback(`exited with code ${code}`)) {
         return;
       }
       if (Date.now() - chromeSpawnStartedAt > 60000) chromeBackoffMs = 2000;
@@ -769,6 +798,14 @@ export function createRtspStreamer(config, options = {}) {
           );
           writeCorsHead(res, 204);
           res.end();
+          if (
+            platform === 'linux' &&
+            config.gl === 'auto' &&
+            (activeGlMode === 'egl' || activeGlMode === 'vulkan') &&
+            /swiftshader|llvmpipe|softpipe/i.test(String(readyInfo.renderer || ''))
+          ) {
+            advanceLinuxGlFallback(`software renderer reported: ${readyInfo.renderer}`);
+          }
         } catch {
           writeCorsHead(res, 400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Invalid JSON payload' }));
@@ -784,7 +821,7 @@ export function createRtspStreamer(config, options = {}) {
           logger.warn(`[rtsp] Browser reported error: ${msg}`);
           writeCorsHead(res, 204);
           res.end();
-          triggerSwiftshaderFallback(msg);
+          advanceLinuxGlFallback(msg);
         } catch {
           writeCorsHead(res, 400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Invalid JSON payload' }));

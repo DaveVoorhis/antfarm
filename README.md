@@ -148,7 +148,7 @@ CAMERAS:
 | `ANTFARM_RTSP_LIGHT` | `--light` | `auto` | Lighting mode: `auto`, `auto-red` (red at night), `on`, `red`, `off` |
 | `ANTFARM_RTSP_SHADOW_SIZE` | `--shadow-size` | `1024` | Shadow map size (`0`, `512`, `1024`, `2048`) |
 | `ANTFARM_RTSP_SAMPLES` | `--samples` | `2` | WebGL2 MSAA samples (`0`–`4`) |
-| `ANTFARM_RTSP_GL` | `--gl` | `auto` | GL backend (`auto`, `egl`, `swiftshader`, `default`) |
+| `ANTFARM_RTSP_GL` | `--gl` | `auto` | GL backend (`auto`, `egl`, `vulkan`, `swiftshader`, `default`) |
 | `ANTFARM_CHROME_BIN` | `--chrome` | *(auto-detect)* | Path to Chromium/Chrome executable |
 | `ANTFARM_FFMPEG_BIN` | `--ffmpeg` | `ffmpeg` | Path to `ffmpeg` executable |
 | `ANTFARM_RTSP_ZOOM` | `--zoom` | `1` | Initial camera zoom (`1`–`6`) |

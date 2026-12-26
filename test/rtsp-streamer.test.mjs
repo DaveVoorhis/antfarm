@@ -107,6 +107,11 @@ test('parseRtspConfig parses defaults, env vars, CLI overrides, clamping, and ev
   assert.equal(fromCli.tiltY, -11);
   assert.equal(fromCli.outputFile, '/tmp/test.ts');
   assert.equal(fromCli.durationSec, 5);
+
+  const glesAlias = parseRtspConfig(['--gl', 'gles-egl'], {});
+  assert.equal(glesAlias.gl, 'egl');
+  const vulkanMode = parseRtspConfig([], { ANTFARM_RTSP_GL: 'vulkan' });
+  assert.equal(vulkanMode.gl, 'vulkan');
 });
 
 test('computeBufsize doubles k and M bitrates cleanly', () => {
@@ -153,15 +158,28 @@ test('buildChromeArgs handles Linux egl/swiftshader, root --no-sandbox, and macO
     isRoot: false,
   });
   assert.ok(linuxEgl.includes('--headless=new'));
-  assert.ok(linuxEgl.includes('--use-angle=gles'));
+  assert.ok(linuxEgl.includes('--ozone-platform=headless'));
+  assert.ok(linuxEgl.includes('--disable-software-rasterizer'));
+  assert.ok(linuxEgl.includes('--use-angle=gles-egl'));
   assert.ok(linuxEgl.includes('--enable-webgl'));
   assert.ok(!linuxEgl.includes('--no-sandbox'));
   assert.equal(linuxEgl[linuxEgl.length - 1], 'http://127.0.0.1:3000/?camera=1');
+
+  const linuxVulkan = buildChromeArgs(cfg, '/tmp/prof', 'vulkan', 'http://127.0.0.1:3000/?camera=1', {
+    platform: 'linux',
+    isRoot: false,
+  });
+  assert.ok(linuxVulkan.includes('--ozone-platform=headless'));
+  assert.ok(linuxVulkan.includes('--disable-software-rasterizer'));
+  assert.ok(linuxVulkan.includes('--use-angle=vulkan'));
+  assert.ok(linuxVulkan.includes('--enable-features=Vulkan'));
+  assert.ok(linuxVulkan.includes('--enable-webgl'));
 
   const linuxRootSwift = buildChromeArgs(cfg, '/tmp/prof', 'swiftshader', 'http://127.0.0.1:3000/?camera=1', {
     platform: 'linux',
     isRoot: true,
   });
+  assert.ok(linuxRootSwift.includes('--ozone-platform=headless'));
   assert.ok(linuxRootSwift.includes('--no-sandbox'));
   assert.ok(linuxRootSwift.includes('--use-angle=swiftshader'));
   assert.ok(linuxRootSwift.includes('--enable-unsafe-swiftshader'));
@@ -171,7 +189,7 @@ test('buildChromeArgs handles Linux egl/swiftshader, root --no-sandbox, and macO
     isRoot: false,
   });
   assert.ok(macAuto.includes('--ignore-gpu-blocklist'));
-  assert.ok(!macAuto.includes('--use-angle=gles'));
+  assert.ok(!macAuto.includes('--use-angle=gles-egl'));
 });
 
 test('buildFfmpegArgs builds single RTSP, dual RTSP, and file output pipelines', () => {
