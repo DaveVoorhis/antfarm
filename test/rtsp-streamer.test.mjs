@@ -182,7 +182,7 @@ test('buildFfmpegArgs builds single RTSP, dual RTSP, and file output pipelines',
   assert.ok(singleArgs.includes('-bf') && singleArgs[singleArgs.indexOf('-bf') + 1] === '0');
   assert.ok(singleArgs.includes('-g') && singleArgs[singleArgs.indexOf('-g') + 1] === '20');
   assert.ok(singleArgs.includes('repeat-headers=1'));
-  assert.deepEqual(singleArgs.slice(-5), ['-f', 'rtsp', '-rtsp_transport', 'tcp', 'rtsp://127.0.0.1:8554/antfarm']);
+  assert.deepEqual(singleArgs.slice(-7), ['-pkt_size', '1400', '-f', 'rtsp', '-rtsp_transport', 'tcp', 'rtsp://127.0.0.1:8554/antfarm']);
 
   const dualCfg = parseRtspConfig(['--sub-rtsp-url', 'rtsp://127.0.0.1:8554/antfarm_sub'], {});
   const dualArgs = buildFfmpegArgs(dualCfg);
@@ -190,6 +190,8 @@ test('buildFfmpegArgs builds single RTSP, dual RTSP, and file output pipelines',
   const filterIdx = dualArgs.indexOf('-filter_complex');
   assert.match(dualArgs[filterIdx + 1], /vflip,split=2/);
   assert.match(dualArgs[filterIdx + 1], /scale=640:420:flags=bilinear/);
+  assert.ok(dualArgs.includes('-pkt_size') && dualArgs[dualArgs.indexOf('-pkt_size') + 1] === '1400');
+  assert.deepEqual(dualArgs.slice(-7), ['-pkt_size', '1400', '-f', 'rtsp', '-rtsp_transport', 'tcp', 'rtsp://127.0.0.1:8554/antfarm_sub']);
   assert.ok(dualArgs.includes('rtsp://127.0.0.1:8554/antfarm'));
   assert.ok(dualArgs.includes('rtsp://127.0.0.1:8554/antfarm_sub'));
 

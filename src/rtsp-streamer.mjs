@@ -351,17 +351,17 @@ export function buildFfmpegArgs(config) {
       '-filter_complex', filter,
       '-map', '[main_out]',
       ...buildEncodeArgs(config, gopFrames, config.maxrate),
-      '-f', 'rtsp', '-rtsp_transport', 'tcp', config.rtspUrl,
+      '-pkt_size', '1400', '-f', 'rtsp', '-rtsp_transport', 'tcp', config.rtspUrl,
       '-map', '[sub_out]',
       ...buildEncodeArgs(config, gopFrames, config.subMaxrate),
-      '-f', 'rtsp', '-rtsp_transport', 'tcp', config.subRtspUrl
+      '-pkt_size', '1400', '-f', 'rtsp', '-rtsp_transport', 'tcp', config.subRtspUrl
     );
   } else {
     args.push('-vf', 'vflip,format=yuv420p', ...buildEncodeArgs(config, gopFrames, config.maxrate));
     if (config.outputFile) {
       args.push(config.outputFile);
     } else {
-      args.push('-f', 'rtsp', '-rtsp_transport', 'tcp', config.rtspUrl);
+      args.push('-pkt_size', '1400', '-f', 'rtsp', '-rtsp_transport', 'tcp', config.rtspUrl);
     }
   }
   return args;
@@ -411,8 +411,24 @@ async function waitForAntfarmHealth(antfarmUrl, isStopping, timeoutMs = 60000) {
   return false;
 }
 
-async function stopChildProcess(proc, { closeStdin = false, timeoutMs = 3000 } = {}) {
+async function stopChildProcess(proc, { closeStdin = false, killGroup = false, timeoutMs = 3000 } = {}) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  const signalProc = (sig) => {
+    if (killGroup && process.platform !== 'win32' && proc.pid) {
+      try {
+        process.kill(-proc.pid, sig);
+        return;
+      } catch {
+        // fall back to direct child kill
+      }
+    }
+    try {
+      proc.kill(sig);
+    } catch {
+      // ignore
+    }
+  };
+
   await new Promise((resolve) => {
     let done = false;
     const finish = () => {
@@ -431,20 +447,12 @@ async function stopChildProcess(proc, { closeStdin = false, timeoutMs = 3000 } =
         // ignore
       }
     } else {
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      signalProc('SIGTERM');
     }
 
     const killTimer = setTimeout(() => {
       if (proc.exitCode === null && proc.signalCode === null) {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
+        signalProc('SIGKILL');
       }
       setTimeout(finish, 300);
     }, timeoutMs);
@@ -454,7 +462,7 @@ async function stopChildProcess(proc, { closeStdin = false, timeoutMs = 3000 } =
 export function createRtspStreamer(config, options = {}) {
   const platform = options.platform ?? process.platform;
   const spawnBrowser = options.spawnBrowser !== false;
-  const firstFrameTimeoutMs = options.firstFrameTimeoutMs ?? 15000;
+  const firstFrameTimeoutMs = options.firstFrameTimeoutMs ?? 45000;
   const frameStallTimeoutMs = options.frameStallTimeoutMs ?? 30000;
   const expectedFrameBytes = config.width * config.height * 4;
   const token = crypto.randomBytes(16).toString('hex');
@@ -463,8 +471,10 @@ export function createRtspStreamer(config, options = {}) {
   let server = null;
   let ingestUrl = '';
   let port = 0;
-  let profileDir = '';
+  let activeProfileDir = '';
+  const createdProfileDirs = new Set();
   let chromeProc = null;
+  let restartingChrome = false;
   let ffmpegProc = null;
   let latestFrame = null;
   let lastFrameWallMs = 0;
@@ -615,15 +625,21 @@ export function createRtspStreamer(config, options = {}) {
     runPaceTick();
   }
 
+  async function cleanupProfileDir(dir) {
+    if (!dir) return;
+    createdProfileDirs.delete(dir);
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+
   async function spawnChrome() {
-    if (stopping || !spawnBrowser) return;
+    if (stopping || !spawnBrowser || chromeProc) return;
     const chromeBin = findChromeBinary(config.chromeBin, platform);
     if (!chromeBin) {
       throw new Error('Could not locate Chromium/Chrome binary. Install chromium or pass --chrome /path/to/binary.');
     }
-    if (!profileDir) {
-      profileDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'antfarm-rtsp-chrome-'));
-    }
+    const profileDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'antfarm-rtsp-chrome-'));
+    createdProfileDirs.add(profileDir);
+    activeProfileDir = profileDir;
 
     const pageUrl = buildCameraPageUrl(config, ingestUrl, token, {
       shadowSize: activeShadowSize,
@@ -636,6 +652,7 @@ export function createRtspStreamer(config, options = {}) {
     chromeSpawnStartedAt = Date.now();
 
     const proc = spawn(chromeBin, args, {
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     chromeProc = proc;
@@ -663,14 +680,23 @@ export function createRtspStreamer(config, options = {}) {
 
     proc.once('error', (err) => {
       logger.error(`[rtsp] Failed to spawn Chromium: ${err.message}`);
-      if (chromeProc === proc) chromeProc = null;
-      scheduleChromeRestart();
+      if (chromeProc !== proc) return;
+      chromeProc = null;
+      if (activeProfileDir === profileDir) activeProfileDir = '';
+      cleanupProfileDir(profileDir);
+      if (!restartingChrome) scheduleChromeRestart();
     });
 
     proc.once('close', (code, signal) => {
-      if (chromeProc === proc) chromeProc = null;
+      if (chromeProc !== proc) {
+        cleanupProfileDir(profileDir);
+        return;
+      }
+      chromeProc = null;
+      if (activeProfileDir === profileDir) activeProfileDir = '';
       firstFrameTimer = clearTimer(firstFrameTimer);
-      if (stopping) return;
+      cleanupProfileDir(profileDir);
+      if (stopping || restartingChrome) return;
       logger.warn(`[rtsp] Chromium exited (code=${code}, signal=${signal})`);
       if (framesSinceChromeSpawn === 0 && triggerSwiftshaderFallback(`exited with code ${code}`)) {
         return;
@@ -681,13 +707,13 @@ export function createRtspStreamer(config, options = {}) {
   }
 
   function scheduleChromeRestart() {
-    if (stopping || !spawnBrowser || chromeRestartTimer) return;
+    if (stopping || !spawnBrowser || chromeRestartTimer || restartingChrome) return;
     const delay = chromeBackoffMs;
     chromeBackoffMs = Math.min(15000, chromeBackoffMs * 2);
     logger.warn(`[rtsp] Restarting Chromium in ${delay}ms...`);
     chromeRestartTimer = setTimeout(() => {
       chromeRestartTimer = null;
-      if (!stopping) {
+      if (!stopping && !chromeProc && !restartingChrome) {
         spawnChrome().catch((err) => {
           logger.error(`[rtsp] Chromium restart error: ${err.message}`);
           scheduleChromeRestart();
@@ -697,16 +723,22 @@ export function createRtspStreamer(config, options = {}) {
   }
 
   function restartChromeNow() {
-    if (stopping || !spawnBrowser) return;
+    if (stopping || !spawnBrowser || restartingChrome) return;
+    restartingChrome = true;
     const oldProc = chromeProc;
+    const oldProfileDir = activeProfileDir;
     chromeProc = null;
+    activeProfileDir = '';
     firstFrameTimer = clearTimer(firstFrameTimer);
     chromeRestartTimer = clearTimer(chromeRestartTimer);
-    stopChildProcess(oldProc, { timeoutMs: 2000 })
+    stopChildProcess(oldProc, { closeStdin: false, killGroup: true, timeoutMs: 2000 })
+      .then(() => cleanupProfileDir(oldProfileDir))
       .then(() => {
+        restartingChrome = false;
         if (!stopping) return spawnChrome();
       })
       .catch((err) => {
+        restartingChrome = false;
         logger.error(`[rtsp] Chromium restart failed: ${err.message}`);
         scheduleChromeRestart();
       });
@@ -866,7 +898,7 @@ export function createRtspStreamer(config, options = {}) {
 
     await Promise.all([
       stopChildProcess(ff, { closeStdin: true, timeoutMs: 3000 }),
-      stopChildProcess(ch, { closeStdin: false, timeoutMs: 3000 }),
+      stopChildProcess(ch, { closeStdin: false, killGroup: true, timeoutMs: 3000 }),
     ]);
 
     if (server) {
@@ -874,10 +906,9 @@ export function createRtspStreamer(config, options = {}) {
       server = null;
     }
 
-    if (profileDir) {
-      await fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
-      profileDir = '';
-    }
+    const dirsToClean = Array.from(createdProfileDirs);
+    activeProfileDir = '';
+    await Promise.all(dirsToClean.map((dir) => cleanupProfileDir(dir)));
 
     logger.log(`[rtsp] Stopped cleanly (framesReceived=${framesReceived}, framesWritten=${framesWritten}).`);
   }

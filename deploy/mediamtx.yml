@@ -9,6 +9,7 @@ rtmp: no
 hls: no
 webrtc: no
 srt: no
+moq: no
 
 rtsp: yes
 rtspTransports: [tcp, udp]
