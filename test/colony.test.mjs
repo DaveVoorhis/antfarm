@@ -1,0 +1,3053 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { BROOD_STAGE, CASTE, FOOD_TYPE, ANT_STATE, CARRY, SOIL } from '../src/config.mjs';
+import { Mulberry32 } from '../src/sim/prng.mjs';
+import { World } from '../src/sim/world.mjs';
+import { Colony } from '../src/sim/colony.mjs';
+import { SimulationEngine } from '../src/sim/engine.mjs';
+import { BIO, DAY_SEC, thermalScale } from '../src/sim/biology.mjs';
+import { getFoodDimensionsMM, getFoodMassScale, getFoodVisualVariant, FOOD_REST_OFFSET_MM } from '../public/js/food-visuals.js';
+
+function makeStarter(seed = 12345) {
+  const rng = new Mulberry32(seed);
+  const world = new World();
+  world.generateInitialTerrain(rng);
+  const colony = new Colony();
+  colony.initStarterColony(world, rng, 1_700_000_000_000);
+  return { rng, world, colony };
+}
+
+test('Starter colony places queen and 14 workers on top of virgin unbroken soil', () => {
+  const { world, colony } = makeStarter(1010);
+  const summary = colony.getSummary(world);
+  assert.equal(summary.queenAlive, true);
+  assert.equal(summary.workers, 14);
+  assert.equal(colony.brood.length, 0);
+  assert.equal(colony.food.length, 0);
+  assert.equal(world.chambers.length, 0);
+  assert.equal(world.getSubterraneanOpenCells(), 0);
+
+  for (const ant of colony.ants) {
+    const surf = world.getSurfaceYMM(ant.x);
+    assert.ok(Math.abs(ant.y - (surf - 0.8)) < 0.2, `ant ${ant.id} should start on top surface`);
+  }
+});
+
+test('Founding workers break ground, dig shaft from scratch, carve royal chamber, and shelter the queen', () => {
+  const { rng, world, colony } = makeStarter(2025);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  let queenWentUnderground = false;
+
+  // Step up to 6000 ticks at 0.25s = ~25 minutes of realistic 3-digger-capped founding excavation
+  for (let i = 0; i < 6000; i++) {
+    colony.step(world, 0.25, rng, env, 1_700_000_000_000 + i * 250);
+    const queen = colony.getQueen();
+    if (queen && queen.y > world.getNaturalSurfaceYMM(queen.x) + 12) {
+      queenWentUnderground = true;
+    }
+    if (world.chambers.length >= 1 && queenWentUnderground) break;
+  }
+
+  assert.ok(colony.stats.pelletsExcavated > 150, `expected substantial founding excavation, got ${colony.stats.pelletsExcavated}`);
+  assert.ok(world.getSubterraneanOpenCells() > 800, `expected carved shaft & chamber space, got ${world.getSubterraneanOpenCells()}`);
+  assert.ok(world.chambers.length >= 1, 'workers should finish excavating at least their founding royal chamber');
+  assert.ok(queenWentUnderground, 'queen should descend underground into the newly dug burrow for shelter');
+});
+
+test('Unfed colony realistically starves over days, queen outlives workers, and corpses appear', () => {
+  const { rng, world, colony } = makeStarter(777);
+  colony.food = [];
+  world.moisture.fill(0.75);
+  const env = { light: 0.7, phase: 'day', tempC: 21.5 };
+
+  const initialWorkers = colony.getSummary(world).workers;
+  assert.equal(initialWorkers, 14);
+
+  // Day 1: everyone is still alive
+  for (let i = 0; i < 24; i++) {
+    colony.step(world, 3600, rng, env, 1_700_000_000_000 + i * 3600_000);
+  }
+  assert.equal(colony.getSummary(world).queenAlive, true);
+  assert.ok(colony.getSummary(world).workers >= initialWorkers - 2);
+
+  // Advance to Day 16 — keep hydration high so pure starvation (not surface dehydration during 1h steps) drives deaths
+  let queenAliveAfterHalfWorkersDied = false;
+  for (let h = 24; h < 16 * 24; h++) {
+    for (const a of colony.ants) a.hydration = 0.9;
+    colony.step(world, 1800, rng, env, 1_700_000_000_000 + h * 3600_000);
+    for (const a of colony.ants) a.hydration = 0.9;
+    colony.step(world, 1800, rng, env, 1_700_000_000_000 + h * 3600_000 + 1800_000);
+    const s = colony.getSummary(world);
+    if (s.workers < initialWorkers * 0.5 && s.queenAlive) {
+      queenAliveAfterHalfWorkersDied = true;
+    }
+  }
+  const day16 = colony.getSummary(world);
+  assert.ok(day16.stats.starvationDeaths >= 6, `expected starvation deaths, got ${day16.stats.starvationDeaths}`);
+  assert.ok(queenAliveAfterHalfWorkersDied, 'queen should outlive majority of workers via higher reserves & priority feeding');
+
+  // Advance past Day 70 — completely unfed colony goes extinct
+  for (let h = 16 * 24; h < 75 * 24; h++) {
+    for (const a of colony.ants) a.hydration = 0.9;
+    colony.step(world, 3600, rng, env, 1_700_000_000_000 + h * 3600_000);
+    if (colony.ants.length === 0) break;
+  }
+  assert.equal(colony.getSummary(world).extinct, true, 'completely unfed colony should eventually die out');
+});
+
+test('Well-fed colony in excavated royal chamber lays eggs and matures brood into callow workers', () => {
+  const { rng, world, colony } = makeStarter(555);
+  // Carve an established royal chamber and move queen & starter brood inside
+  const royal = world.carveChamber('royal', 160, 114, 15, 6.2, false);
+  world.shaftNodes.push({ id: `node_${royal.id}`, x: royal.x, y: royal.y, parentId: 'surface_entry' });
+  world.moisture.fill(0.72);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+
+  const queen = colony.getQueen();
+  queen.x = royal.x;
+  queen.y = royal.floorY - 2.2;
+  colony.brood.push({
+    id: 1,
+    stage: BROOD_STAGE.PUPA,
+    x: royal.x + 5,
+    y: royal.floorY - 1.5,
+    progress: 0.5,
+    nutrition: 1.0,
+    drySec: 0,
+    carriedBy: null,
+  });
+
+  for (const a of colony.ants) {
+    a.energy = 0.95;
+    a.cropCarbs = 0.8;
+    a.cropProtein = 0.8;
+    a.hydration = 0.95;
+  }
+  const initialHatched = colony.stats.totalWorkersHatched;
+  const initialEggs = colony.stats.totalEggsLaid;
+
+  for (let step = 0; step < 12 * 24; step++) {
+    if (step % 12 === 0) {
+      colony.addFood(world, FOOD_TYPE.SEEDS, 125, rng);
+      colony.addFood(world, FOOD_TYPE.PROTEIN, 195, rng);
+      for (const a of colony.ants) {
+        a.energy = Math.max(a.energy, 0.82);
+        a.cropProtein = Math.max(a.cropProtein, 0.55);
+        a.hydration = Math.max(a.hydration, 0.85);
+      }
+    }
+    colony.step(world, 3600, rng, env);
+  }
+
+  assert.ok(colony.stats.totalWorkersHatched > initialHatched, 'pupae should mature into new workers');
+  assert.ok(colony.stats.totalEggsLaid > initialEggs, 'well-fed sheltered queen should lay new eggs');
+});
+
+test('Foragers harvest dropped food and lay trail pheromones back toward founding spot', () => {
+  const { rng, world, colony } = makeStarter(888);
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const dropX = world.entranceX + 18;
+  colony.addFood(world, FOOD_TYPE.SEEDS, dropX, rng);
+
+  const forager = colony.ants.find((a) => a.caste === CASTE.WORKER && a.state === ANT_STATE.FORAGE);
+  assert.ok(forager);
+  forager.x = dropX - 1;
+  forager.y = world.getSurfaceYMM(dropX - 1) - 0.8;
+  forager.stateTimer = 20;
+
+  for (let i = 0; i < 400; i++) {
+    colony.step(world, 0.25, rng, env);
+  }
+
+  let maxTrail = 0;
+  for (let i = 0; i < world.pheromoneTrail.length; i++) {
+    if (world.pheromoneTrail[i] > maxTrail) maxTrail = world.pheromoneTrail[i];
+  }
+  assert.ok(maxTrail > 0.05, `expected trail pheromone to be laid by returning forager, max=${maxTrail}`);
+});
+
+test('Necrophoresis picks up aged corpses and moves them toward surface midden', () => {
+  const { rng, world, colony } = makeStarter(321);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+
+  const cx = world.entranceX + 24;
+  const cy = world.getSurfaceYMM(cx) - 0.6;
+  colony.corpses.push({
+    id: 999,
+    caste: CASTE.WORKER,
+    x: cx,
+    y: cy,
+    angle: 0,
+    deadSec: BIO.NECROMONE_ONSET_SEC + 60,
+    onMidden: false,
+    carriedBy: null,
+  });
+
+  const undertaker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  undertaker.x = cx - 1;
+  undertaker.y = cy;
+  undertaker.state = ANT_STATE.NECROPHORESIS;
+  undertaker.carrying = 0;
+  undertaker.stateTimer = 60;
+
+  for (let i = 0; i < 200; i++) {
+    colony.step(world, 0.25, rng, env);
+  }
+  const corpse = colony.corpses.find((c) => c.id === 999);
+  assert.ok(corpse, 'corpse should still exist');
+  assert.ok(corpse.onMidden || corpse.carriedBy === undertaker.id || Math.abs(corpse.x - cx) > 5, 'corpse should be picked up and moved toward midden');
+});
+
+function angleDiffRad(a, b) {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+test('Articulated head, thorax, and gaster respect joint limits, flex smoothly without spinning, and never pierce solid soil', () => {
+  const { rng, world, colony } = makeStarter(4040);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  let maxNeckFlex = 0;
+  let maxWaistFlex = 0;
+  let queenTurnTotal = 0;
+  let spinViolations = 0;
+  let centerViolations = 0;
+  let headViolations = 0;
+  let gasterViolations = 0;
+  let instantReversals = 0;
+  let sawPivotTurn = false;
+  const prevAngles = new Map(colony.ants.map((a) => [a.id, a.angle]));
+  const prevSurfacePos = new Map();
+  const prevSurfaceVx = new Map();
+  const lastLargeTurnTime = new Map();
+  const workerUndergroundTurn = new Map();
+
+  for (let i = 0; i < 2400; i++) {
+    const simSec = i * 0.25;
+    colony.step(world, 0.25, rng, env, 1_700_000_000_000 + i * 250);
+    for (const ant of colony.ants) {
+      // Every angle must stay wrapped cleanly within [-PI, PI] (zero wind-up)
+      assert.ok(Math.abs(ant.angle) <= Math.PI + 0.01, `angle out of range: ${ant.angle}`);
+      assert.ok(Math.abs(ant.headAngle) <= Math.PI + 0.01, `headAngle out of range: ${ant.headAngle}`);
+      assert.ok(Math.abs(ant.gasterAngle) <= Math.PI + 0.01, `gasterAngle out of range: ${ant.gasterAngle}`);
+
+      if (ant.turnProgress > 0 && ant.turnProgress < 1) {
+        sawPivotTurn = true;
+      }
+
+      const prevA = prevAngles.get(ant.id);
+      const isUnderground = ant.y > world.getSurfaceYMM(ant.x) + 1.5;
+      if (!isUnderground) {
+        const prevPos = prevSurfacePos.get(ant.id);
+        if (prevPos !== undefined) {
+          const vx = (ant.x - prevPos.x) / 0.25;
+          const prevVx = prevSurfaceVx.get(ant.id);
+          if (prevVx !== undefined && ((prevVx > 2.0 && vx < -2.0) || (prevVx < -2.0 && vx > 2.0))) {
+            instantReversals++;
+          }
+          prevSurfaceVx.set(ant.id, vx);
+        }
+        prevSurfacePos.set(ant.id, { x: ant.x, y: ant.y });
+      } else {
+        prevSurfacePos.delete(ant.id);
+        prevSurfaceVx.delete(ant.id);
+      }
+
+      if (prevA !== undefined) {
+        const dA = Math.abs(angleDiffRad(prevA, ant.angle));
+        if (isUnderground && dA > 1.2) {
+          const lastT = lastLargeTurnTime.get(ant.id);
+          if (lastT !== undefined && simSec - lastT < 1.0) {
+            spinViolations++;
+          }
+          lastLargeTurnTime.set(ant.id, simSec);
+        }
+        if (isUnderground) {
+          if (ant.caste === CASTE.QUEEN) queenTurnTotal += dA;
+          else workerUndergroundTurn.set(ant.id, (workerUndergroundTurn.get(ant.id) || 0) + dA);
+        }
+      }
+      prevAngles.set(ant.id, ant.angle);
+
+      if (i % 10 === 0) {
+        const neckFlex = Math.abs(angleDiffRad(ant.angle, ant.headAngle));
+        const waistFlex = Math.abs(angleDiffRad(ant.angle, ant.gasterAngle));
+        if (neckFlex > maxNeckFlex) maxNeckFlex = neckFlex;
+        if (waistFlex > maxWaistFlex) maxWaistFlex = waistFlex;
+
+        assert.ok(neckFlex <= 0.65, `neck flex exceeded limit: ${neckFlex}`);
+        assert.ok(waistFlex <= 0.80, `waist flex exceeded limit: ${waistFlex}`);
+
+        const pts = colony.getAntSegmentPoints(ant);
+        if (world.isSolidMM(ant.x, ant.y)) centerViolations++;
+        if (world.isSolidMM(pts.headX, pts.headY)) headViolations++;
+        if (world.isSolidMM(pts.gasterX, pts.gasterY)) gasterViolations++;
+      }
+    }
+  }
+
+  let maxWorkerTurnTotal = 0;
+  for (const t of workerUndergroundTurn.values()) {
+    if (t > maxWorkerTurnTotal) maxWorkerTurnTotal = t;
+  }
+
+  assert.equal(instantReversals, 0, `expected 0 instantaneous surface reversals, got ${instantReversals}`);
+  assert.ok(sawPivotTurn, 'expected at least one multi-tick continuous pivot turn (0 < turnProgress < 1)');
+  assert.equal(centerViolations, 0, `expected 0 center soil penetrations, got ${centerViolations}`);
+  assert.equal(headViolations, 0, `expected 0 head soil penetrations, got ${headViolations}`);
+  assert.equal(gasterViolations, 0, `expected 0 gaster soil penetrations, got ${gasterViolations}`);
+  assert.equal(spinViolations, 0, `expected 0 consecutive large underground turns within 1.0s, got ${spinViolations}`);
+  assert.ok(queenTurnTotal < 40, `expected calm queen without underground spinning, totalTurn=${queenTurnTotal}`);
+  assert.ok(maxWorkerTurnTotal < 150, `expected bounded worker underground turning, maxWorkerTurnTotal=${maxWorkerTurnTotal}`);
+  assert.ok(colony.stats.pelletsExcavated > 80, `expected active excavation instead of stalling, dug=${colony.stats.pelletsExcavated}`);
+  assert.ok(maxNeckFlex > 0.05, `expected head joint to actively flex, max=${maxNeckFlex}`);
+  assert.ok(maxWaistFlex > 0.05, `expected waist joint to actively flex, max=${maxWaistFlex}`);
+});
+
+test('Bare-sand water soaks in within ~35s; water dish refills cleanly and hydrates thirsty workers', () => {
+  const { rng, world, colony } = makeStarter(6060);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const dropX = 220;
+  const checkY = world.getSurfaceYMM(dropX) + 4;
+  const moistureBefore = world.getMoistureMM(dropX, checkY);
+
+  // Bare-sand water drop creates a temporary puddle that soaks into soil moisture
+  const created = colony.addFood(world, FOOD_TYPE.WATER, dropX, rng);
+  assert.equal(created.length, 1);
+  for (let i = 0; i < 140; i++) {
+    colony.step(world, 0.25, rng, env);
+  }
+  assert.equal(
+    colony.food.filter((f) => f.type === FOOD_TYPE.WATER).length,
+    0,
+    'bare-sand water droplet should soak in completely within ~35s'
+  );
+  assert.ok(
+    world.getMoistureMM(dropX, checkY) > moistureBefore + 0.08,
+    'bare-sand water drop should raise soil moisture beneath it'
+  );
+
+  // Refilling on the water dish restores level to 1.0 without spawning a bare-sand bubble
+  world.waterDish.level = 0.2;
+  const dishRes = colony.addFood(world, FOOD_TYPE.WATER, world.waterDish.x, rng);
+  assert.equal(dishRes.length, 0);
+  assert.equal(world.waterDish.level, 1.0);
+  assert.equal(colony.food.filter((f) => f.type === FOOD_TYPE.WATER).length, 0);
+
+  // Thirsty surface worker walks to dish rim and drinks
+  const worker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  worker.state = ANT_STATE.FORAGE;
+  worker.hydration = 0.3;
+  worker.x = world.waterDish.x + 22;
+  worker.y = world.getSurfaceYMM(worker.x) - 0.8;
+  worker.stateTimer = 40;
+  const levelBefore = world.waterDish.level;
+  for (let i = 0; i < 160; i++) {
+    colony.step(world, 0.25, rng, env);
+    if (worker.hydration > 0.55) break;
+  }
+  assert.ok(worker.hydration > 0.55, `expected thirsty worker to drink from dish, hydration=${worker.hydration}`);
+  assert.ok(world.waterDish.level < levelBefore, 'drinking should lower dish water level slightly');
+});
+
+test('Excavating workers always stand adjacent to solid soil, never digging in empty mid-tunnel air', () => {
+  const { rng, world, colony } = makeStarter(7070);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  let digSamples = 0;
+  let midAirDigs = 0;
+
+  for (let i = 0; i < 2000; i++) {
+    colony.step(world, 0.25, rng, env);
+    for (const ant of colony.ants) {
+      if (ant.state !== ANT_STATE.EXCAVATE_DIG) continue;
+      digSamples++;
+      let nearSolid = false;
+      for (let oy = -4.2; oy <= 4.2 && !nearSolid; oy += 0.7) {
+        for (let ox = -4.2; ox <= 4.2; ox += 0.7) {
+          if (Math.hypot(ox, oy) <= 4.2 && world.isSolidMM(ant.x + ox, ant.y + oy)) {
+            nearSolid = true;
+            break;
+          }
+        }
+      }
+      if (!nearSolid) midAirDigs++;
+    }
+  }
+
+  assert.ok(digSamples > 50, `expected plenty of EXCAVATE_DIG samples, got ${digSamples}`);
+  assert.equal(midAirDigs, 0, `expected 0 mid-tunnel air digs, got ${midAirDigs} out of ${digSamples}`);
+});
+
+test('Opposing streams of workers pass each other cleanly inside a vertical shaft', () => {
+  const { rng, world, colony } = makeStarter(8080);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+
+  // Carve an 8mm-wide vertical shaft (~4.0mm radius) with nodes from surface to bottom
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 46, 4.0, rng, true);
+  world.recomputeSurfaceProfile();
+  world.recountOpenCells();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'mid_1', x: entX, y: entY + 15, parentId: 'surface_entry' },
+    { id: 'mid_2', x: entX, y: entY + 30, parentId: 'mid_1' },
+    { id: 'bottom', x: entX, y: entY + 44, parentId: 'mid_2' },
+  ];
+  colony.digTips = [];
+
+  // Place 3 workers ascending from near bottom and 3 descending from near top
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const climbers = workers.slice(0, 3);
+  const descenders = workers.slice(3, 6);
+  for (let i = 0; i < climbers.length; i++) {
+    const w = climbers[i];
+    w.x = entX + (i - 1) * 0.4;
+    w.y = entY + 38 + i * 2;
+    w.angle = -Math.PI * 0.5;
+    w.state = ANT_STATE.CARRY_SPOIL;
+    w.carrying = 1;
+    w.stateTimer = 120;
+    colony._setDestination(w, entX + 16, world.getSurfaceYMM(entX + 16) - 0.8, world);
+  }
+  for (let i = 0; i < descenders.length; i++) {
+    const w = descenders[i];
+    w.x = entX + (i - 1) * 0.4;
+    w.y = entY + 7 + i * 2;
+    w.angle = Math.PI * 0.5;
+    w.state = ANT_STATE.REST;
+    w.carrying = 0;
+    w.stateTimer = 120;
+    colony._setDestination(w, entX, entY + 43, world);
+  }
+
+  for (let i = 0; i < 160; i++) {
+    colony.step(world, 0.25, rng, env);
+  }
+
+  const climbedUp = climbers.filter((w) => w.y < entY + 12).length;
+  const descendedDown = descenders.filter((w) => w.y > entY + 30).length;
+  assert.ok(climbedUp >= 2, `expected climbers to pass upward smoothly, got ${climbedUp}/3`);
+  assert.ok(descendedDown >= 2, `expected descenders to pass downward smoothly, got ${descendedDown}/3`);
+});
+
+test('Pivot turns assign turnDir and pack td/tf/tt cleanly via SimulationEngine._packAnt', () => {
+  const { rng, world, colony } = makeStarter(9090);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const engine = new SimulationEngine({ seed: 9090 });
+
+  // Normal walking ant packs tp = -1 without td/tf/tt
+  const walker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  const normalPacked = engine._packAnt(walker);
+  assert.equal(normalPacked.tp, -1);
+  assert.equal('td' in normalPacked, false);
+  assert.equal('tf' in normalPacked, false);
+  assert.equal('tt' in normalPacked, false);
+
+  let sawPackedPivot = false;
+  for (let i = 0; i < 1200; i++) {
+    colony.step(world, 0.25, rng, env);
+    for (const ant of colony.ants) {
+      if (ant.turnProgress >= 0) {
+        assert.ok(ant.turnDir === -1 || ant.turnDir === 1, `unexpected turnDir: ${ant.turnDir}`);
+        const p = engine._packAnt(ant);
+        assert.ok(p.tp >= 0 && p.tp <= 1);
+        assert.ok(p.td === -1 || p.td === 1);
+        assert.equal(typeof p.tf, 'number');
+        assert.equal(typeof p.tt, 'number');
+        sawPackedPivot = true;
+      }
+    }
+    if (sawPackedPivot) break;
+  }
+  assert.ok(sawPackedPivot, 'expected at least one pivot turn packed with td/tf/tt');
+});
+
+test('3D cavity depth z bounds, passing separation, tap startle, and red-vs-white light response', () => {
+  const { rng, world, colony } = makeStarter(1122);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const engine = new SimulationEngine({ seed: 1122 });
+
+  // Carve an entrance shaft so two opposing workers meet underground
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, true);
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'mid', x: entX, y: entY + 18, parentId: 'surface_entry' },
+    { id: 'bot', x: entX, y: entY + 32, parentId: 'mid' },
+  ];
+  colony.digTips = [];
+
+  const [wA, wB] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  wA.x = entX; wA.y = entY + 14; wA.z = 0; wA.angle = Math.PI * 0.5;
+  wA.state = ANT_STATE.REST; wA.stateTimer = 60;
+  colony._setDestination(wA, entX, entY + 30, world);
+
+  wB.x = entX; wB.y = entY + 18; wB.z = 0; wB.angle = -Math.PI * 0.5;
+  wB.state = ANT_STATE.CARRY_SPOIL; wB.carrying = 1; wB.stateTimer = 60;
+  colony._setDestination(wB, entX + 14, world.getSurfaceYMM(entX + 14) - 0.8, world);
+
+  for (let i = 0; i < 16; i++) {
+    colony.step(world, 0.25, rng, env);
+  }
+  assert.ok(Math.abs(wA.z - wB.z) > 0.5, `expected passing workers to separate in Z depth, zA=${wA.z}, zB=${wB.z}`);
+  for (const a of colony.ants) {
+    assert.ok(a.z >= -4.5 && a.z <= 4.5, `ant z out of bounds: ${a.z}`);
+    const p = engine._packAnt(a);
+    assert.equal(typeof p.z, 'number');
+  }
+
+  // Glass tap stimulus startles nearby ants & packs al: 1
+  const affected = colony.applyStimulus(world, { type: 'tap', x: wA.x, y: wA.y }, rng, env);
+  assert.ok(affected >= 1);
+  assert.ok(wA.alarmTimer > 0);
+  assert.equal(engine._packAnt(wA).al, 1);
+
+  // Light stimulus: red light does NOT startle underground ants; bright white 'on' from 'off' does
+  for (const a of colony.ants) a.alarmTimer = 0;
+  assert.equal(colony.applyStimulus(world, { type: 'light', mode: 'off' }, rng, env), 0);
+  assert.equal(colony.applyStimulus(world, { type: 'light', mode: 'red' }, rng, env), 0);
+  const brightCount = colony.applyStimulus(world, { type: 'light', mode: 'on' }, rng, env);
+  assert.ok(brightCount >= 1, 'switching from red to bright white light should briefly startle underground ants');
+});
+
+test('Rock-blocked shaft nodes are repaired and trapped workers escape without looping', () => {
+  const { rng, world, colony } = makeStarter(3344);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+
+  // Carve vertical shaft + royal chamber + lower bypass tunnel
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 42, 4.0, rng, true);
+  world._carveTunnelSegment(entX, entY + 26, entX + 28, entY + 26, 4.0, rng, true);
+  world._carveTunnelSegment(entX, entY + 42, entX + 22, entY + 42, 4.0, rng, true);
+  world._carveTunnelSegment(entX + 22, entY + 42, entX + 28, entY + 26, 4.0, rng, true);
+  world.recomputeSurfaceProfile();
+
+  // Put a rock between (entX+10..20, entY+29..36)
+  for (let gy = world.mmToCellY(entY + 29); gy <= world.mmToCellY(entY + 36); gy++) {
+    for (let gx = world.mmToCellX(entX + 10); gx <= world.mmToCellX(entX + 20); gx++) {
+      world._setCell(gx, gy, SOIL.STONE, 100, false);
+    }
+  }
+
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'shaft_mid', x: entX, y: entY + 26, parentId: 'surface_entry' },
+    { id: 'shaft_bot', x: entX, y: entY + 42, parentId: 'shaft_mid' },
+    { id: 'right_top', x: entX + 28, y: entY + 26, parentId: 'shaft_mid' },
+    { id: 'rock_bad', x: entX + 15, y: entY + 32, parentId: 'right_top' },
+  ];
+  colony.digTips = [];
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER).slice(0, 4);
+  for (const w of workers) {
+    w.x = entX + 15;
+    w.y = entY + 42;
+    w.state = ANT_STATE.FORAGE;
+    w.stateTimer = 80;
+    w.waypointIds = ['rock_bad', 'right_top', 'shaft_mid', 'surface_entry'];
+    w.targetX = entX;
+    w.targetY = entY - 0.8;
+  }
+
+  colony.sanitizeLoadedState(world);
+  assert.equal(world.shaftNodes.some((n) => world.isSolidMM(n.x, n.y)), false, 'no solid-rock nodes should remain');
+
+  for (let i = 0; i < 200; i++) {
+    colony.step(world, 0.1, rng, env);
+  }
+  const escaped = workers.filter((w) => Math.hypot(w.x - (entX + 15), w.y - (entY + 42)) > 8).length;
+  assert.ok(escaped >= 3, `expected workers to escape from under the rock, escaped=${escaped}/4`);
+});
+
+test('Tilted floating queen settles onto chamber floor and levels out with zero soil penetrations', () => {
+  const { rng, world, colony } = makeStarter(5566);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 30, 4.0, rng, false);
+  const royal = world.carveChamber('royal', entX + 20, entY + 32, 14, 6.2, false);
+  world._carveTunnelSegment(entX, entY + 30, royal.x - 10, royal.y, 3.8, rng, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  // Add a small protruding rock near one edge of the chamber floor
+  for (let gy = world.mmToCellY(royal.y + 1); gy <= world.mmToCellY(royal.y + 4); gy++) {
+    for (let gx = world.mmToCellX(royal.x - 11); gx <= world.mmToCellX(royal.x - 8); gx++) {
+      world._setCell(gx, gy, SOIL.STONE, 100, false);
+    }
+  }
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  const queen = colony.getQueen();
+  const floorAtQ = world.getChamberFloorYMM(royal, royal.x + 2);
+  queen.x = royal.x + 2;
+  queen.y = floorAtQ - 4.0;
+  queen.angle = 50 * (Math.PI / 180);
+  queen.headAngle = queen.angle;
+  queen.gasterAngle = queen.angle;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 90;
+  queen.targetX = queen.x;
+  queen.targetY = floorAtQ - 0.95;
+  queen.waypointIds = null;
+
+  for (let i = 0; i < 40; i++) {
+    colony.step(world, 0.25, rng, env);
+    const pts = colony.getAntSegmentPoints(queen);
+    assert.equal(world.isSolidMM(queen.x, queen.y), false, 'queen center penetrated soil');
+    assert.equal(world.isSolidMM(pts.headX, pts.headY), false, 'queen head penetrated soil');
+    assert.equal(world.isSolidMM(pts.gasterX, pts.gasterY), false, 'queen gaster penetrated soil');
+  }
+
+  const finalFloor = world.findFloorYMM(queen.x, queen.y, 10);
+  assert.ok(finalFloor !== null && finalFloor - queen.y <= 1.3, `expected queen settled on floor, floorDist=${finalFloor - queen.y}`);
+  const horizDiff = Math.min(Math.abs(queen.angle), Math.abs(Math.PI - Math.abs(queen.angle)));
+  assert.ok(horizDiff < 0.30, `expected queen leveled out, horizDiff=${horizDiff}`);
+});
+
+test('Stone-safe excavation never places shaftNodes inside STONE or GRAVEL', () => {
+  const { rng, world, colony } = makeStarter(7788);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+  const ch = world.carveChamber('royal', entX + 18, entY + 34, 13.5, 5.8, false);
+  // Clear any random pre-existing stone inside the test chamber before placing the right-wall rock slab
+  for (let gy = world.mmToCellY(ch.y - ch.ry); gy <= world.mmToCellY(ch.y + ch.ry); gy++) {
+    for (let gx = world.mmToCellX(ch.x - ch.rx); gx <= world.mmToCellX(ch.x + ch.rx); gx++) {
+      const dx = (gx / 2 - ch.x) / ch.rx;
+      const dy = (gy / 2 - ch.y) / ch.ry;
+      if (dx * dx + dy * dy <= 0.85) world._setCell(gx, gy, SOIL.AIR, 0, false);
+    }
+  }
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: ch.x, y: ch.y, parentId: 'surface_entry' },
+  ];
+  // Block the right wall of the chamber with solid stone
+  for (let gy = world.mmToCellY(ch.y - 6); gy <= world.mmToCellY(ch.y + 8); gy++) {
+    for (let gx = world.mmToCellX(ch.x + 11); gx <= world.mmToCellX(ch.x + 22); gx++) {
+      world._setCell(gx, gy, SOIL.STONE, 100, false);
+    }
+  }
+  world.recomputeSurfaceProfile();
+  colony.digTips = [
+    {
+      id: 99,
+      mode: 'tunnel',
+      isEntranceShaft: false,
+      x: ch.x + 9,
+      y: ch.y,
+      angle: 0,
+      dugSteps: 0,
+      branchLenMM: 0,
+      targetLenMM: 28,
+      chamberType: 'living',
+      chamberRx: 12,
+      chamberRy: 5.5,
+      makeChamber: true,
+      chamberDone: false,
+      parentNodeId: 'node_ch_1',
+      lastNodeX: ch.x,
+      lastNodeY: ch.y,
+    },
+  ];
+
+  for (let i = 0; i < 400; i++) {
+    colony.step(world, 0.25, rng, env);
+  }
+  for (const n of world.shaftNodes) {
+    const s = world.getSoilMM(n.x, n.y);
+    assert.ok(s !== SOIL.STONE && s !== SOIL.GRAVEL, `node ${n.id} created inside hard rock (soil=${s})`);
+  }
+});
+
+test('Motion realism: zero entrance teleports, smooth spoil traversal, no facingLeft chatter, and intermittent scan pauses', () => {
+  const { rng, world, colony } = makeStarter(6161);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  // Give colony a couple of spoil mounds right next to the entrance, then re-seat ants on top
+  for (let i = 0; i < 40; i++) {
+    world.depositSpoilGrain(world.entranceX + 12 + (i % 8) * 0.5, 24);
+    world.depositSpoilGrain(world.entranceX - 12 - (i % 8) * 0.5, 24);
+  }
+  for (const a of colony.ants) {
+    a.y = world.getSmoothWalkSurfaceYMM(a.x) - (a.caste === CASTE.QUEEN ? 0.95 : 0.82);
+    colony._constrainBodyInOpenAir(a, world, 0);
+  }
+  const engine = new SimulationEngine({ seed: 6161 });
+  let prev = new Map(
+    colony.ants.map((a) => [
+      a.id,
+      {
+        y: a.y,
+        onSurf: a.y <= world.getSurfaceYMM(a.x) + 1.5,
+        fl: a.facingLeft,
+        wasTurning: false,
+        lastFlipAt: -10,
+      },
+    ])
+  );
+  let maxAbsDy = 0;
+  let maxSurfAbsDy = 0;
+  let surfTicks = 0;
+  let pogoBounces = 0;
+  let rapidFlChatters = 0;
+  let scanPauses = 0;
+  let sawPackedPause = false;
+
+  for (let t = 0; t < 800; t++) {
+    const simSec = t * 0.1;
+    colony.step(world, 0.1, rng, env, 1_700_000_000_000 + t * 100);
+    for (const a of colony.ants) {
+      const p = prev.get(a.id);
+      const dy = a.y - p.y;
+      if (Math.abs(dy) > maxAbsDy) maxAbsDy = Math.abs(dy);
+      const onSurf = a.y <= world.getSurfaceYMM(a.x) + 1.5;
+      if (onSurf || p.onSurf) {
+        if (Math.abs(dy) > maxSurfAbsDy) maxSurfAbsDy = Math.abs(dy);
+        assert.ok(Math.abs(dy) < 1.2, `entrance/surface teleport on ant #${a.id} at t=${t}: dy=${dy.toFixed(2)} mm`);
+      }
+      assert.ok(Math.abs(dy) < 2.2, `vertical teleport on ant #${a.id} at t=${t}: dy=${dy.toFixed(2)} mm`);
+
+      if (onSurf) {
+        surfTicks++;
+        if (Math.abs(dy) > 0.65) pogoBounces++;
+      }
+
+      if (a.facingLeft !== p.fl && a.turnProgress < 0 && !p.wasTurning) {
+        if (simSec - p.lastFlipAt < 0.8) rapidFlChatters++;
+        p.lastFlipAt = simSec;
+      }
+
+      if (a.pauseKind === 1) {
+        scanPauses++;
+        if (engine._packAnt(a).pa === 1) sawPackedPause = true;
+      }
+
+      prev.set(a.id, { y: a.y, onSurf, fl: a.facingLeft, wasTurning: a.turnProgress >= 0, lastFlipAt: p.lastFlipAt });
+    }
+  }
+
+  const bounceRate = surfTicks > 0 ? pogoBounces / surfTicks : 0;
+  assert.ok(maxSurfAbsDy < 1.2, `expected max surface |dy| < 1.2 mm per 0.1s tick, got ${maxSurfAbsDy.toFixed(2)}`);
+  assert.ok(maxAbsDy < 2.2, `expected max |dy| < 2.2 mm per 0.1s tick, got ${maxAbsDy.toFixed(2)}`);
+  assert.ok(bounceRate < 0.02, `expected surface pogo-bounce rate < 2%, got ${(bounceRate * 100).toFixed(2)}%`);
+  assert.equal(rapidFlChatters, 0, `expected 0 rapid facingLeft chatters within 0.8s, got ${rapidFlChatters}`);
+  assert.ok(scanPauses > 0 && sawPackedPause, 'expected natural stop-and-go scan pauses (pa=1) during movement');
+  assert.ok(colony.stats.pelletsExcavated > 10, `expected active excavation alongside pauses, got ${colony.stats.pelletsExcavated}`);
+});
+
+test('Food stays clear of water dish, stale carriedBy is repaired on load, and workers never freeze in a dish harvest trap', () => {
+  const { rng, world, colony } = makeStarter(7272);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const dish = world.waterDish;
+  assert.ok(dish, 'expected starter world to include a water dish');
+
+  // 1. Adding food on or right next to the dish must push every individual piece clear of the dish
+  const seedsAdded = colony.addFood(world, FOOD_TYPE.SEEDS, dish.x + dish.widthMM * 0.5 + 1, rng);
+  const proteinAdded = colony.addFood(world, FOOD_TYPE.PROTEIN, dish.x, rng);
+  for (const f of [...seedsAdded, ...proteinAdded]) {
+    assert.ok(
+      Math.abs(f.x - dish.x) > dish.widthMM * 0.5 + 1.5,
+      `food #${f.id} (${f.type}) landed too close to water dish: x=${f.x.toFixed(2)}, dish=${dish.x}±${dish.widthMM * 0.5}`
+    );
+  }
+
+  // 2. Inject legacy corrupted state: dish-trapped seed, stale carriedBy, and 6 stacked workers in HARVEST
+  const trapX = dish.x + 5;
+  const trappedSeed = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: trapX,
+    y: world.getSurfaceYMM(trapX) - 0.8,
+    mass: 1,
+    maxMass: 1,
+    carbs: 1,
+    protein: 0.35,
+    water: 0.05,
+    ageSec: 0,
+    spoilSec: 1814400,
+    evapSec: null,
+    spoiled: false,
+    stored: false,
+    portable: true,
+    carriedBy: null,
+  };
+  colony.food.push(trappedSeed);
+  const staleFood = seedsAdded[0];
+  staleFood.carriedBy = 999;
+
+  const rimY = world.getWaterDishRimYMM() - 0.82;
+  const stackedWorkers = colony.ants.filter((a) => a.caste === CASTE.WORKER).slice(0, 6);
+  for (const w of stackedWorkers) {
+    w.x = trapX;
+    w.y = rimY;
+    w.state = ANT_STATE.HARVEST;
+    w.targetX = trapX;
+    w.targetY = trappedSeed.y;
+    w.waypointIds = null;
+    w.speed = 0;
+  }
+
+  colony.sanitizeLoadedState(world);
+
+  assert.ok(
+    Math.abs(trappedSeed.x - dish.x) > dish.widthMM * 0.5 + 1.5,
+    `expected trapped seed to relocate clear of dish, got x=${trappedSeed.x.toFixed(2)}`
+  );
+  assert.equal(staleFood.carriedBy, null, 'expected stale carriedBy=999 to be cleared on load');
+  const xs = stackedWorkers.map((w) => w.x);
+  assert.ok(
+    Math.max(...xs) - Math.min(...xs) > 3.0,
+    `expected stacked workers to spread > 3 mm on load, got xs=${xs.map((x) => x.toFixed(2)).join(', ')}`
+  );
+
+  // 3. Step 250 ticks (25 s) and verify zero frozen workers, zero carriedBy leaks, and zero soil penetrations
+  const moved = new Map(stackedWorkers.map((w) => [w.id, 0]));
+  const prev = new Map(stackedWorkers.map((w) => [w.id, { x: w.x, y: w.y }]));
+  let centerViol = 0;
+  let headViol = 0;
+  let gasterViol = 0;
+
+  for (let t = 0; t < 250; t++) {
+    colony.step(world, 0.1, rng, env, 1_700_000_000_000 + t * 100);
+    for (const w of stackedWorkers) {
+      const p = prev.get(w.id);
+      moved.set(w.id, moved.get(w.id) + Math.hypot(w.x - p.x, w.y - p.y));
+      prev.set(w.id, { x: w.x, y: w.y });
+      const pts = colony.getAntSegmentPoints(w);
+      if (world.isSolidMM(w.x, w.y)) centerViol++;
+      if (world.isSolidMM(pts.headX, pts.headY)) headViol++;
+      if (world.isSolidMM(pts.gasterX, pts.gasterY)) gasterViol++;
+    }
+    for (const f of colony.food) {
+      if (f.carriedBy !== null) {
+        const holder = colony.ants.find((a) => a.id === f.carriedBy && a.state !== ANT_STATE.DEAD);
+        assert.ok(holder && holder.carryingId === f.id, `carriedBy leak on food #${f.id} -> ant #${f.carriedBy} at t=${t}`);
+      }
+    }
+  }
+
+  for (const w of stackedWorkers) {
+    assert.ok(moved.get(w.id) > 15, `expected worker #${w.id} to move > 15 mm, got ${moved.get(w.id).toFixed(2)}`);
+  }
+  assert.equal(centerViol, 0, `expected 0 center soil penetrations, got ${centerViol}`);
+  assert.equal(headViol, 0, `expected 0 head soil penetrations, got ${headViol}`);
+  assert.equal(gasterViol, 0, `expected 0 gaster soil penetrations, got ${gasterViol}`);
+});
+
+test('Realism: variable walking speeds, look-around & grooming stops, and zero unsupported floating around entrance', () => {
+  const { rng, world, colony } = makeStarter(8383);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const engine = new SimulationEngine({ seed: 8383 });
+
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, true);
+  world.carveChamber(entX, entY + 36, 13, 6, 'royal');
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'shaft_mid', x: entX, y: entY + 18, parentId: 'surface_entry' },
+    { id: 'node_ch_1', x: entX, y: entY + 36, parentId: 'shaft_mid' },
+  ];
+  colony.digTips = [];
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  for (let i = 0; i < workers.length; i++) {
+    const w = workers[i];
+    if (i < 6) {
+      // Surface foragers crossing past the open entrance mouth
+      const sx = entX + (i % 2 === 0 ? -18 - i * 2 : 18 + i * 2);
+      w.x = sx;
+      w.y = world.getSmoothWalkSurfaceYMM(sx) - 0.8;
+      w.z = 0;
+      w.state = ANT_STATE.FORAGE;
+      w.stateTimer = 80;
+      w.groomCooldown = i === 0 ? 0.5 : 4;
+      const gx = entX + (i % 2 === 0 ? 45 : -45);
+      colony._setDestination(w, gx, world.getSurfaceYMM(gx) - 0.8, world);
+    } else if (i < 10) {
+      // Workers entering/exiting the open shaft mouth
+      w.x = entX + (i % 2 === 0 ? -2.0 : 2.0);
+      w.y = entY + (i - 6) * 6 + 3;
+      w.z = 0;
+      w.state = ANT_STATE.FORAGE;
+      w.stateTimer = 80;
+      const gx = entX + (i % 2 === 0 ? 35 : -35);
+      colony._setDestination(w, gx, world.getSurfaceYMM(gx) - 0.8, world);
+    } else {
+      // Surface ants heading down into the royal chamber
+      const sx = entX + (i % 2 === 0 ? -14 : 14);
+      w.x = sx;
+      w.y = world.getSmoothWalkSurfaceYMM(sx) - 0.8;
+      w.z = 0;
+      w.state = ANT_STATE.REST;
+      w.stateTimer = 80;
+      colony._setDestination(w, entX, entY + 36, world);
+    }
+    colony._constrainBodyInOpenAir(w, world, 0);
+  }
+
+  const speeds = [];
+  let scanPauses = 0;
+  let groomTicks = 0;
+  let sawPackedScan = false;
+  let sawPackedGroom = false;
+  let unsupportedFloating = 0;
+  let centerViol = 0;
+  let headViol = 0;
+  let gasterViol = 0;
+
+  for (let t = 0; t < 800; t++) {
+    colony.step(world, 0.1, rng, env, 1_700_000_000_000 + t * 100);
+    for (const a of colony.ants) {
+      assert.ok(a.z >= -4.5 && a.z <= 4.5, `ant #${a.id} z out of bounds: ${a.z}`);
+      const isQueen = a.caste === CASTE.QUEEN;
+      const s = isQueen ? 4.45 : 2.75;
+      const clearance = isQueen ? 0.95 : 0.8;
+      const packed = engine._packAnt(a);
+
+      if (!world.hasSoilFootSupport(a.x, a.y, a.angle, a.facingLeft, clearance, s)) {
+        if (
+          (a.surfacePlane !== 1 && a.surfacePlane !== -1) ||
+          Math.abs(a.z) < 3.2 ||
+          packed.sf !== a.surfacePlane
+        ) {
+          unsupportedFloating++;
+        }
+      }
+
+      if (!isQueen && a.speed > 1.0) speeds.push(a.speed);
+      if (a.pauseKind === 1) {
+        scanPauses++;
+        if (packed.pa === 1) sawPackedScan = true;
+      }
+      if (a.pauseKind === 3) {
+        groomTicks++;
+        if (packed.pa === 3) sawPackedGroom = true;
+      }
+
+      const pts = colony.getAntSegmentPoints(a);
+      if (world.isSolidMM(a.x, a.y)) centerViol++;
+      if (world.isSolidMM(pts.headX, pts.headY)) headViol++;
+      if (world.isSolidMM(pts.gasterX, pts.gasterY)) gasterViol++;
+    }
+  }
+
+  assert.ok(speeds.length > 200, `expected sufficient moving samples, got ${speeds.length}`);
+  const mean = speeds.reduce((acc, v) => acc + v, 0) / speeds.length;
+  const std = Math.sqrt(speeds.reduce((acc, v) => acc + (v - mean) ** 2, 0) / speeds.length);
+  const minSp = Math.min(...speeds);
+  const maxSp = Math.max(...speeds);
+  assert.ok(std > 0.6, `expected variable walking speed stddev > 0.6 mm/s, got ${std.toFixed(2)}`);
+  assert.ok(maxSp - minSp > 2.5, `expected speed spread > 2.5 mm/s, got ${(maxSp - minSp).toFixed(2)}`);
+  assert.ok(scanPauses > 0 && sawPackedScan, 'expected natural look-around pauses (pa=1)');
+  assert.ok(groomTicks > 0 && sawPackedGroom, 'expected natural grooming pauses (pa=3)');
+  assert.equal(unsupportedFloating, 0, `expected 0 unsupported floating ticks, got ${unsupportedFloating}`);
+  assert.equal(centerViol, 0, `expected 0 center soil penetrations, got ${centerViol}`);
+  assert.equal(headViol, 0, `expected 0 head soil penetrations, got ${headViol}`);
+  assert.equal(gasterViol, 0, `expected 0 gaster soil penetrations, got ${gasterViol}`);
+});
+
+test('Alarm pheromone realism: corpses emit zero alarm pheromone; tap releases volatile alarm with local contagion', () => {
+  const { rng, world, colony } = makeStarter(9191);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  world.pheromoneAlarm.fill(0);
+
+  // Place an aged corpse — must NOT emit mandibular alarm pheromone
+  const cx = world.entranceX + 22;
+  const cy = world.getSurfaceYMM(cx) - 0.6;
+  colony.corpses.push({
+    id: 501,
+    caste: CASTE.WORKER,
+    x: cx,
+    y: cy,
+    angle: 0,
+    deadSec: BIO.NECROMONE_ONSET_SEC + 120,
+    onMidden: false,
+    carriedBy: null,
+  });
+  for (let i = 0; i < 60; i++) {
+    colony.step(world, 1.0, rng, env);
+  }
+  let maxAlarmAfterCorpse = 0;
+  for (let i = 0; i < world.pheromoneAlarm.length; i++) {
+    if (world.pheromoneAlarm[i] > maxAlarmAfterCorpse) maxAlarmAfterCorpse = world.pheromoneAlarm[i];
+  }
+  assert.equal(maxAlarmAfterCorpse, 0, `corpses must not emit alarm pheromone, got max=${maxAlarmAfterCorpse}`);
+
+  // Tap releases volatile alarm pheromone that spreads and triggers unstartled neighbors via reception
+  const w = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  colony.applyStimulus(world, { type: 'tap', x: w.x, y: w.y }, rng, env);
+  const peak = world.getPheromone('alarm', w.x, w.y);
+  assert.ok(peak > 0.15, `expected tap to deposit alarm pheromone, got ${peak}`);
+
+  const wOther = colony.ants.find((a) => a.caste === CASTE.WORKER && a.id !== w.id);
+  wOther.x = w.x + 1.0;
+  wOther.y = w.y;
+  wOther.alarmTimer = 0;
+  colony.step(world, 0.25, rng, env);
+  assert.ok(wOther.alarmTimer > 0.5, 'neighbor entering alarm pheromone plume should become alerted');
+
+  for (let i = 0; i < 40; i++) {
+    world.stepEnvironment(1.0, 22.0);
+  }
+  assert.ok(world.getPheromone('alarm', w.x, w.y) < peak * 0.25, 'alarm pheromone should fade below 25% within 40s');
+});
+
+test('Encounter-rate foraging stimulus recruits resting workers and site fidelity targets remembered patches', () => {
+  const { rng, world, colony } = makeStarter(9292);
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  const royal = world.carveChamber('royal', entX, entY + 34, 14, 6.0, false);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  const [retWorker, restWorker] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  retWorker.x = entX;
+  retWorker.y = entY + 6;
+  retWorker.state = ANT_STATE.RETURN_FOOD;
+  retWorker.carrying = CARRY.SEED;
+  retWorker.stateTimer = 80;
+  retWorker.targetX = royal.x;
+  retWorker.targetY = royal.y;
+
+  restWorker.x = entX + 1.5;
+  restWorker.y = entY + 6.5;
+  restWorker.ageSec = 45 * DAY_SEC;
+  restWorker.state = ANT_STATE.REST;
+  restWorker.stateTimer = 120;
+  restWorker.forageStimulus = 0;
+
+  for (let i = 0; i < 20; i++) {
+    colony.step(world, 0.25, rng, env);
+    if (restWorker.state === ANT_STATE.FORAGE) break;
+  }
+  assert.ok(restWorker.forageStimulus > 0.3 || restWorker.state === ANT_STATE.FORAGE, `expected returning forager to raise resting worker forageStimulus (got ${restWorker.forageStimulus}, state=${restWorker.state})`);
+  for (let i = 0; i < 30; i++) {
+    colony.step(world, 0.25, rng, env);
+    if (restWorker.state === ANT_STATE.FORAGE) break;
+  }
+  assert.equal(restWorker.state, ANT_STATE.FORAGE, 'stimulated resting worker should switch asymmetrically into FORAGE');
+
+  // Site fidelity: worker remembers food patch and extinguishes memory once patch is depleted
+  const patchX = entX + 34;
+  const [seed] = colony.addFood(world, FOOD_TYPE.SEEDS, patchX, rng);
+  const seedOriginX = seed.x;
+  const fWorker = colony.ants.find((a) => a.caste === CASTE.WORKER && a.id !== retWorker.id && a.id !== restWorker.id);
+  fWorker.x = seedOriginX - 1;
+  fWorker.y = world.getSurfaceYMM(seedOriginX - 1) - 0.8;
+  fWorker.state = ANT_STATE.HARVEST;
+  fWorker.carrying = CARRY.NONE;
+  fWorker.targetX = seedOriginX;
+  fWorker.targetY = seed.y;
+  fWorker.stateTimer = 40;
+  colony.step(world, 0.25, rng, env);
+  assert.ok(fWorker.memoryFoodX !== null && Math.abs(fWorker.memoryFoodX - seedOriginX) < 4, 'worker should remember discovered patch x');
+  assert.ok(fWorker.memoryFoodStrength > 0.8);
+
+  // Deplete patch, send her back to surface entrance, verify she heads straight back to remembered patch
+  colony.food = [];
+  fWorker.carrying = CARRY.NONE;
+  fWorker.carryingId = null;
+  fWorker.state = ANT_STATE.FORAGE;
+  fWorker.x = entX;
+  fWorker.y = world.getSurfaceYMM(entX) - 0.8;
+  fWorker.targetX = entX;
+  fWorker.targetY = fWorker.y;
+  fWorker.stateTimer = 0;
+  colony.step(world, 0.25, rng, env);
+  assert.ok(Math.abs(fWorker.targetX - seedOriginX) < 8, `expected site-faithful return toward ${seedOriginX}, got ${fWorker.targetX}`);
+
+  // Once she searches the empty patch, site memory decays sharply
+  const beforeMem = fWorker.memoryFoodStrength;
+  fWorker.x = fWorker.memoryFoodX;
+  fWorker.y = world.getSurfaceYMM(fWorker.x) - 0.8;
+  fWorker.targetX = fWorker.x;
+  fWorker.stateTimer = 0;
+  colony.step(world, 0.25, rng, env);
+  assert.ok(fWorker.memoryFoodStrength < beforeMem * 0.5, 'empty patch visit should extinguish site fidelity memory');
+});
+
+test('Diurnal foraging suppresses night sorties and patroller return unlocks daytime foraging', () => {
+  const { rng, world, colony } = makeStarter(9393);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 34, 14, 6.0, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  const nightEnv = { light: 0.08, phase: 'night', tempC: 20.0 };
+  const dayEnv = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  for (const w of workers) {
+    w.energy = 0.9;
+    w.hydration = 0.9;
+    w.state = ANT_STATE.FORAGE;
+    w.x = entX + 10;
+    w.y = world.getSurfaceYMM(entX + 10) - 0.8;
+    w.stateTimer = 40;
+  }
+  colony.step(world, 0.25, rng, nightEnv);
+  assert.equal(workers.every((w) => w.state === ANT_STATE.REST), true, 'well-fed foragers should retreat at night');
+
+  // Stale patrol age assigns an exterior worker to PATROL during daytime
+  colony._lastPatrolReturnAgeSec = BIO.PATROL_FRESHNESS_SEC + 60;
+  const scout = workers[0];
+  scout.ageSec = 65 * DAY_SEC;
+  scout.state = ANT_STATE.REST;
+  assert.equal(colony._defaultRoleState(scout, rng, world, dayEnv, 0.9), ANT_STATE.PATROL);
+
+  // Patroller completes surface sortie and returns underground -> resets _lastPatrolReturnAgeSec
+  scout.state = ANT_STATE.PATROL;
+  scout.patrolPhase = 0;
+  scout.x = entX;
+  scout.y = world.getSurfaceYMM(entX) - 0.8;
+  scout.stateTimer = 0;
+  colony.step(world, 0.25, rng, dayEnv);
+  assert.equal(scout.patrolPhase, 1, 'patroller should launch outward surface leg');
+  scout.x = scout.targetX;
+  scout.y = world.getSurfaceYMM(scout.x) - 0.8;
+  scout.stateTimer = 0;
+  colony.step(world, 0.25, rng, dayEnv);
+  assert.equal(scout.patrolPhase, 2, 'patroller should transition to return leg');
+  scout.x = royal.x;
+  scout.y = royal.y;
+  colony.step(world, 0.25, rng, dayEnv);
+  assert.ok(colony._lastPatrolReturnAgeSec < 5, `safe patroller return should reset freshness timer, got ${colony._lastPatrolReturnAgeSec}`);
+});
+
+test('Active brood care: red light ignored, bright light rescues brood deep, dry soil relocates brood, solid protein feeds larvae', () => {
+  const { rng, world, colony } = makeStarter(9494);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 64, 4.0, rng, false);
+  const chTop = world.carveChamber('living', entX, entY + 26, 13, 5.5, false);
+  const chDeep = world.carveChamber('nursery', entX, entY + 62, 14, 6.0, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: chTop.x, y: chTop.y, parentId: 'surface_entry' },
+    { id: 'node_ch_2', x: chDeep.x, y: chDeep.y, parentId: 'node_ch_1' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+  world.moisture.fill(0.22);
+  world._paintFieldDisk(world.moisture, chDeep.x, chDeep.y, 20, 0.72);
+
+  // Red light does not trigger emergency rescue
+  colony.applyStimulus(world, { type: 'light', mode: 'off' }, rng, env);
+  colony.applyStimulus(world, { type: 'light', mode: 'red' }, rng, env);
+  assert.ok(colony._lastLightExposeAgeSec > 1000, 'red viewing light must not trigger light rescue');
+
+  // Bright white light after darkness triggers rescue to deeper chamber
+  colony.applyStimulus(world, { type: 'light', mode: 'on' }, rng, env);
+  assert.equal(colony._lastLightExposeAgeSec, 0);
+
+  const egg = {
+    id: colony._nextBroodId++,
+    stage: BROOD_STAGE.EGG,
+    x: chTop.x,
+    y: world.getChamberFloorYMM(chTop, chTop.x) - 0.55,
+    progress: 0.1,
+    nutrition: 1.0,
+    drySec: 0,
+    carriedBy: null,
+  };
+  colony.brood = [egg];
+  const nurse = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  nurse.ageSec = 5 * DAY_SEC;
+  nurse.state = ANT_STATE.NURSE;
+  nurse.x = egg.x + 1;
+  nurse.y = egg.y;
+  nurse.stateTimer = 10;
+
+  let pickedUp = false;
+  for (let i = 0; i < 160; i++) {
+    colony.step(world, 0.25, rng, env);
+    if (nurse.carrying === CARRY.EGG) pickedUp = true;
+    if (colony.stats.broodRelocated >= 1) break;
+  }
+  assert.ok(pickedUp, 'nurse should pick up brood during bright-light rescue');
+  assert.ok(colony.stats.broodRelocated >= 1, 'nurse should relocate brood to deeper chamber');
+  assert.ok(Math.hypot(egg.x - chDeep.x, egg.y - chDeep.y) < chDeep.rx + 4, 'rescued egg should end up inside deeper chamber');
+
+  // Hygroregulation (without light rescue): egg in dry upper chamber gets relocated to humid nursery
+  colony._lastLightExposeAgeSec = 9999;
+  egg.x = chTop.x;
+  egg.y = world.getChamberFloorYMM(chTop, chTop.x) - 0.55;
+  egg.carriedBy = null;
+  nurse.x = egg.x + 1;
+  nurse.y = egg.y;
+  nurse.state = ANT_STATE.NURSE;
+  nurse.stateTimer = 10;
+  const beforeReloc = colony.stats.broodRelocated;
+  for (let i = 0; i < 180; i++) {
+    colony.step(world, 0.25, rng, env);
+    if (colony.stats.broodRelocated > beforeReloc) break;
+  }
+  assert.ok(colony.stats.broodRelocated > beforeReloc, 'nurse should relocate egg from dry chamber to humid nursery');
+
+  // Direct solid stored-protein provisioning for hungry larva
+  const larva = {
+    id: colony._nextBroodId++,
+    stage: BROOD_STAGE.LARVA,
+    x: chDeep.x,
+    y: world.getChamberFloorYMM(chDeep, chDeep.x) - 0.55,
+    progress: 0.2,
+    nutrition: 0.30,
+    drySec: 0,
+    carriedBy: null,
+  };
+  colony.brood = [larva];
+  const storedProt = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.PROTEIN,
+    x: chDeep.x + 3.0,
+    y: larva.y,
+    mass: 1.0,
+    maxMass: 1.0,
+    carbs: 0.2,
+    protein: 1.0,
+    water: 0.35,
+    ageSec: 0,
+    spoilSec: 5 * DAY_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored: true,
+    onMidden: false,
+    portable: true,
+    carriedBy: null,
+  };
+  colony.food = [storedProt];
+  nurse.carrying = CARRY.NONE;
+  nurse.carryingId = null;
+  nurse.cropProtein = 0;
+  nurse.x = storedProt.x + 1.0;
+  nurse.y = storedProt.y;
+  nurse.state = ANT_STATE.NURSE;
+  nurse.stateTimer = 10;
+  for (let i = 0; i < 60; i++) {
+    colony.step(world, 0.25, rng, env);
+    if (larva.nutrition > 0.35) break;
+  }
+  assert.ok(storedProt.mass < 0.9, `expected nurse to chew stored protein morsel, mass=${storedProt.mass}`);
+  assert.ok(larva.nutrition > 0.35, `expected hungry larva to receive protein, nutrition=${larva.nutrition}`);
+});
+
+test('Hygienic spoiled-food removal carries refuse to midden and triggers immediate self-grooming', () => {
+  const { rng, world, colony } = makeStarter(9595);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const fx = world.entranceX + 20;
+  const fy = world.getSurfaceYMM(fx) - 0.8;
+  const spoiledSeed = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: fx,
+    y: fy,
+    mass: 1.0,
+    maxMass: 1.0,
+    carbs: 1.0,
+    protein: 0.35,
+    water: 0.05,
+    ageSec: 25 * DAY_SEC,
+    spoilSec: 21 * DAY_SEC,
+    evapSec: null,
+    spoiled: true,
+    stored: false,
+    onMidden: false,
+    portable: true,
+    carriedBy: null,
+  };
+  colony.food = [spoiledSeed];
+
+  const undertaker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  undertaker.x = fx - 1;
+  undertaker.y = fy;
+  undertaker.state = ANT_STATE.NECROPHORESIS;
+  undertaker.carrying = CARRY.NONE;
+  undertaker._refuseFoodId = spoiledSeed.id;
+  undertaker.stateTimer = 60;
+
+  let sawGroomAfterDeposit = false;
+  for (let i = 0; i < 360; i++) {
+    colony.step(world, 0.25, rng, env);
+    if (spoiledSeed.onMidden) {
+      if (undertaker.pauseKind === 3 && undertaker.pauseTimer > 0) sawGroomAfterDeposit = true;
+      break;
+    }
+  }
+  assert.equal(spoiledSeed.onMidden, true, 'spoiled portable seed should be moved to surface midden');
+  assert.ok(colony.stats.refuseCleared >= 1, 'refuseCleared stat should increment');
+  assert.ok(sawGroomAfterDeposit, 'undertaker should immediately self-groom (pauseKind=3) after depositing refuse');
+});
+
+test('Physiology & architecture: Q10 scaling, metabolic water, depth-zoned chambers, and skewed digAffinity', () => {
+  // Exponential Q10 scaling
+  assert.ok(thermalScale(31.5, 2.1) > thermalScale(21.5, 2.1) * 1.9);
+  assert.ok(thermalScale(11.5, 2.1) < thermalScale(21.5, 2.1) * 0.6);
+
+  // Metabolic water from carb digestion (isolated from damp-floor drinking by keeping hydration > 0.65)
+  const { rng, world, colony } = makeStarter(9696);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  const ch = world.carveChamber('royal', entX, entY + 34, 14, 6.0, false);
+  world.moisture.fill(0.55);
+  const env = { light: 0.85, phase: 'day', tempC: 21.5 };
+  const [fedW, unfedW] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  for (const w of [fedW, unfedW]) {
+    w.x = ch.x;
+    w.y = ch.floorY - 0.8;
+    w.energy = 0.45;
+    w.hydration = 0.78;
+    w.cropProtein = 0;
+    w.state = ANT_STATE.REST;
+    w.stateTimer = 3600;
+  }
+  fedW.cropCarbs = 0.85;
+  unfedW.cropCarbs = 0.0;
+  colony._stepMetabolism(fedW, world, 1200, env);
+  colony._stepMetabolism(unfedW, world, 1200, env);
+  assert.ok(fedW.hydration > unfedW.hydration + 0.02, `expected metabolic water benefit: fed=${fedW.hydration} vs unfed=${unfedW.hydration}`);
+
+  // Depth & moisture aware chamber zoning
+  world.moisture.fill(0.32);
+  assert.equal(colony._chooseChamberType(world, entX, entY + 30, rng), 'granary');
+  world._paintFieldDisk(world.moisture, entX, entY + 82, 20, 0.75);
+  assert.equal(colony._chooseChamberType(world, entX, entY + 82, rng), 'nursery');
+
+  // Skewed uneven excavation workload affinity (Aguilar et al. 2018)
+  const affinities = [];
+  for (let i = 0; i < 200; i++) {
+    const a = colony._createAnt(CASTE.WORKER, entX, entY - 0.8, 0, 30 * DAY_SEC, rng);
+    affinities.push(a.digAffinity);
+  }
+  affinities.sort((a, b) => a - b);
+  const mean = affinities.reduce((s, v) => s + v, 0) / affinities.length;
+  const median = affinities[Math.floor(affinities.length / 2)];
+  assert.ok(mean < 0.42, `expected skewed digAffinity mean < 0.42, got ${mean}`);
+  assert.ok(median < 0.35, `expected skewed digAffinity median < 0.35, got ${median}`);
+  assert.ok(affinities[affinities.length - 1] > 0.85, 'expected top avid diggers with high digAffinity');
+});
+
+test('Natural 3D U-turns: realistic duration, wall-aware turnDir, tfl/ta packing, Z-shift, and minimal non-pivot flips', () => {
+  const { rng, world, colony } = makeStarter(9797);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const engine = new SimulationEngine({ seed: 9797 });
+
+  const worker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  const queen = colony.getQueen();
+
+  // Wall-aware turnDir near front glass (+Z) vs back soil wall (-Z)
+  worker.angle = 0;
+  worker.facingLeft = false;
+  worker.turnProgress = -1;
+  worker.carrying = CARRY.NONE;
+  worker.alarmTimer = 0;
+  worker.z = 1.6;
+  assert.equal(colony._startPivotTurn(worker, Math.PI, world, rng), true);
+  assert.equal(worker.turnDir, 1, 'ant near front glass (z > 0.6) should turn inward (+1)');
+  assert.ok(worker.turnDuration >= 0.75, `expected worker turnDuration >= 0.75s, got ${worker.turnDuration}`);
+  const packed = engine._packAnt(worker);
+  assert.equal(packed.tfl, 0);
+  assert.equal(typeof packed.ta, 'number');
+  assert.equal(packed.td, 1);
+
+  const zBefore = worker.z;
+  for (let i = 0; i < 6; i++) colony._stepPivotTurn(worker, 0.1);
+  assert.ok(worker.z < zBefore, `expected z to shift inward during turnDir=1 turn, ${zBefore} -> ${worker.z}`);
+
+  worker.turnProgress = -1;
+  worker.angle = 0;
+  worker.facingLeft = false;
+  worker.z = -1.6;
+  assert.equal(colony._startPivotTurn(worker, Math.PI, world, rng), true);
+  assert.equal(worker.turnDir, -1, 'ant near back wall (z < -0.6) should turn outward (-1)');
+
+  // Queen turn is slower and more deliberate
+  queen.angle = 0;
+  queen.facingLeft = false;
+  queen.turnProgress = -1;
+  queen.z = 0;
+  assert.equal(colony._startPivotTurn(queen, Math.PI, world, rng), true);
+  assert.ok(queen.turnDuration >= 1.3, `expected queen turnDuration >= 1.3s, got ${queen.turnDuration}`);
+
+  // Full simulation run: surface reversals route through pivot turns instead of snapping facingLeft
+  const fresh = makeStarter(9898);
+  const prev = new Map(fresh.colony.ants.map((a) => [a.id, { fl: a.facingLeft, tp: a.turnProgress }]));
+  let pivotFlips = 0;
+  let nonPivotSurfFlips = 0;
+  for (let i = 0; i < 1600; i++) {
+    fresh.colony.step(fresh.world, 0.05, fresh.rng, env, 1_700_000_000_000 + i * 50);
+    for (const a of fresh.colony.ants) {
+      const p = prev.get(a.id);
+      if (p && a.facingLeft !== p.fl) {
+        if (a.turnProgress >= 0 || p.tp >= 0) pivotFlips++;
+        else if (a.y <= fresh.world.getSurfaceYMM(a.x) + 2) nonPivotSurfFlips++;
+      }
+      prev.set(a.id, { fl: a.facingLeft, tp: a.turnProgress });
+    }
+  }
+  assert.ok(pivotFlips > 0, 'expected continuous pivot flips during simulation');
+  assert.equal(nonPivotSurfFlips, 0, `expected 0 non-pivot surface facingLeft snaps, got ${nonPivotSurfFlips}`);
+});
+
+test('Loam-island brood delivery navigates around mid-tunnel island without looping', () => {
+  const { rng, world, colony } = makeStarter(9911);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 52, 6.0, rng, false);
+  const royal = world.carveChamber('royal', entX - 10, entY + 52, 14, 6.0, false);
+  // Open cavity around the intersection and insert a 3x4 mm loam island directly on the straight path
+  for (let gy = world.mmToCellY(entY + 34); gy <= world.mmToCellY(entY + 52); gy++) {
+    for (let gx = world.mmToCellX(entX - 14); gx <= world.mmToCellX(entX + 14); gx++) {
+      world._setCell(gx, gy, SOIL.AIR, 0, false);
+    }
+  }
+  for (let gy = world.mmToCellY(entY + 41); gy <= world.mmToCellY(entY + 45); gy++) {
+    for (let gx = world.mmToCellX(entX + 1); gx <= world.mmToCellX(entX + 4); gx++) {
+      world._setCell(gx, gy, SOIL.LOAM, 80, false);
+    }
+  }
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  world.moisture.fill(0.7);
+  colony.digTips = [];
+
+  const egg = {
+    id: colony._nextBroodId++,
+    stage: BROOD_STAGE.EGG,
+    x: entX + 6,
+    y: entY + 38,
+    progress: 0.1,
+    nutrition: 1.0,
+    drySec: 0,
+    carriedBy: null,
+  };
+  colony.brood = [egg];
+  const nurse = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  nurse.ageSec = 5 * DAY_SEC;
+  nurse.state = ANT_STATE.NURSE;
+  nurse.x = entX + 6.5;
+  nurse.y = entY + 38;
+  nurse.carrying = CARRY.EGG;
+  nurse.carryingId = egg.id;
+  egg.carriedBy = nurse.id;
+  nurse.stateTimer = 45;
+  colony._setDestination(nurse, royal.x - 4, world.getChamberFloorYMM(royal, royal.x - 4) - 0.55, world);
+
+  for (let i = 0; i < 260; i++) {
+    colony.step(world, 0.1, rng, env, 1_700_000_000_000 + i * 100);
+    assert.equal(world.isSolidMM(nurse.x, nurse.y), false, 'nurse should not penetrate loam island');
+    if (colony.stats.broodRelocated >= 1) break;
+  }
+  assert.ok(colony.stats.broodRelocated >= 1, `expected nurse to deliver egg around island, pos=(${nurse.x.toFixed(1)},${nurse.y.toFixed(1)}), target=(${nurse.targetX.toFixed(1)},${nurse.targetY.toFixed(1)})`);
+});
+
+test('Underground worker descends cleanly to floor goal instead of freezing in settledOverFloorGoal', () => {
+  const { rng, world, colony } = makeStarter(9922);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 42, 6.0, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 42, 14, 7.0, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  const worker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  const floorY = world.getChamberFloorYMM(royal, royal.x);
+  worker.x = royal.x + 0.3;
+  worker.y = floorY - 7.8; // 7 mm above floor target with |dx| < 1 mm
+  worker.angle = Math.PI * 0.5;
+  worker.state = ANT_STATE.REST;
+  worker.stateTimer = 60;
+  worker.waypointIds = null;
+  worker.detourPoints = null;
+  worker.targetX = royal.x;
+  worker.targetY = floorY - 0.8;
+
+  for (let i = 0; i < 80; i++) {
+    colony.step(world, 0.1, rng, env);
+  }
+  assert.ok(worker.y > floorY - 3.5, `expected worker to descend near floor (${floorY - 0.8}), stuck at y=${worker.y.toFixed(2)}`);
+});
+
+test('Unreachable pocket deadlock escalates cleanly to task yield, blacklisting, and cleared stale targets', () => {
+  const { rng, world, colony } = makeStarter(9933);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+
+  // Create two completely sealed subterranean cavities so target is genuinely unreachable
+  const c1 = world.carveChamber('living', entX - 40, entY + 48, 8, 5, false);
+  const c2 = world.carveChamber('royal', entX + 40, entY + 48, 8, 5, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: c1.x, y: c1.y, parentId: 'surface_entry' },
+    { id: 'node_ch_2', x: c2.x, y: c2.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  const egg = {
+    id: colony._nextBroodId++,
+    stage: BROOD_STAGE.EGG,
+    x: c1.x,
+    y: c1.y,
+    progress: 0.1,
+    nutrition: 1.0,
+    drySec: 0,
+    carriedBy: null,
+  };
+  colony.brood = [egg];
+
+  const nurse = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  nurse.x = c1.x;
+  nurse.y = c1.y;
+  nurse.state = ANT_STATE.NURSE;
+  nurse.carrying = CARRY.EGG;
+  nurse.carryingId = egg.id;
+  egg.carriedBy = nurse.id;
+  nurse.stateTimer = 120;
+  colony._setDestination(nurse, c2.x, c2.y, world);
+
+  for (let i = 0; i < 160; i++) {
+    colony.step(world, 0.1, rng, env);
+    assert.equal(world.isSolidMM(nurse.x, nurse.y), false, 'worker must never penetrate solid soil during escape');
+  }
+  assert.equal(nurse.state, ANT_STATE.REST, 'deadlocked worker should yield cleanly to REST');
+  assert.equal(nurse.carrying, CARRY.NONE, 'deadlocked worker should safely release carried egg');
+  assert.equal(egg.carriedBy, null, 'egg carriedBy must be cleared on task yield');
+  assert.ok(nurse._avoidBroodId === egg.id && nurse._avoidBroodTimer > 0, 'failed brood item should be blacklisted');
+  assert.ok(Math.hypot(nurse.targetX - nurse.x, nurse.targetY - nurse.y) < 3.0, 'stale unreachable target should be cleared');
+});
+
+test('Multi-seed underground loop-freedom stress test (seeds 1001 & 2025)', () => {
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  for (const seed of [1001, 2025]) {
+    const rng = new Mulberry32(seed);
+    const world = new World();
+    world.generateInitialTerrain(rng);
+    const colony = new Colony();
+    colony.initStarterColony(world, rng, 1_700_000_000_000);
+    for (let i = 0; i < 3500; i++) {
+      colony.step(world, 0.25, rng, env, 1_700_000_000_000 + i * 250);
+    }
+    colony.addFood(world, FOOD_TYPE.SEEDS, world.entranceX + 25, rng);
+    colony.addFood(world, FOOD_TYPE.PROTEIN, world.entranceX - 25, rng);
+
+    const hist = new Map();
+    for (let t = 0; t < 1600; t++) {
+      colony.step(world, 0.1, rng, env, 1_700_001_000_000 + t * 100);
+      if (t % 5 === 0) {
+        for (const a of colony.ants) {
+          if (!hist.has(a.id)) hist.set(a.id, []);
+          hist.get(a.id).push({ x: a.x, y: a.y, tx: a.targetX, ty: a.targetY });
+        }
+      }
+    }
+
+    const loops = [];
+    for (const [id, h] of hist) {
+      for (let s = 0; s + 80 <= h.length; s += 40) {
+        const win = h.slice(s, s + 80);
+        let pathLen = 0, minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, ug = 0, farGoal = 0;
+        for (let i = 0; i < win.length; i++) {
+          const p = win[i];
+          if (p.y > world.getSurfaceYMM(p.x) + 2) ug++;
+          if (Math.hypot(p.x - p.tx, p.y - p.ty) > 4) farGoal++;
+          if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+          if (i > 0) pathLen += Math.hypot(p.x - win[i - 1].x, p.y - win[i - 1].y);
+        }
+        const span = Math.hypot(maxX - minX, maxY - minY);
+        if (ug > 60 && farGoal > 60 && pathLen > 22 && span < 10) {
+          loops.push({ id, pathLen: +pathLen.toFixed(1), span: +span.toFixed(1) });
+          break;
+        }
+      }
+    }
+    assert.equal(loops.length, 0, `seed ${seed} had prolonged underground oscillation loops: ${JSON.stringify(loops)}`);
+  }
+});
+
+test('Food visual sizing consistency, intact carry/store lifecycle, and no phantom carry on finished morsel', () => {
+  // 1. Seed (millet & oat) and protein dimensions are deterministic, bounded to clear floor, and shrink via cbrt(mass)
+  let sawOat = false;
+  let sawMillet = false;
+  for (let id = 1; id <= 30; id++) {
+    const sFull = getFoodDimensionsMM('seeds', id, 1.0, 1.0);
+    const sRepeat = getFoodDimensionsMM('seeds', id, 1.0, 1.0);
+    assert.deepEqual(sFull, sRepeat, `seed #${id} dimensions must be deterministic`);
+    assert.ok(sFull.ry <= 0.66, `seed #${id} ry=${sFull.ry} should clear carried floor height`);
+    if (sFull.variant.subtype === 'oat') sawOat = true;
+    if (sFull.variant.subtype === 'millet') sawMillet = true;
+
+    const sHalf = getFoodDimensionsMM('seeds', id, 0.5, 1.0);
+    const sLow = getFoodDimensionsMM('seeds', id, 0.1, 1.0);
+    assert.ok(sFull.rx > sHalf.rx && sHalf.rx > sLow.rx, 'seed dimensions must shrink monotonically with mass');
+    assert.ok(Math.abs(sHalf.massScale - getFoodMassScale(0.5, 1.0)) < 1e-9);
+    assert.ok(Math.abs(sHalf.massScale - Math.cbrt(0.5)) < 1e-9);
+
+    const pFull = getFoodDimensionsMM('protein', id, 1.0, 1.0);
+    const pHalf = getFoodDimensionsMM('protein', id, 0.5, 1.0);
+    assert.ok(pFull.ry <= 0.66, `protein #${id} ry=${pFull.ry} should clear carried floor height`);
+    assert.ok(pFull.rx > pHalf.rx && pHalf.massScale < pFull.massScale);
+  }
+  assert.ok(sawOat && sawMillet, 'seeds should include both oat and millet variants');
+
+  // 2. Well-fed forager picks up dropped seed/protein intact, carries same id/mass into chamber, stores it seated on floor
+  const { rng, world, colony } = makeStarter(9944);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+  const granary = world.carveChamber('granary', entX, entY + 34, 14, 6.0, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: granary.x, y: granary.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  for (const type of [FOOD_TYPE.SEEDS, FOOD_TYPE.PROTEIN]) {
+    colony.food = [];
+    const dropX = entX + 18;
+    const [piece] = colony.addFood(world, type, dropX, rng);
+    const origId = piece.id;
+    const origMass = piece.mass;
+    const restOff = FOOD_REST_OFFSET_MM[type];
+    assert.ok(Math.abs(piece.y - (world.getSurfaceYMM(piece.x) - restOff)) < 0.05, `${type} should rest at surface - ${restOff}`);
+
+    const worker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+    worker.energy = 0.85;
+    worker.cropCarbs = 0.4;
+    worker.carrying = CARRY.NONE;
+    worker.carryingId = null;
+    worker.x = piece.x - 0.6;
+    worker.y = world.getSurfaceYMM(worker.x) - 0.8;
+    worker.state = ANT_STATE.HARVEST;
+    worker.targetX = piece.x;
+    worker.targetY = piece.y;
+    worker.stateTimer = 40;
+
+    colony.step(world, 0.25, rng, env);
+    assert.equal(piece.carriedBy, worker.id, `${type} should be carried by worker`);
+    assert.equal(worker.carryingId, origId, `${type} carrier should hold exact dropped item id`);
+    assert.equal(piece.mass, origMass, `well-fed forager should carry ${type} intact without instant pickup bite`);
+
+    // Arrive in granary/royal chamber and deposit intact piece onto chamber floor
+    worker.x = granary.x;
+    worker.y = world.getChamberFloorYMM(granary, granary.x) - 0.8;
+    worker.angle = 0;
+    worker.state = ANT_STATE.RETURN_FOOD;
+    worker.stateTimer = 60;
+    colony.step(world, 0.25, rng, env);
+
+    assert.equal(piece.carriedBy, null, `stored ${type} should clear carriedBy`);
+    assert.equal(piece.stored, true, `${type} should be marked stored inside chamber`);
+    assert.equal(piece.mass, origMass, `${type} should be stored with intact mass`);
+    const expectedY = world.getChamberFloorYMM(granary, piece.x) - restOff;
+    assert.ok(Math.abs(piece.y - expectedY) < 0.1, `stored ${type} y=${piece.y.toFixed(2)} should match floor - ${restOff} (${expectedY.toFixed(2)})`);
+
+    // Eating stored piece shrinks mass cleanly until consumed and removed
+    const eater = colony.ants.find((a) => a.caste === CASTE.WORKER);
+    for (let step = 0; step < 8 && colony.food.some((f) => f.id === origId); step++) {
+      const prevMass = piece.mass;
+      eater.energy = 0.3;
+      eater.cropCarbs = 0.0;
+      eater.carrying = CARRY.NONE;
+      eater.carryingId = null;
+      eater.x = piece.x;
+      eater.y = piece.y;
+      eater.state = ANT_STATE.HARVEST;
+      eater.targetX = piece.x;
+      eater.targetY = piece.y;
+      eater.stateTimer = 20;
+      colony.step(world, 0.25, rng, env);
+      if (colony.food.some((f) => f.id === origId)) {
+        assert.ok(piece.mass < prevMass, `eating stored ${type} should reduce mass`);
+      }
+    }
+    assert.equal(colony.food.some((f) => f.id === origId), false, `stored ${type} should be removed once mass <= 0.05`);
+  }
+
+  // 3. Hungry forager finishing a low-mass surface morsel removes it cleanly with no phantom carry
+  colony.food = [];
+  const [tiny] = colony.addFood(world, FOOD_TYPE.SEEDS, entX + 20, rng);
+  tiny.mass = 0.15;
+  const hungry = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  hungry.energy = 0.2;
+  hungry.carrying = CARRY.NONE;
+  hungry.carryingId = null;
+  hungry.x = tiny.x - 0.5;
+  hungry.y = world.getSurfaceYMM(hungry.x) - 0.8;
+  hungry.state = ANT_STATE.HARVEST;
+  hungry.targetX = tiny.x;
+  hungry.targetY = tiny.y;
+  hungry.stateTimer = 30;
+  colony.step(world, 0.25, rng, env);
+  assert.equal(colony.food.some((f) => f.id === tiny.id), false, 'finished surface morsel should be removed');
+  assert.equal(hungry.carrying, CARRY.NONE, 'worker must not enter phantom carry after eating last bite');
+  assert.equal(hungry.carryingId, null, 'carryingId must remain null after finishing morsel');
+});
+
+test('Burrow food drop-off avoids doorway rock crevices, spreads across open floor, and repairs legacy piles', () => {
+  // 1. storedZOff keeps underground seeds/protein forward in cavity behind frontSlab
+  for (let id = 1; id <= 30; id++) {
+    for (const t of ['seeds', 'protein']) {
+      const v = getFoodVisualVariant(t, id);
+      assert.ok(v.storedZOff >= 1.3 && v.storedZOff <= 2.3, `${t} #${id} storedZOff=${v.storedZOff} out of [1.3, 2.3]`);
+    }
+  }
+
+  // 2. Build a chamber mirroring doorway rock crevice on left side (x = ch.x - 10..-6)
+  const { rng, world, colony } = makeStarter(9955);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+  const ch = world.carveChamber('royal', entX + 26, entY + 34, 13.5, 5.6, false);
+  world._carveTunnelSegment(entX, entY + 30, ch.x - 6, ch.y - 1, 3.8, rng, false);
+  // Clear chamber cleanly first, then insert doorway stone crevice on left lip
+  for (let gy = world.mmToCellY(ch.y - ch.ry); gy <= world.mmToCellY(ch.y + ch.ry); gy++) {
+    for (let gx = world.mmToCellX(ch.x - ch.rx); gx <= world.mmToCellX(ch.x + ch.rx); gx++) {
+      const dx = (gx / 2 - ch.x) / ch.rx;
+      const dy = (gy / 2 - ch.y) / ch.ry;
+      if (dx * dx + dy * dy <= 0.88) world._setCell(gx, gy, SOIL.AIR, 0, false);
+    }
+  }
+  const creviceLeftX = ch.x - 8.5;
+  for (let gy = world.mmToCellY(ch.y + 0.5); gy <= world.mmToCellY(ch.y + 5.5); gy++) {
+    for (let gx = world.mmToCellX(ch.x - 12); gx <= world.mmToCellX(ch.x - 9.0); gx++) {
+      world._setCell(gx, gy, SOIL.STONE, 100, false);
+    }
+    for (let gx = world.mmToCellX(ch.x - 7.5); gx <= world.mmToCellX(ch.x - 5.0); gx++) {
+      world._setCell(gx, gy, SOIL.STONE, 100, false);
+    }
+  }
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: ch.x, y: ch.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  // Worker entering left doorway at ch.x - ch.rx * 0.62 must NOT drop prematurely
+  const [seed] = colony.addFood(world, FOOD_TYPE.SEEDS, entX + 12, rng);
+  const w = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  w.carrying = CARRY.SEED;
+  w.carryingId = seed.id;
+  seed.carriedBy = w.id;
+  colony._routeReturnFoodToChamber(w, world, ch, rng, colony.getQueen());
+  w.x = ch.x - ch.rx * 0.62;
+  w.y = ch.y - 0.5;
+  w.state = ANT_STATE.RETURN_FOOD;
+  w.stateTimer = 80;
+  colony.step(world, 0.25, rng, env);
+  assert.equal(seed.carriedBy, w.id, 'worker at chamber doorway must NOT drop food prematurely');
+  assert.equal(seed.stored, false, 'doorway food must not be marked stored yet');
+
+  // 3. Dropping 12 pieces spreads them across distinct open-floor X columns away from the crevice
+  colony.food = [];
+  const xs = new Set();
+  for (let i = 0; i < 12; i++) {
+    const [p] = colony.addFood(world, i % 2 === 0 ? FOOD_TYPE.SEEDS : FOOD_TYPE.PROTEIN, entX + 12, rng);
+    const spot = colony._findChamberStorageSpot(world, ch, p.type, rng, p.id);
+    p.x = spot.x;
+    p.y = spot.y;
+    p.stored = true;
+    assert.equal(world.isSolidMM(p.x, p.y), false, `stored piece #${p.id} must not be in solid soil`);
+    assert.ok(colony._isClearChamberFloorSpot(world, p.x, p.y), `stored piece #${p.id} must be on a clear chamber floor spot`);
+    assert.ok(
+      !(Math.abs(p.x - creviceLeftX) < 1.5 && p.y > ch.y + 1.5),
+      `stored piece #${p.id} at (${p.x.toFixed(2)}, ${p.y.toFixed(2)}) should avoid deep doorway rock crevice`
+    );
+    xs.add(Math.round(p.x));
+  }
+  assert.ok(xs.size >= 4, `expected 12 stored pieces spread across >= 4 distinct X columns, got ${xs.size}`);
+
+  // 4. Legacy crevice-trapped / overlapping pile is rescued onto open floor, and valid multi-layer piles stay intact
+  colony.food = [];
+  for (let i = 0; i < 10; i++) {
+    colony.food.push({
+      id: colony._nextFoodId++,
+      type: FOOD_TYPE.SEEDS,
+      x: creviceLeftX,
+      y: ch.y + 3.0,
+      mass: 1,
+      maxMass: 1,
+      carbs: 1,
+      protein: 0.35,
+      water: 0.05,
+      ageSec: 0,
+      spoilSec: 21 * DAY_SEC,
+      evapSec: null,
+      spoiled: false,
+      stored: true,
+      onMidden: false,
+      portable: true,
+      carriedBy: null,
+    });
+  }
+  colony.sanitizeLoadedState(world);
+  const rescuedXs = new Set();
+  for (const f of colony.food) {
+    assert.equal(world.isSolidMM(f.x, f.y), false, 'rescued piece must not be in solid soil');
+    assert.ok(colony._isClearChamberFloorSpot(world, f.x, f.y), `rescued piece at (${f.x.toFixed(1)}, ${f.y.toFixed(1)}) must have clear floor spot`);
+    rescuedXs.add(Math.round(f.x));
+  }
+  assert.ok(rescuedXs.size >= 3, `expected rescued legacy pile spread across open floor, got ${rescuedXs.size} columns`);
+
+  // Add an explicit supported 2-layer pile on open floor and verify second sanitizeLoadedState preserves layer height
+  const openSpot = colony._findChamberStorageSpot(world, ch, FOOD_TYPE.SEEDS, null, null);
+  const baseFloorY = world.getChamberFloorYMM(ch, openSpot.x) - FOOD_REST_OFFSET_MM.seeds;
+  const pBase = {
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: openSpot.x, y: baseFloorY,
+    mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+  };
+  const pTop = {
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: openSpot.x, y: baseFloorY - 0.62,
+    mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+  };
+  colony.food.push(pBase, pTop);
+  const yBefore = pTop.y;
+  colony.sanitizeLoadedState(world);
+  assert.ok(Math.abs(pTop.y - yBefore) < 0.05, `supported upper mound piece should stay at y=${yBefore}, got ${pTop.y}`);
+});
+
+test('Natural nest zoning, food routing away from queen, and forward queen chamber visibility', () => {
+  const { rng, world, colony } = makeStarter(9966);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 52, 4.0, rng, false);
+  const chUpper = world.carveChamber('royal', entX + 22, entY + 30, 13.5, 5.6, false);
+  const chDeep = world.carveChamber('royal', entX, entY + 52, 13.5, 5.6, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: chUpper.x, y: chUpper.y, parentId: 'surface_entry' },
+    { id: 'node_ch_2', x: chDeep.x, y: chDeep.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  // 1. Reconcile duplicate 'royal' chambers: deepest stays royal, shallow becomes granary
+  colony._reconcileChamberRoles(world);
+  assert.equal(chDeep.type, 'royal', 'deepest chamber should remain royal');
+  assert.equal(chUpper.type, 'granary', 'shallow duplicate royal chamber should become granary');
+
+  // 2. Routing: seeds & surplus protein go to granary; limited protein (< 6) goes to nursery when larvae exist
+  assert.equal(colony._selectFoodStorageChamber(world, CARRY.SEED).id, chUpper.id);
+  assert.equal(colony._selectFoodStorageChamber(world, CARRY.PROTEIN).id, chUpper.id);
+
+  const chNursery = world.carveChamber('nursery', entX - 24, entY + 56, 12, 5.4, false);
+  colony.brood.push({
+    id: colony._nextBroodId++, stage: BROOD_STAGE.LARVA, x: chNursery.x, y: chNursery.y,
+    progress: 0.2, nutrition: 0.5, drySec: 0, carriedBy: null,
+  });
+  assert.equal(colony._selectFoodStorageChamber(world, CARRY.PROTEIN).id, chNursery.id, 'protein should supply nursery with larvae');
+  for (let i = 0; i < 6; i++) {
+    colony.food.push({
+      id: colony._nextFoodId++, type: FOOD_TYPE.PROTEIN, x: chNursery.x, y: chNursery.y,
+      mass: 1, maxMass: 1, carbs: 0.2, protein: 1, water: 0.35, ageSec: 0, spoilSec: 5 * DAY_SEC,
+      evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+    });
+  }
+  assert.equal(colony._selectFoodStorageChamber(world, CARRY.PROTEIN).id, chUpper.id, 'surplus protein should route to granary');
+
+  // 3. Single shared chamber keeps cached food clear of the queen's resting spot
+  const singleWorld = new World();
+  singleWorld.generateInitialTerrain(rng);
+  const singleColony = new Colony();
+  singleColony.initStarterColony(singleWorld, rng, 1_700_000_000_000);
+  const sEntX = singleWorld.entranceX;
+  const sEntY = singleWorld.getNaturalSurfaceYMM(sEntX);
+  singleWorld._carveTunnelSegment(sEntX, sEntY - 0.5, sEntX, sEntY + 34, 4.0, rng, false);
+  const soloCh = singleWorld.carveChamber('royal', sEntX, sEntY + 34, 14.0, 5.8, false);
+  singleWorld.recomputeSurfaceProfile();
+  singleColony.digTips = [];
+  const soloQ = singleColony.getQueen();
+  soloQ.x = soloCh.x;
+  soloQ.y = singleWorld.getChamberFloorYMM(soloCh, soloCh.x) - 0.95;
+  const spot = singleColony._findChamberStorageSpot(singleWorld, soloCh, FOOD_TYPE.SEEDS, null, null);
+  assert.ok(Math.abs(spot.x - soloQ.x) >= 3.5, `shared-chamber food spot x=${spot.x.toFixed(2)} should stay clear of queen x=${soloQ.x.toFixed(2)}`);
+
+  // 4. Resting underground queen drifts forward toward z = +2.8 to stay visible
+  const queen = colony.getQueen();
+  queen.x = chDeep.x;
+  queen.y = world.getChamberFloorYMM(chDeep, chDeep.x) - 0.95;
+  queen.z = -0.6;
+  queen.targetX = queen.x;
+  queen.targetY = queen.y;
+  queen.waypointIds = null;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 80;
+  for (let i = 0; i < 40; i++) {
+    colony.step(world, 0.1, rng, env);
+  }
+  assert.ok(queen.z > 2.2 && queen.z <= 3.0, `expected resting queen to drift forward to ~2.8, got z=${queen.z.toFixed(2)}`);
+});
+
+test('Physical gravity drops mid-shaft food, undermined seeds, unsupported pile layers, brood, and corpses', () => {
+  const { rng, world, colony } = makeStarter(9977);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 46, 4.0, rng, false);
+  const ch = world.carveChamber('royal', entX, entY + 48, 13.5, 6.0, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: ch.x, y: ch.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+  const floorY = world.getChamberFloorYMM(ch, entX);
+
+  // 1. Mid-shaft food 30 mm above chamber floor falls smoothly to floorY - restOff
+  const midSeed = {
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: entX, y: floorY - 30,
+    mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+  };
+  colony.food = [midSeed];
+  const prevY0 = midSeed.y;
+  colony.step(world, 0.1, rng, env);
+  assert.ok(midSeed.y > prevY0, 'mid-shaft food should begin falling immediately');
+  assert.ok(midSeed.y < floorY - 20, 'mid-shaft food should accelerate smoothly rather than teleporting');
+  for (let i = 0; i < 40; i++) colony.step(world, 0.05, rng, env);
+  assert.ok(Math.abs(midSeed.y - (floorY - FOOD_REST_OFFSET_MM.seeds)) < 0.15, `expected landed seed at ${floorY - FOOD_REST_OFFSET_MM.seeds}, got ${midSeed.y}`);
+  assert.equal(midSeed._falling, undefined);
+
+  // 2. Excavating floor directly underneath a resting seed causes it to fall onto the new lower floor
+  const digX = entX + 5;
+  const oldFloor = world.getChamberFloorYMM(ch, digX);
+  const digSeed = {
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: digX, y: oldFloor - FOOD_REST_OFFSET_MM.seeds,
+    mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+  };
+  colony.food = [digSeed];
+  for (let gy = world.mmToCellY(oldFloor - 0.5); gy <= world.mmToCellY(oldFloor + 5.0); gy++) {
+    for (let gx = world.mmToCellX(digX - 1.5); gx <= world.mmToCellX(digX + 1.5); gx++) {
+      world._setCell(gx, gy, SOIL.AIR, 0, false);
+    }
+  }
+  const newFloor = world.findFloorYMM(digX, digSeed.y, 20);
+  assert.ok(newFloor > oldFloor + 3.0);
+  for (let i = 0; i < 30; i++) colony.step(world, 0.05, rng, env);
+  assert.ok(Math.abs(digSeed.y - (newFloor - FOOD_REST_OFFSET_MM.seeds)) < 0.15, `expected undermined seed at ${newFloor - FOOD_REST_OFFSET_MM.seeds}, got ${digSeed.y}`);
+
+  // 3. 2-layer pile stays supported while base exists; removing base causes upper piece to fall
+  const baseY = floorY - FOOD_REST_OFFSET_MM.seeds;
+  const pBase = {
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: entX - 4, y: baseY,
+    mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+  };
+  const pTop = {
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: entX - 4, y: baseY - 0.62,
+    mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+  };
+  colony.food = [pBase, pTop];
+  for (let i = 0; i < 10; i++) colony.step(world, 0.05, rng, env);
+  assert.ok(Math.abs(pTop.y - (baseY - 0.62)) < 0.05, 'upper piece should remain supported by base');
+  colony.food = [pTop];
+  for (let i = 0; i < 20; i++) colony.step(world, 0.05, rng, env);
+  assert.ok(Math.abs(pTop.y - baseY) < 0.1, `upper piece should drop onto floor when base removed, got ${pTop.y}`);
+
+  // 4. Uncarried brood and corpse mid-shaft fall cleanly to floor
+  const midBrood = {
+    id: colony._nextBroodId++, stage: BROOD_STAGE.EGG, x: entX, y: floorY - 22,
+    progress: 0.1, nutrition: 1, drySec: 0, carriedBy: null,
+  };
+  const midCorpse = {
+    id: colony._nextCorpseId++, caste: CASTE.WORKER, x: entX, y: floorY - 18,
+    angle: 0, deadSec: 0, onMidden: false, carriedBy: null,
+  };
+  colony.brood = [midBrood];
+  colony.corpses = [midCorpse];
+  for (let i = 0; i < 40; i++) colony.step(world, 0.05, rng, env);
+  assert.ok(Math.abs(midBrood.y - (floorY - 0.55)) < 0.15, `expected brood on floor, got ${midBrood.y}`);
+  assert.ok(Math.abs(midCorpse.y - (floorY - 0.60)) < 0.15, `expected corpse on floor, got ${midCorpse.y}`);
+});
+
+test('Doorway stone traversal at 20 Hz: queen crosses to royal chamber and worker exits granary without vibrating', () => {
+  const { rng, world, colony } = makeStarter(4421);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+
+  // Build main shaft, horizontal granary tunnel, granary (ch_1), and deeper royal (ch_2)
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 50, 4.0, rng, false);
+  const ch1 = world.carveChamber('granary', entX + 25, entY + 31, 13.5, 5.6, false);
+  const ch2 = world.carveChamber('royal', entX, entY + 49, 13.5, 5.6, false);
+  world._carveTunnelSegment(entX, entY + 30, ch1.x - ch1.rx * 0.6, entY + 31, 4.2, rng, false);
+
+  // Place a stone hump on the doorway floor between ch_1 and the main shaft, leaving a ~4.0 mm corridor above it
+  const humpX0 = world.mmToCellX(entX + 10);
+  const humpX1 = world.mmToCellX(entX + 16);
+  const humpTopY = entY + 30.8;
+  const humpTopGy = world.mmToCellY(humpTopY);
+  const humpBotGy = world.mmToCellY(entY + 35.5);
+  const ceilTopGy = world.mmToCellY(entY + 26.8);
+  for (let gx = humpX0; gx <= humpX1; gx++) {
+    for (let gy = ceilTopGy; gy < humpTopGy; gy++) {
+      world._setCell(gx, gy, SOIL.AIR, 0, false);
+    }
+    for (let gy = humpTopGy; gy <= humpBotGy; gy++) {
+      world._setCell(gx, gy, SOIL.STONE, 0, false);
+    }
+  }
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'shaft_mid', x: entX, y: entY + 16, parentId: 'surface_entry' },
+    { id: 'shaft_junc', x: entX, y: entY + 29, parentId: 'shaft_mid' },
+    { id: 'door_mid', x: entX + 10, y: entY + 29.8, parentId: 'shaft_junc' },
+    { id: 'door_east', x: entX + 19, y: entY + 30.8, parentId: 'door_mid' },
+    { id: 'node_ch_1', x: ch1.x, y: ch1.y, parentId: 'door_east' },
+    { id: 'shaft_low', x: entX, y: entY + 39, parentId: 'shaft_junc' },
+    { id: 'node_ch_2', x: ch2.x, y: ch2.y, parentId: 'shaft_low' },
+  ];
+  world.repairNavigationNodes();
+  colony.digTips = [];
+
+  // Put queen right beside the stone lip on the ch_1 side (reproducing live vibrating pose)
+  const queen = colony.getQueen();
+  queen.x = entX + 17.5;
+  queen.y = humpTopY + 0.5;
+  queen.z = 2.8;
+  queen.angle = -2.87;
+  queen.headAngle = -2.87;
+  queen.gasterAngle = -2.87;
+  queen.facingLeft = true;
+  queen.speed = 0.8;
+  queen.turnProgress = -1;
+  queen.pauseTimer = 0;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 45;
+  colony._constrainBodyInOpenAir(queen, world, 0);
+  colony._setDestination(queen, ch2.x, world.getChamberFloorYMM(ch2, ch2.x) - 0.95, world);
+
+  // Put a worker inside ch_1 heading out to the surface after delivery
+  const worker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  worker.x = ch1.x - 3.0;
+  worker.y = world.getChamberFloorYMM(ch1, ch1.x - 3.0) - 0.85;
+  worker.angle = Math.PI;
+  worker.headAngle = Math.PI;
+  worker.gasterAngle = Math.PI;
+  worker.facingLeft = true;
+  worker.speed = 0;
+  worker.turnProgress = -1;
+  worker.pauseTimer = 0;
+  worker.carrying = CARRY.NONE;
+  worker.state = ANT_STATE.FORAGE;
+  worker.stateTimer = 45;
+  colony._setDestination(worker, entX, world.getSurfaceYMM(entX) - 0.8, world);
+
+  // Park remaining workers safely away on surface
+  for (const a of colony.ants) {
+    if (a.id === queen.id || a.id === worker.id) continue;
+    a.x = entX + 55;
+    a.y = world.getSurfaceYMM(entX + 55) - 0.85;
+    a.state = ANT_STATE.REST;
+    a.targetX = a.x;
+    a.targetY = a.y;
+    a.stateTimer = 60;
+  }
+
+  let centerViol = 0;
+  let headViol = 0;
+  let gasterViol = 0;
+  let queenReachedCh2 = false;
+  let workerReachedShaftTop = false;
+  let queenPassedStone = false;
+
+  for (let i = 0; i < 700; i++) {
+    colony.step(world, 0.05, rng, env, 1_700_000_000_000 + i * 50);
+    if (queen.x < entX + 9) queenPassedStone = true;
+    if (Math.hypot(queen.x - ch2.x, queen.y - ch2.y) < ch2.rx) {
+      queenReachedCh2 = true;
+    }
+    if (worker.y < entY + 12) {
+      workerReachedShaftTop = true;
+    }
+    for (const a of [queen, worker]) {
+      const pts = colony.getAntSegmentPoints(a);
+      if (world.isSolidMM(a.x, a.y)) centerViol++;
+      if (world.isSolidMM(pts.headX, pts.headY)) headViol++;
+      if (world.isSolidMM(pts.gasterX, pts.gasterY)) gasterViol++;
+    }
+  }
+
+  assert.equal(queenPassedStone, true, `expected queen to crest doorway stone, ended at (${queen.x.toFixed(2)}, ${queen.y.toFixed(2)})`);
+  assert.equal(queenReachedCh2, true, `expected queen to reach ch_2 within 35s, ended at (${queen.x.toFixed(2)}, ${queen.y.toFixed(2)})`);
+  assert.equal(workerReachedShaftTop, true, `expected worker to exit ch_1 toward surface, ended at (${worker.x.toFixed(2)}, ${worker.y.toFixed(2)})`);
+  assert.equal(centerViol, 0, `expected 0 center soil penetrations, got ${centerViol}`);
+  assert.equal(headViol, 0, `expected 0 head soil penetrations, got ${headViol}`);
+  assert.equal(gasterViol, 0, `expected 0 gaster soil penetrations, got ${gasterViol}`);
+});
+
+test('Post-delivery REST routing, underground FORAGE launch, HARVEST retarget, and stair-stepped vertical shaft descent', () => {
+  const { rng, world, colony } = makeStarter(7722);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 50, 4.0, rng, false);
+  const ch1 = world.carveChamber('granary', entX + 24, entY + 30, 13.5, 5.6, false);
+  const ch2 = world.carveChamber('royal', entX, entY + 48, 13.5, 5.6, false);
+  world._carveTunnelSegment(entX, entY + 30, ch1.x - ch1.rx * 0.5, entY + 30, 4.2, rng, false);
+
+  // Add realistic 0.5 mm stair-steps along the left wall of the vertical shaft
+  const leftWallX = entX - 2.5;
+  for (let y = entY + 8; y <= entY + 24; y += 1.0) {
+    const gx = world.mmToCellX(leftWallX);
+    const gy = world.mmToCellY(y);
+    world._setCell(gx, gy, SOIL.SAND, 10, false);
+  }
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'shaft_mid', x: entX, y: entY + 18, parentId: 'surface_entry' },
+    { id: 'shaft_junc', x: entX, y: entY + 30, parentId: 'shaft_mid' },
+    { id: 'node_ch_1', x: ch1.x, y: ch1.y, parentId: 'shaft_junc' },
+    { id: 'node_ch_2', x: ch2.x, y: ch2.y, parentId: 'shaft_junc' },
+  ];
+  world.repairNavigationNodes();
+  colony.digTips = [];
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const wDeliver = workers[0];
+  const wForage = workers[1];
+  const wHarvestA = workers[2];
+  const wHarvestB = workers[3];
+  const wShaft = workers[4];
+
+  // Park unused ants on the far right surface
+  for (const a of colony.ants) {
+    if ([wDeliver.id, wForage.id, wHarvestA.id, wHarvestB.id, wShaft.id].includes(a.id)) continue;
+    a.x = entX + 70;
+    a.y = world.getSurfaceYMM(entX + 70) - 0.85;
+    a.state = ANT_STATE.REST;
+    a.targetX = a.x;
+    a.targetY = a.y;
+    a.stateTimer = 80;
+  }
+
+  // (a) Worker finishing RETURN_FOOD in ch_1 with NO surface food immediately routes to ch_2 (REST)
+  const deliveredSeed = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: ch1.x,
+    y: ch1.y,
+    mass: 1,
+    maxMass: 1,
+    carbs: 1,
+    protein: 0.3,
+    water: 0.05,
+    ageSec: 0,
+    spoilSec: 21 * DAY_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored: false,
+    onMidden: false,
+    portable: true,
+    carriedBy: wDeliver.id,
+  };
+  colony.food = [deliveredSeed];
+  wDeliver.x = ch1.x;
+  wDeliver.y = world.getChamberFloorYMM(ch1, ch1.x) - 0.85;
+  wDeliver.carrying = CARRY.SEED;
+  wDeliver.carryingId = deliveredSeed.id;
+  wDeliver.carryingMeta = 1;
+  wDeliver.state = ANT_STATE.RETURN_FOOD;
+  wDeliver.targetX = ch1.x;
+  wDeliver.targetY = wDeliver.y;
+  wDeliver.stateTimer = 80;
+  wDeliver.pauseTimer = 0;
+  wDeliver.turnProgress = -1;
+  const delivStartX = wDeliver.x;
+  const delivStartY = wDeliver.y;
+
+  // (b) Underground worker transitioning to FORAGE with stale underground target launches upward immediately
+  wForage.x = ch2.x + 2;
+  wForage.y = world.getChamberFloorYMM(ch2, ch2.x + 2) - 0.85;
+  wForage.state = ANT_STATE.FORAGE;
+  wForage.targetX = wForage.x;
+  wForage.targetY = wForage.y;
+  wForage.waypointIds = null;
+  wForage.detourPoints = null;
+  wForage.stateTimer = 30;
+  wForage.pauseTimer = 0;
+  wForage.turnProgress = -1;
+
+  // (c) Two workers in HARVEST targeting the same piece when a second piece is 6 mm away
+  const hX1 = entX - 42;
+  const hX2 = entX - 48;
+  const food1 = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: hX1,
+    y: world.getSurfaceYMM(hX1) - FOOD_REST_OFFSET_MM.seeds,
+    mass: 1, maxMass: 1, carbs: 1, protein: 0.3, water: 0.05,
+    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: false, onMidden: false, portable: true, carriedBy: null,
+  };
+  const food2 = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: hX2,
+    y: world.getSurfaceYMM(hX2) - FOOD_REST_OFFSET_MM.seeds,
+    mass: 1, maxMass: 1, carbs: 1, protein: 0.3, water: 0.05,
+    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: false, onMidden: false, portable: true, carriedBy: null,
+  };
+  // Place harvest pieces on the far left surface after checking (a) — use a dedicated step loop below for clean isolation
+  wHarvestA.x = hX1 + 1.0;
+  wHarvestA.y = world.getSurfaceYMM(hX1 + 1.0) - 0.85;
+  wHarvestA.angle = Math.PI;
+  wHarvestA.facingLeft = true;
+  wHarvestA.state = ANT_STATE.HARVEST;
+  wHarvestA.targetX = food1.x;
+  wHarvestA.targetY = food1.y;
+  wHarvestA.stateTimer = 45;
+  wHarvestA.pauseTimer = 0;
+  wHarvestA.turnProgress = -1;
+
+  wHarvestB.x = hX1 + 1.5;
+  wHarvestB.y = world.getSurfaceYMM(hX1 + 1.5) - 0.85;
+  wHarvestB.angle = Math.PI;
+  wHarvestB.facingLeft = true;
+  wHarvestB.state = ANT_STATE.HARVEST;
+  wHarvestB.targetX = food1.x;
+  wHarvestB.targetY = food1.y;
+  wHarvestB.stateTimer = 45;
+  wHarvestB.pauseTimer = 0;
+  wHarvestB.turnProgress = -1;
+
+  // (d) Worker walking slowly (REST) down a stair-stepped vertical shaft
+  wShaft.x = entX - 1.2;
+  wShaft.y = entY + 8.5;
+  wShaft.angle = Math.PI * 0.5;
+  wShaft.headAngle = Math.PI * 0.5;
+  wShaft.gasterAngle = Math.PI * 0.5;
+  wShaft.facingLeft = false;
+  wShaft.state = ANT_STATE.REST;
+  wShaft.stateTimer = 40;
+  wShaft.pauseTimer = 0;
+  wShaft.turnProgress = -1;
+  colony._setDestination(wShaft, ch2.x, world.getChamberFloorYMM(ch2, ch2.x) - 0.85, world);
+  const shaftStartY = wShaft.y;
+
+  // Step 1 tick to check immediate (a) RETURN_FOOD -> REST routing and (b) underground FORAGE launch
+  colony.step(world, 0.05, rng, env, 1_700_000_000_000);
+  assert.equal(wDeliver.state, ANT_STATE.REST, 'expected post-delivery worker with no surface food to enter REST');
+  assert.ok(
+    Math.hypot(wDeliver.targetX - ch2.x, wDeliver.targetY - ch2.y) < ch2.rx,
+    `expected post-delivery REST target inside royal ch_2, got (${wDeliver.targetX.toFixed(1)}, ${wDeliver.targetY.toFixed(1)})`
+  );
+  assert.ok(
+    wForage.targetY <= world.getSurfaceYMM(wForage.targetX) + 4,
+    `expected underground FORAGE worker to launch toward surface immediately, got targetY=${wForage.targetY.toFixed(1)}`
+  );
+
+  // Now add the two surface food pieces for (c) HARVEST retarget check
+  colony.food.push(food1, food2);
+  let secondPickedUp = false;
+  for (let i = 1; i <= 120; i++) {
+    colony.step(world, 0.05, rng, env, 1_700_000_000_000 + i * 50);
+    if (wHarvestB.carrying === CARRY.SEED && wHarvestB.carryingId === food2.id) {
+      secondPickedUp = true;
+    }
+    if (wHarvestA.carrying === CARRY.SEED && wHarvestA.carryingId === food2.id) {
+      secondPickedUp = true;
+    }
+  }
+  assert.equal(secondPickedUp, true, 'expected second HARVEST worker to retarget and pick up nearby second seed within 6s');
+  assert.ok(
+    Math.hypot(wDeliver.x - delivStartX, wDeliver.y - delivStartY) > 5.0,
+    `expected post-delivery worker to move > 5 mm away from drop-off spot, moved ${Math.hypot(wDeliver.x - delivStartX, wDeliver.y - delivStartY).toFixed(2)}`
+  );
+
+  // Run remaining 9s (total 15s = 300 ticks) for stair-stepped vertical shaft descent check
+  for (let i = 121; i <= 300; i++) {
+    colony.step(world, 0.05, rng, env, 1_700_000_000_000 + i * 50);
+  }
+  assert.ok(
+    wShaft.y - shaftStartY > 10.0,
+    `expected REST worker to descend > 10 mm down stair-stepped shaft in 15s, moved ${(wShaft.y - shaftStartY).toFixed(2)}`
+  );
+});
+
+test('Natural food pickup and deposit: zero cross-chamber jump, jaw-aligned drop, Z continuity, and pickup/put-down pauses', () => {
+  const { rng, world, colony } = makeStarter(9988);
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+  const granary = world.carveChamber('granary', entX + 20, entY + 34, 15, 6.2, false);
+  world._carveTunnelSegment(entX, entY + 34, granary.x - granary.rx * 0.5, entY + 34, 4.2, rng, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'shaft_junc', x: entX, y: entY + 34, parentId: 'surface_entry' },
+    { id: 'node_ch_1', x: granary.x, y: granary.y, parentId: 'shaft_junc' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  // 1. Crowded granary center (6 stored seeds spanning center X) — worker must walk to open spot, never teleport across chamber
+  colony.food = [];
+  for (let i = 0; i < 6; i++) {
+    const cx = granary.x - 1.0 + (i % 2) * 1.1;
+    const fy = world.getChamberFloorYMM(granary, cx) - FOOD_REST_OFFSET_MM.seeds - Math.floor(i / 2) * 0.62;
+    colony.food.push({
+      id: colony._nextFoodId++,
+      type: FOOD_TYPE.SEEDS,
+      x: cx,
+      y: fy,
+      z: 1.7,
+      mass: 1,
+      maxMass: 1,
+      carbs: 1,
+      protein: 0.35,
+      water: 0.05,
+      ageSec: 0,
+      spoilSec: 21 * DAY_SEC,
+      evapSec: null,
+      spoiled: false,
+      stored: true,
+      onMidden: false,
+      portable: true,
+      carriedBy: null,
+    });
+  }
+
+  const carriedSeed = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: granary.x - 1.2,
+    y: granary.y,
+    z: 1.5,
+    mass: 1,
+    maxMass: 1,
+    carbs: 1,
+    protein: 0.35,
+    water: 0.05,
+    ageSec: 0,
+    spoilSec: 21 * DAY_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored: false,
+    onMidden: false,
+    portable: true,
+    carriedBy: null,
+  };
+  colony.food.push(carriedSeed);
+
+  const worker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  for (const a of colony.ants) {
+    if (a.id === worker.id) continue;
+    a.x = entX + 65;
+    a.y = world.getSurfaceYMM(entX + 65) - 0.85;
+    a.state = ANT_STATE.REST;
+    a.stateTimer = 80;
+  }
+
+  worker.x = granary.x - 0.5;
+  worker.y = world.getChamberFloorYMM(granary, worker.x) - 0.85;
+  worker.z = 1.65;
+  worker.angle = 0;
+  worker.facingLeft = false;
+  worker.carrying = CARRY.SEED;
+  worker.carryingId = carriedSeed.id;
+  worker.carryingMeta = 1;
+  carriedSeed.carriedBy = worker.id;
+  worker.state = ANT_STATE.RETURN_FOOD;
+  worker.targetX = granary.x;
+  worker.targetY = world.getChamberFloorYMM(granary, granary.x) - 0.85;
+  worker.stateTimer = 80;
+  worker.pauseTimer = 0;
+  worker.pauseKind = 0;
+  worker.turnProgress = -1;
+
+  let depositTick = -1;
+  let workerXAtDrop = 0;
+  let workerZAtDrop = 0;
+  let pauseKindAtDrop = 0;
+  let pauseTimerAtDrop = 0;
+  let resumedAfterPause = false;
+
+  for (let i = 0; i < 120; i++) {
+    colony.step(world, 0.05, rng, env, 1_700_000_000_000 + i * 50);
+    if (depositTick < 0 && carriedSeed.carriedBy === null) {
+      depositTick = i;
+      workerXAtDrop = worker.x;
+      workerZAtDrop = worker.z;
+      pauseKindAtDrop = worker.pauseKind;
+      pauseTimerAtDrop = worker.pauseTimer;
+    } else if (depositTick >= 0 && i > depositTick + 12 && worker.pauseTimer <= 0 && worker.pauseKind === 0) {
+      resumedAfterPause = true;
+    }
+  }
+
+  assert.ok(depositTick >= 0, 'expected worker to walk to open granary spot and deposit seed');
+  assert.ok(
+    Math.abs(carriedSeed.x - workerXAtDrop) <= 3.0,
+    `seed jumped ${Math.abs(carriedSeed.x - workerXAtDrop).toFixed(2)} mm from worker jaws on deposit (expected <= 3.0 mm)`
+  );
+  assert.ok(Number.isFinite(carriedSeed.z), 'deposited seed must persist finite z coordinate');
+  assert.ok(
+    Math.abs(carriedSeed.z - workerZAtDrop) <= 0.35,
+    `seed z=${carriedSeed.z} snapped away from worker z=${workerZAtDrop}`
+  );
+  assert.equal(pauseKindAtDrop, 5, 'deposit must trigger natural put-down pauseKind=5');
+  assert.ok(pauseTimerAtDrop > 0.2, `expected pauseTimer > 0.2s on deposit, got ${pauseTimerAtDrop}`);
+  assert.equal(resumedAfterPause, true, 'worker must resume moving smoothly after put-down pause');
+
+  // 2. Surface pickup aligns worker Z toward seed Z, waits until within 2.6 mm, and triggers pauseKind=4
+  const pickX = entX - 38;
+  const pickSeed = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: pickX,
+    y: world.getSurfaceYMM(pickX) - FOOD_REST_OFFSET_MM.seeds,
+    z: 1.6,
+    mass: 1,
+    maxMass: 1,
+    carbs: 1,
+    protein: 0.35,
+    water: 0.05,
+    ageSec: 0,
+    spoilSec: 21 * DAY_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored: false,
+    onMidden: false,
+    portable: true,
+    carriedBy: null,
+  };
+  colony.food.push(pickSeed);
+
+  const picker = colony.ants.find((a) => a.caste === CASTE.WORKER && a.id !== worker.id);
+  picker.energy = 0.9;
+  picker.carrying = CARRY.NONE;
+  picker.carryingId = null;
+  picker.x = pickX + 6.0;
+  picker.y = world.getSurfaceYMM(pickX + 6.0) - 0.85;
+  picker.z = -1.2;
+  picker.angle = Math.PI;
+  picker.facingLeft = true;
+  picker.state = ANT_STATE.HARVEST;
+  picker.targetX = pickSeed.x;
+  picker.targetY = pickSeed.y;
+  picker.stateTimer = 60;
+  picker.pauseTimer = 0;
+  picker.pauseKind = 0;
+  picker.turnProgress = -1;
+
+  let pickupDist = Infinity;
+  let pickPauseKind = 0;
+  let pickPauseTimer = 0;
+  let zMovedCloser = false;
+
+  for (let i = 0; i < 100; i++) {
+    const prevZDiff = Math.abs(picker.z - pickSeed.z);
+    colony.step(world, 0.05, rng, env, 1_700_000_010_000 + i * 50);
+    if (pickSeed.carriedBy === null && Math.abs(picker.z - pickSeed.z) < prevZDiff - 0.01) {
+      zMovedCloser = true;
+    }
+    if (pickSeed.carriedBy === picker.id) {
+      pickupDist = Math.abs(picker.x - pickX);
+      pickPauseKind = picker.pauseKind;
+      pickPauseTimer = picker.pauseTimer;
+      break;
+    }
+  }
+
+  assert.equal(pickSeed.carriedBy, picker.id, 'picker should pick up target surface seed');
+  assert.equal(zMovedCloser, true, 'picker must smoothly drift z toward seed z before pickup');
+  assert.ok(pickupDist <= 2.75, `expected pickup within mandible reach (<= 2.75 mm), got ${pickupDist.toFixed(2)} mm`);
+  assert.equal(pickPauseKind, 4, 'pickup must trigger natural grasp pauseKind=4');
+  assert.ok(pickPauseTimer > 0.2, `expected pauseTimer > 0.2s on pickup, got ${pickPauseTimer}`);
+});
+
+test('Outward pheromone trail following uses Deneubourg choice, walks to far tip without reversing, and gates non-food trail laying', () => {
+  const { rng, world, colony } = makeStarter(12001);
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 32, 4.0, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 32, 14, 6.0, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  // 1. Place seed patch 55 mm right of entrance (beyond 15 mm direct seed odor range) & lay trail from entrance to patch
+  const patchX = entX + 55;
+  const [seed] = colony.addFood(world, FOOD_TYPE.SEEDS, patchX, rng);
+  for (let dx = 2; dx <= 52; dx += 2) {
+    world.depositPheromone('trail', entX + dx, world.getSurfaceYMM(entX + dx), 0.72);
+  }
+  // Weak competing trail on the left
+  for (let dx = 2; dx <= 20; dx += 2) {
+    world.depositPheromone('trail', entX - dx, world.getSurfaceYMM(entX - dx), 0.08);
+  }
+
+  // Verify Deneubourg nonlinear choice overwhelmingly selects the stronger right trail
+  let choseRight = 0;
+  for (let i = 0; i < 60; i++) {
+    if (colony._chooseTrailDirectionFromEntrance(world, rng) === 1) choseRight++;
+  }
+  assert.ok(choseRight >= 48, `expected strong Deneubourg preference for right trail, got ${choseRight}/60`);
+
+  // Naive outgoing forager at entrance follows the trail outward all the way to the distant patch
+  const scout = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  scout.x = entX + 1.0;
+  scout.y = world.getSurfaceYMM(entX + 1.0) - 0.8;
+  scout.z = 0;
+  scout.angle = 0;
+  scout.facingLeft = false;
+  scout.state = ANT_STATE.FORAGE;
+  scout.memoryFoodX = null;
+  scout.memoryFoodStrength = 0;
+  scout._trailFollowDir = 0;
+  scout.targetX = scout.x;
+  scout.targetY = scout.y;
+  scout.stateTimer = 0;
+  scout.greetCooldown = 999;
+
+  for (const a of colony.ants) {
+    if (a.id === scout.id || a.caste === CASTE.QUEEN) continue;
+    a.x = entX - 75;
+    a.y = world.getSurfaceYMM(entX - 75) - 0.8;
+    a.state = ANT_STATE.REST;
+    a.stateTimer = 999;
+  }
+
+  // Without trail, food at +55 mm must NOT be directly telepathically detected at entrance
+  world.pheromoneTrail.fill(0);
+  assert.equal(colony._findBestFood(scout, world), null, 'distant seed at +55 mm must be outside direct odor range');
+  // Restore right trail and walk outward
+  for (let dx = 2; dx <= 52; dx += 2) {
+    world.depositPheromone('trail', entX + dx, world.getSurfaceYMM(entX + dx), 0.72);
+  }
+
+  let reachedPatch = false;
+  let maxX = scout.x;
+  let minXAfterLaunch = Infinity;
+  for (let i = 0; i < 400; i++) {
+    colony.step(world, 0.1, rng, env);
+    if (scout.x > maxX) maxX = scout.x;
+    if (maxX > entX + 14 && scout.state === ANT_STATE.FORAGE && scout.x < minXAfterLaunch) {
+      minXAfterLaunch = scout.x;
+    }
+    if (scout.state === ANT_STATE.HARVEST || scout.carrying === CARRY.SEED || Math.abs(scout.x - patchX) < 16) {
+      reachedPatch = true;
+      break;
+    }
+  }
+  assert.ok(colony.stats.trailRecruits >= 1, 'expected trailRecruits stat to increment');
+  assert.ok(reachedPatch, `expected forager to follow trail outward to distant seed patch (+55 mm), maxX=${maxX.toFixed(1)}, entX=${entX.toFixed(1)}`);
+  assert.ok(minXAfterLaunch >= entX + 10, `forager reversed toward entrance peak during outward trail following (minX=${minXAfterLaunch.toFixed(1)})`);
+  assert.ok(seed, 'seed fixture exists');
+
+  // 2. Non-food returns (water drinking & royal-chamber housekeeping) must NOT lay pheromoneTrail
+  scout.x = entX - 75;
+  scout.y = world.getSurfaceYMM(entX - 75) - 0.8;
+  scout.state = ANT_STATE.REST;
+  scout.carrying = CARRY.NONE;
+  scout.carryingId = null;
+  scout._layFoodTrail = false;
+  scout.stateTimer = 999;
+  world.pheromoneTrail.fill(0);
+  const drinker = colony.ants.find((a) => a.caste === CASTE.WORKER && a.id !== scout.id);
+  const queen = colony.getQueen();
+  queen.x = royal.x;
+  queen.y = world.getChamberFloorYMM(royal, royal.x) - 0.95;
+  queen.hydration = 0.45;
+  drinker.x = world.waterDish.x + world.waterDish.widthMM * 0.5;
+  drinker.y = world.getWaterDishRimYMM() - 0.8;
+  drinker.hydration = 0.4;
+  drinker.state = ANT_STATE.DRINK;
+  drinker.targetX = drinker.x;
+  drinker.targetY = drinker.y;
+  drinker.carrying = CARRY.NONE;
+  drinker._layFoodTrail = false;
+  drinker.stateTimer = 40;
+  for (let i = 0; i < 40; i++) {
+    colony.step(world, 0.1, rng, env);
+  }
+  assert.equal(drinker.state, ANT_STATE.RETURN_FOOD, 'thirsty queen should prompt returning water carrier');
+  assert.equal(drinker._layFoodTrail, false, 'water return must not set _layFoodTrail');
+  let maxWaterTrail = 0;
+  for (let i = 0; i < world.pheromoneTrail.length; i++) {
+    if (world.pheromoneTrail[i] > maxWaterTrail) maxWaterTrail = world.pheromoneTrail[i];
+  }
+  assert.equal(maxWaterTrail, 0, `water carrier must not deposit recruitment trail, got max=${maxWaterTrail}`);
+});
+
+test('Home pheromone biases exploration and brood pheromone guides nurses to brood chamber', () => {
+  const { rng, world, colony } = makeStarter(12002);
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 42, 4.0, rng, false);
+  const chLeft = world.carveChamber('living', entX - 24, entY + 42, 13, 5.6, false);
+  const chRight = world.carveChamber('nursery', entX + 24, entY + 42, 13, 5.6, false);
+  world._carveTunnelSegment(entX, entY + 42, chLeft.x + 8, chLeft.y, 4.0, rng, false);
+  world._carveTunnelSegment(entX, entY + 42, chRight.x - 8, chRight.y, 4.0, rng, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'shaft_bot', x: entX, y: entY + 42, parentId: 'surface_entry' },
+    { id: 'node_ch_1', x: chLeft.x, y: chLeft.y, parentId: 'shaft_bot' },
+    { id: 'node_ch_2', x: chRight.x, y: chRight.y, parentId: 'shaft_bot' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+  world.moisture.fill(0.7);
+
+  // Surface home odor directional bias
+  world.pheromoneHome.fill(0);
+  world.depositPheromone('home', entX - 8, world.getSurfaceYMM(entX - 8), 0.6);
+  assert.equal(colony._sampleSurfaceHomeDir(world, entX), -1, 'home odor peak left should bias direction -1');
+
+  // Brood pheromone in chRight attracts young resting nurse & guides brood tending
+  world.pheromoneBrood.fill(0);
+  const larvaLeft = {
+    id: colony._nextBroodId++,
+    stage: BROOD_STAGE.EGG,
+    x: chLeft.x,
+    y: world.getChamberFloorYMM(chLeft, chLeft.x) - 0.55,
+    progress: 0.1,
+    nutrition: 1,
+    drySec: 0,
+    carriedBy: null,
+  };
+  const larvaRight = {
+    id: colony._nextBroodId++,
+    stage: BROOD_STAGE.EGG,
+    x: chRight.x,
+    y: world.getChamberFloorYMM(chRight, chRight.x) - 0.55,
+    progress: 0.1,
+    nutrition: 1,
+    drySec: 0,
+    carriedBy: null,
+  };
+  colony.brood = [larvaLeft, larvaRight];
+  world._paintFieldDisk(world.pheromoneBrood, chRight.x, chRight.y, 16, 0.85);
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const [nurse, retinueA, retinueB] = workers;
+  const queen = colony.getQueen();
+  queen.x = chLeft.x - 40;
+  queen.y = chLeft.y;
+  // Fill queen's retinue so the unassigned nurse tends brood guided by brood pheromone
+  for (const r of [retinueA, retinueB]) {
+    r.state = ANT_STATE.NURSE;
+    r.x = queen.x + 2.5;
+    r.y = queen.y;
+    r.stateTimer = 999;
+  }
+  nurse.ageSec = 6 * DAY_SEC;
+  nurse.x = entX;
+  nurse.y = entY + 42;
+  nurse.state = ANT_STATE.NURSE;
+  nurse.stateTimer = 0;
+  nurse.targetX = nurse.x;
+  nurse.targetY = nurse.y;
+  nurse.queenTendCooldown = 999;
+
+  let choseRightBrood = 0;
+  for (let i = 0; i < 12; i++) {
+    nurse.x = entX;
+    nurse.y = entY + 42;
+    nurse.targetX = nurse.x;
+    nurse.targetY = nurse.y;
+    nurse.state = ANT_STATE.NURSE;
+    nurse.stateTimer = 0;
+    nurse.pauseTimer = 0;
+    colony.step(world, 0.1, rng, env);
+    if (nurse.targetX > entX + 6) choseRightBrood++;
+  }
+  assert.ok(choseRightBrood >= 1, `expected brood pheromone in chRight to attract nurse, got ${choseRightBrood}`);
+});
+
+test('Tactile communication: antennation, queen-scent relay, tactile alarm, allogrooming, brood grooming, and liquid trophallaxis', () => {
+  const { rng, world, colony } = makeStarter(12003);
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 34, 15, 6.2, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+  world.moisture.fill(0.7);
+  const floorY = world.getChamberFloorYMM(royal, royal.x);
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const queen = colony.getQueen();
+  queen.x = royal.x + 8;
+  queen.y = floorY - 0.95;
+  queen.z = 2.0;
+  queen.speed = 0;
+  queen.state = ANT_STATE.REST;
+  queen.pauseTimer = 0;
+  queen.turnProgress = -1;
+
+  // Park unused workers on surface
+  for (const a of workers.slice(4)) {
+    a.x = entX + 75;
+    a.y = world.getSurfaceYMM(entX + 75) - 0.8;
+    a.state = ANT_STATE.REST;
+    a.stateTimer = 999;
+  }
+
+  // 1. Returning food-laden worker antennates resting worker, raising forageStimulus & relaying queen scent
+  const [retW, waitW, alarmW, groomW] = workers;
+  retW.x = royal.x - 4.0;
+  retW.y = floorY - 0.8;
+  retW.z = 2.0;
+  retW.angle = 0;
+  retW.facingLeft = false;
+  retW.state = ANT_STATE.RETURN_FOOD;
+  retW.carrying = CARRY.SEED;
+  retW.cropCarbs = 0.7;
+  retW.greetCooldown = 0;
+  retW.pauseTimer = 0;
+  retW.turnProgress = -1;
+  retW.queenContactAgeSec = 10; // freshly touched queen
+  retW.targetX = royal.x + 4;
+  retW.targetY = floorY - 0.8;
+
+  waitW.x = royal.x - 1.5;
+  waitW.y = floorY - 0.8;
+  waitW.z = 1.6;
+  waitW.angle = 0;
+  waitW.facingLeft = false;
+  waitW.state = ANT_STATE.REST;
+  waitW.speed = 0;
+  waitW.greetCooldown = 0;
+  waitW.pauseTimer = 0;
+  waitW.turnProgress = -1;
+  waitW.forageStimulus = 0;
+  waitW.queenContactAgeSec = 9999;
+
+  for (let i = 0; i < 12; i++) {
+    colony.step(world, 0.05, rng, env);
+    if (colony.stats.antennationCount >= 1) break;
+  }
+  assert.ok(colony.stats.antennationCount >= 1, 'expected returning worker to antennate resting worker');
+  assert.equal(retW.pauseKind, 2, 'antennating worker should enter pauseKind=2');
+  assert.ok(waitW.forageStimulus >= 0.5, `expected antennation to raise waitW forageStimulus, got ${waitW.forageStimulus}`);
+  assert.ok(waitW.queenContactAgeSec < 300, `expected queen cuticular scent relay, got ${waitW.queenContactAgeSec}`);
+
+  // 2. Tactile alarm propagation with ZERO alarm pheromone in the air
+  world.pheromoneAlarm.fill(0);
+  alarmW.x = royal.x - 9.0;
+  alarmW.y = floorY - 0.8;
+  alarmW.z = 1.8;
+  alarmW.angle = 0;
+  alarmW.facingLeft = false;
+  alarmW.alarmTimer = 3.0;
+  alarmW.pauseTimer = 0;
+  alarmW.turnProgress = -1;
+  alarmW.targetX = royal.x - 2.0;
+  alarmW.targetY = floorY - 0.8;
+  waitW.x = royal.x - 7.0;
+  waitW.y = floorY - 0.8;
+  waitW.z = 1.8;
+  waitW.alarmTimer = 0;
+  waitW.pauseTimer = 0;
+  colony._tryAntennationEncounter(alarmW, world, rng, queen);
+  assert.ok(waitW.alarmTimer > 1.0, `expected tactile alarm contact transfer, got ${waitW.alarmTimer}`);
+
+  // 3. Allogrooming (callow worker receives grooming: pauseKind=6 / pauseKind=7)
+  groomW.x = royal.x - 6.0;
+  groomW.y = floorY - 0.8;
+  groomW.z = 1.5;
+  groomW.speed = 0;
+  groomW.carrying = CARRY.NONE;
+  groomW.alarmTimer = 0;
+  groomW.pauseTimer = 0;
+  groomW.turnProgress = -1;
+  groomW.allogroomCooldown = 0;
+  groomW.queenContactAgeSec = 20;
+
+  waitW.x = royal.x - 3.6;
+  waitW.y = floorY - 0.8;
+  waitW.z = 1.5;
+  waitW.ageSec = 3600; // callow worker!
+  waitW.speed = 0;
+  waitW.pauseTimer = 0;
+  waitW.turnProgress = -1;
+  waitW.alarmTimer = 0;
+
+  let groomed = false;
+  for (let i = 0; i < 20; i++) {
+    groomW.allogroomCooldown = 0;
+    if (colony._tryAllogrooming(groomW, world, rng)) {
+      groomed = true;
+      break;
+    }
+  }
+  assert.equal(groomed, true, 'expected worker to allogroom nearby callow nestmate');
+  assert.equal(groomW.pauseKind, 6);
+  assert.equal(waitW.pauseKind, 7);
+  assert.ok(colony.stats.allogroomCount >= 1);
+
+  // 4. Brood grooming reduces drySec and increments broodGroomCount
+  const dryEgg = {
+    id: colony._nextBroodId++,
+    stage: BROOD_STAGE.EGG,
+    x: royal.x - 5.2,
+    y: floorY - 0.55,
+    progress: 0.2,
+    nutrition: 1.0,
+    drySec: 1200,
+    carriedBy: null,
+  };
+  colony.brood = [dryEgg];
+  waitW.x = entX + 75;
+  waitW.y = world.getSurfaceYMM(entX + 75) - 0.8;
+  waitW.state = ANT_STATE.REST;
+  waitW.stateTimer = 999;
+  retW.x = entX + 72;
+  retW.y = world.getSurfaceYMM(entX + 72) - 0.8;
+  retW.state = ANT_STATE.REST;
+  retW.stateTimer = 999;
+  alarmW.x = entX + 69;
+  alarmW.y = world.getSurfaceYMM(entX + 69) - 0.8;
+  alarmW.state = ANT_STATE.REST;
+  alarmW.alarmTimer = 0;
+  alarmW.stateTimer = 999;
+  groomW.state = ANT_STATE.NURSE;
+  groomW.pauseTimer = 0;
+  groomW.pauseKind = 0;
+  groomW.allogroomCooldown = 0;
+  groomW.cropProtein = 0;
+  groomW.cropCarbs = 0;
+  groomW.hydration = 0.7;
+  queen.cropProtein = 0.9;
+  queen.energy = 0.9;
+  queen.hydration = 0.9;
+  for (let i = 0; i < 25; i++) {
+    groomW.allogroomCooldown = 0;
+    groomW.pauseTimer = 0;
+    colony.step(world, 0.05, rng, env);
+    if (colony.stats.broodGroomCount >= 1) break;
+  }
+  assert.ok(colony.stats.broodGroomCount >= 1, 'expected nurse to groom nearby brood');
+  assert.ok(dryEgg.drySec < 1200, `expected brood grooming to reduce drySec, got ${dryEgg.drySec}`);
+
+  // 5. Liquid crop (CARRY.NONE) routes to thirsty queen & hydrates her; solid wall blocks through-wall trophallaxis
+  queen.x = royal.x + 6;
+  queen.y = floorY - 0.95;
+  queen.z = 2.0;
+  queen.hydration = 0.42;
+  queen.state = ANT_STATE.REST;
+  queen.turnProgress = -1;
+  retW.carrying = CARRY.NONE;
+  retW.carryingId = null;
+  retW.hydration = 0.96;
+  retW.x = queen.x + 2.8;
+  retW.y = floorY - 0.8;
+  retW.z = 2.0;
+  retW.state = ANT_STATE.RETURN_FOOD;
+  retW.turnProgress = -1;
+  colony._routeReturnFoodToChamber(retW, world, null, rng, queen);
+  colony.step(world, 0.1, rng, env);
+  assert.ok(queen.hydration > 0.55, `expected liquid carrier to hydrate thirsty queen via trophallaxis, got ${queen.hydration}`);
+
+  // Solid stone barrier between worker and queen blocks _findTrophallaxisPartner
+  const wallX = Math.round(queen.x - 2.0);
+  for (let gy = world.mmToCellY(floorY - 4); gy <= world.mmToCellY(floorY + 1); gy++) {
+    world._setCell(world.mmToCellX(wallX), gy, SOIL.STONE, 100, false);
+  }
+  queen.state = ANT_STATE.REST;
+  queen.hydration = 0.40;
+  retW.x = wallX - 1.5;
+  retW.y = floorY - 0.8;
+  retW.hydration = 0.95;
+  retW.turnProgress = -1;
+  assert.equal(
+    colony._findTrophallaxisPartner(retW, queen, world),
+    null,
+    'solid stone wall must block through-wall trophallaxis'
+  );
+});
+
+test('Queen tending: royal retinue grooms/antennates, feeds proactively, places fresh egg at gaster, guards during tap, and round-trips serialization', () => {
+  const { rng, world, colony } = makeStarter(12004);
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 34, 15, 6.2, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+  world.moisture.fill(0.72);
+  const floorY = world.getChamberFloorYMM(royal, royal.x);
+
+  const queen = colony.getQueen();
+  queen.x = royal.x;
+  queen.y = floorY - 0.95;
+  queen.z = 2.0;
+  queen.angle = 0;
+  queen.facingLeft = false;
+  queen.speed = 0;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 999;
+  queen.energy = 0.88;
+  queen.cropProtein = 0.82;
+  queen.hydration = 0.88;
+  queen.pauseTimer = 0;
+  queen.turnProgress = -1;
+
+  // 1. Retinue nurse near queen grooms/antennates her and resets queenContactAgeSec
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const [attendant, feeder] = workers;
+  for (const a of workers.slice(2)) {
+    a.x = entX + 75;
+    a.y = world.getSurfaceYMM(entX + 75) - 0.8;
+    a.state = ANT_STATE.REST;
+    a.stateTimer = 999;
+  }
+  attendant.x = queen.x + 3.0;
+  attendant.y = floorY - 0.8;
+  attendant.z = 2.0;
+  attendant.angle = Math.PI;
+  attendant.facingLeft = true;
+  attendant.state = ANT_STATE.NURSE;
+  attendant.carrying = CARRY.NONE;
+  attendant.pauseTimer = 0;
+  attendant.turnProgress = -1;
+  attendant.queenTendCooldown = 0;
+  attendant.queenContactAgeSec = 800;
+  attendant.stateTimer = 20;
+
+  let tended = false;
+  for (let i = 0; i < 30; i++) {
+    attendant.queenTendCooldown = 0;
+    attendant.pauseTimer = 0;
+    colony.step(world, 0.05, rng, env);
+    if (colony.stats.queenTendCount >= 1) {
+      tended = true;
+      break;
+    }
+  }
+  assert.equal(tended, true, 'expected retinue nurse to groom the queen (queenTendCount >= 1)');
+  assert.ok(attendant.queenContactAgeSec < 5, `expected queen contact to reset queenContactAgeSec, got ${attendant.queenContactAgeSec}`);
+
+  // 2. Nurse ALREADY holding >= 0.25 cropProtein proactively brings it to a protein-hungry queen
+  queen.cropProtein = 0.35;
+  queen.state = ANT_STATE.REST;
+  feeder.x = queen.x - 8.5;
+  feeder.y = floorY - 0.8;
+  feeder.z = 2.0;
+  feeder.angle = 0;
+  feeder.facingLeft = false;
+  feeder.state = ANT_STATE.NURSE;
+  feeder.carrying = CARRY.NONE;
+  feeder.cropProtein = 0.65;
+  feeder.pauseTimer = 0;
+  feeder.turnProgress = -1;
+  feeder.stateTimer = 0;
+  colony.step(world, 0.1, rng, env);
+  assert.ok(Math.abs(feeder.targetX - queen.x) < 5.0, `expected feeder already holding protein to head to queen, targetX=${feeder.targetX.toFixed(1)}, qx=${queen.x.toFixed(1)}`);
+
+  // 3. Fresh egg spawns near queen's gaster tip and emits brood pheromone immediately
+  world.pheromoneBrood.fill(0);
+  colony.brood = [];
+  colony._queenEggTimer = BIO.QUEEN_EGG_INTERVAL_SEC + 10;
+  queen.energy = 0.90;
+  queen.cropProtein = 0.85;
+  const pts = colony.getAntSegmentPoints(queen);
+  colony._stepQueen(queen, world, 1.0, rng, Date.now());
+  assert.equal(colony.brood.length, 1, 'queen should lay a fresh egg');
+  const egg = colony.brood[0];
+  assert.equal(egg.freshLaid, true);
+  assert.ok(Math.abs(egg.x - pts.gasterX) < 3.0, `expected egg near gasterX=${pts.gasterX.toFixed(1)}, got ${egg.x.toFixed(1)}`);
+  assert.ok(world.getPheromone('brood', egg.x, egg.y) > 0.15, 'freshly laid egg should emit brood pheromone');
+
+  // 4. Glass tap near queen keeps retinue nurse guarding instead of hopping away
+  attendant.x = queen.x + 3.2;
+  attendant.y = floorY - 0.8;
+  attendant.state = ANT_STATE.NURSE;
+  attendant.targetX = attendant.x;
+  attendant.targetY = attendant.y;
+  colony.applyStimulus(world, { type: 'tap', x: queen.x, y: queen.y }, rng, env);
+  assert.ok(attendant.alarmTimer > 0, 'retinue nurse should feel alarm from tap');
+  assert.ok(Math.abs(attendant.targetX - queen.x) <= 5.0, `retinue nurse should hold near queen during tap, targetX=${attendant.targetX.toFixed(1)}, qx=${queen.x.toFixed(1)}`);
+
+  // 5. Backward-compatible serialization/deserialization preserves new stats & handles legacy checkpoints
+  const saved = JSON.parse(JSON.stringify(colony.serialize()));
+  const restored = new Colony();
+  restored.deserialize(saved);
+  assert.equal(restored.stats.queenTendCount, colony.stats.queenTendCount);
+  assert.equal(typeof restored.ants[0].queenContactAgeSec, 'number');
+
+  // Legacy checkpoint without new fields loads safely
+  delete saved.stats.antennationCount;
+  delete saved.stats.allogroomCount;
+  delete saved.stats.queenTendCount;
+  delete saved.stats.broodGroomCount;
+  delete saved.stats.trailRecruits;
+  for (const a of saved.ants) {
+    delete a.queenContactAgeSec;
+    delete a.allogroomCooldown;
+    delete a.queenTendCooldown;
+    delete a._trailFollowDir;
+    delete a._trailSearchTimer;
+    delete a._trailEndSearchX;
+    delete a._layFoodTrail;
+  }
+  const legacy = new Colony();
+  legacy.deserialize(saved);
+  assert.equal(legacy.stats.antennationCount, 0);
+  assert.equal(legacy.stats.queenTendCount, 0);
+  assert.equal(typeof legacy.ants[0].queenContactAgeSec, 'number');
+  assert.equal(legacy.ants[0]._trailFollowDir, 0);
+  assert.equal(legacy.ants[0]._layFoodTrail, false);
+});

@@ -1,0 +1,30 @@
+[Unit]
+Description=Antfarm Headless WebGL to RTSP Streamer
+After=network-online.target antfarm.service mediamtx.service
+Wants=antfarm.service mediamtx.service
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+SupplementaryGroups=video render
+WorkingDirectory=/opt/antfarm
+Environment=ANTFARM_URL=http://127.0.0.1:3000
+Environment=ANTFARM_RTSP_URL=rtsp://127.0.0.1:8554/antfarm
+Environment=ANTFARM_RTSP_WIDTH=960
+Environment=ANTFARM_RTSP_HEIGHT=630
+Environment=ANTFARM_RTSP_FPS=10
+Environment=ANTFARM_RTSP_LIGHT=auto
+# Optional low-bandwidth sub-stream for ArgoNVR motion detection & SD live view:
+# Environment=ANTFARM_RTSP_SUB_URL=rtsp://127.0.0.1:8554/antfarm_sub
+ExecStart=/usr/bin/node /opt/antfarm/src/rtsp-streamer.mjs
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=15
+Nice=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

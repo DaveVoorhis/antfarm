@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pogonomyrmex barbatus — Live Formicarium</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Main Formicarium Viewport -->
+    <main class="viewport" id="viewport">
+      <div class="formicarium-frame" id="formicariumFrame">
+        <div class="glass-inner" id="glassInner">
+          <canvas id="sceneCanvas" aria-label="Live photorealistic antfarm view"></canvas>
+          <div class="glass-vignette" aria-hidden="true"></div>
+          <div class="glass-glare" aria-hidden="true"></div>
+        </div>
+        <div class="brass-plate" aria-hidden="true">
+          <span>P. BARBATUS &middot; 320 &times; 210 mm</span>
+        </div>
+      </div>
+
+      <!-- Shown only when offline / reconnecting -->
+      <div id="connNotice" class="conn-notice hidden" role="status">Reconnecting…</div>
+
+      <!-- Subtle Drop Mode Banner -->
+      <div id="toolHint" class="tool-hint hidden" role="status"></div>
+    </main>
+
+    <!-- Minimal Physical Controls Bar -->
+    <footer class="hud-bottom" aria-label="Formicarium Controls">
+      <div class="dock-section" role="group" aria-label="Feeding and Water">
+        <button class="dock-btn" data-tool="seeds" aria-pressed="false" title="Toggle dropping millet & oat seeds (1)">
+          <span class="btn-dot dot-seeds"></span>Seeds
+        </button>
+        <button class="dock-btn" data-tool="protein" aria-pressed="false" title="Toggle dropping insect protein morsels (2)">
+          <span class="btn-dot dot-protein"></span>Protein
+        </button>
+        <button class="dock-btn" data-tool="honey" aria-pressed="false" title="Toggle dropping a honeydew droplet (3)">
+          <span class="btn-dot dot-honey"></span>Honey
+        </button>
+        <button class="dock-btn" data-tool="water" aria-pressed="false" title="Toggle adding fresh water & misting sand (4)">
+          <span class="btn-dot dot-water"></span>Water
+        </button>
+        <button class="dock-btn" data-tool="tap" aria-pressed="false" title="Tap the glass gently to test colony vibration response (T)">
+          <span class="btn-dot dot-tap"></span>Tap
+        </button>
+      </div>
+
+      <div class="dock-divider"></div>
+
+      <div class="dock-section" role="group" aria-label="Lamp and Camera">
+        <button id="lightBtn" class="dock-btn" title="Cycle Lamp: Auto / On / Red / Off (L)">Lamp: Auto</button>
+        <div class="zoom-group">
+          <button id="zoomOutBtn" class="dock-btn icon-sq" title="Zoom out (-)" aria-label="Zoom out">&minus;</button>
+          <button id="zoomResetBtn" class="dock-btn zoom-readout" title="Reset view (R)">100%</button>
+          <button id="zoomInBtn" class="dock-btn icon-sq" title="Zoom in (+)" aria-label="Zoom in">+</button>
+        </div>
+      </div>
+
+      <div class="dock-divider"></div>
+
+      <div class="dock-section">
+        <button id="settingsBtn" class="dock-btn icon-sq" title="Reset Formicarium" aria-label="Reset formicarium">&#9881;</button>
+      </div>
+    </footer>
+
+    <!-- Minimal Reset Confirmation Modal -->
+    <div id="resetModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-card">
+        <h2 id="modalTitle">Start New Colony</h2>
+        <p id="modalText">
+          Replace the current colony and excavated tunnels with fresh soil, a new queen, and founding workers?
+        </p>
+        <div class="modal-actions">
+          <button id="modalCancel" class="dock-btn">Cancel</button>
+          <button id="modalConfirmReset" class="dock-btn danger-btn">Start New Colony</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

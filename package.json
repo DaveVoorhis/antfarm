@@ -1,0 +1,14 @@
+{
+  "name": "antfarm",
+  "version": "1.0.0",
+  "description": "Photorealistic, biologically accurate, real-time Red Harvester Ant (Pogonomyrmex barbatus) formicarium daemon and browser viewer.",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "rtsp": "node src/rtsp-streamer.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

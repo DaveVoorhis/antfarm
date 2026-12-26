@@ -1,0 +1,7363 @@
+import { WORLD, SOIL, CASTE, BROOD_STAGE, FOOD_TYPE, ANT_STATE, CARRY, SIM_DEFAULTS } from '../config.mjs';
+import { BIO, FOOD_PRESETS, DAY_SEC, thermalScale } from './biology.mjs';
+import {
+  getFoodZ as getSharedFoodZ,
+  getBroodZ,
+  getCorpseZ,
+  getAntBodyRadiusZ,
+  getFoodBounds,
+  getCorpseBounds,
+  getWaterDishClimbProfile,
+  sampleWaterDishProfile,
+  projectOntoWaterDishProfile,
+  collectSolidObjects,
+  getClimbableSurfaceYAt,
+  hasSolidObjectFootSupport,
+  computeObstacleAvoidanceZ,
+  clampStepAgainstObstacles,
+  isStepPoseBlocked,
+  resolveFallingObjectAgainstAnts,
+  resolvePhysicalCollisions,
+} from './collision.mjs';
+
+const WORKER_FOOT_MM = 0.80;
+const QUEEN_FOOT_MM = 0.95;
+const QUEEN_FORWARD_Z = 2.8;
+const QUEEN_Z_LIMIT = 3.0;
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function wrapAngle(a) {
+  let r = a;
+  while (r > Math.PI) r -= Math.PI * 2;
+  while (r < -Math.PI) r += Math.PI * 2;
+  return r;
+}
+
+function angleDiff(a, b) {
+  return wrapAngle(b - a);
+}
+
+function dist(x0, y0, x1, y1) {
+  return Math.hypot(x1 - x0, y1 - y0);
+}
+
+export class Colony {
+  constructor() {
+    this.ants = [];
+    this.brood = [];
+    this.food = [];
+    this.corpses = [];
+    this.digTips = [];
+    this.events = [];
+    this.stats = {
+      totalEggsLaid: 0,
+      totalWorkersHatched: 0,
+      totalDeaths: 0,
+      starvationDeaths: 0,
+      dehydrationDeaths: 0,
+      oldAgeDeaths: 0,
+      lastFedWallMs: null,
+      lastWateredWallMs: null,
+      pelletsExcavated: 0,
+      seedsStored: 0,
+      trophallaxisCount: 0,
+      corpsesMoved: 0,
+      refuseCleared: 0,
+      broodRelocated: 0,
+      cannibalizedBrood: 0,
+      antennationCount: 0,
+      allogroomCount: 0,
+      queenTendCount: 0,
+      broodGroomCount: 0,
+      trailRecruits: 0,
+    };
+
+    this._nextAntId = 1;
+    this._nextBroodId = 1;
+    this._nextFoodId = 1;
+    this._nextCorpseId = 1;
+    this._nextTipId = 1;
+    this._nextEventId = 1;
+    this._queenEggTimer = 0;
+    this._colonyCheckAccum = 0;
+    this._starveLogCooldown = 0;
+    this._lastLightMode = 'auto';
+    this._lastPatrolReturnAgeSec = 0;
+    this._lastLightExposeAgeSec = 9999;
+    this._simClockSec = 0;
+    this._lastNavRepairSimSec = -100;
+  }
+
+  logEvent(category, message, wallMs = Date.now()) {
+    this.events.push({
+      id: this._nextEventId++,
+      wallMs,
+      category,
+      message,
+    });
+    if (this.events.length > SIM_DEFAULTS.EVENT_LOG_MAX) {
+      this.events.shift();
+    }
+  }
+
+  initStarterColony(world, rng, wallMs = Date.now()) {
+    this.ants = [];
+    this.brood = [];
+    this.food = [];
+    this.corpses = [];
+    this.digTips = [];
+    this.events = [];
+    this._nextAntId = 1;
+    this._nextBroodId = 1;
+    this._nextFoodId = 1;
+    this._nextCorpseId = 1;
+    this._nextTipId = 1;
+    this._nextEventId = 1;
+    this._queenEggTimer = BIO.QUEEN_EGG_INTERVAL_SEC * 0.5;
+    this._lastPatrolReturnAgeSec = 0;
+    this._lastLightExposeAgeSec = 9999;
+    this.stats = {
+      totalEggsLaid: 0,
+      totalWorkersHatched: 14,
+      totalDeaths: 0,
+      starvationDeaths: 0,
+      dehydrationDeaths: 0,
+      oldAgeDeaths: 0,
+      lastFedWallMs: wallMs,
+      lastWateredWallMs: wallMs,
+      pelletsExcavated: 0,
+      seedsStored: 0,
+      trophallaxisCount: 0,
+      corpsesMoved: 0,
+      refuseCleared: 0,
+      broodRelocated: 0,
+      cannibalizedBrood: 0,
+      antennationCount: 0,
+      allogroomCount: 0,
+      queenTendCount: 0,
+      broodGroomCount: 0,
+      trailRecruits: 0,
+    };
+
+    this._ensureNodeLinks(world);
+
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+
+    // 1. Founding Queen introduced on the top surface near the founding spot
+    const qx = clamp(entX + rng.range(-12, 12), WORLD.WALL_MARGIN_MM + 10, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 10);
+    this.ants.push(
+      this._createAnt(
+        CASTE.QUEEN,
+        qx,
+        world.getSurfaceYMM(qx) - QUEEN_FOOT_MM,
+        rng.chance(0.5) ? 0 : Math.PI,
+        rng.range(160 * DAY_SEC, 320 * DAY_SEC),
+        rng,
+        {
+          energy: 0.92,
+          cropCarbs: 0.6,
+          cropProtein: 0.72,
+          hydration: 0.88,
+          state: ANT_STATE.REST,
+          homeChamberId: null,
+        }
+      )
+    );
+
+    // 2. 14 founding Workers placed on top surface sand: 10 excavators, 1 queen attendant, 3 foragers
+    for (let i = 0; i < 14; i++) {
+      const isAttendant = i === 10;
+      const isExcavator = i < 10;
+      const fx = isAttendant
+        ? clamp(qx + rng.range(-3.6, 3.6), WORLD.WALL_MARGIN_MM + 6, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 6)
+        : clamp(
+            entX + rng.range(-36, 36),
+            WORLD.WALL_MARGIN_MM + 6,
+            WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 6
+          );
+      const fy = world.getSurfaceYMM(fx) - WORKER_FOOT_MM;
+      const worker = this._createAnt(
+        CASTE.WORKER,
+        fx,
+        fy,
+        rng.chance(0.5) ? 0 : Math.PI,
+        isAttendant ? rng.range(8 * DAY_SEC, 20 * DAY_SEC) : rng.range(20 * DAY_SEC, 72 * DAY_SEC),
+        rng,
+        {
+          energy: rng.range(0.8, 0.92),
+          cropCarbs: rng.range(0.42, 0.65),
+          cropProtein: rng.range(0.25, 0.48),
+          hydration: rng.range(0.8, 0.92),
+          state: isAttendant ? ANT_STATE.NURSE : isExcavator ? ANT_STATE.EXCAVATE_SEEK : ANT_STATE.FORAGE,
+          homeChamberId: null,
+        }
+      );
+      this.ants.push(worker);
+    }
+
+    // 3. Single initial surface founding digTip breaking ground downward
+    this.digTips = [
+      {
+        id: this._nextTipId++,
+        mode: 'tunnel',
+        isEntranceShaft: true,
+        x: entX,
+        y: entY + 0.6,
+        angle: Math.PI * 0.5 + rng.range(-0.16, 0.16),
+        dugSteps: 0,
+        branchLenMM: 0,
+        targetLenMM: rng.range(48, 62),
+        chamberType: 'royal',
+        chamberRx: 15.0,
+        chamberRy: 6.2,
+        makeChamber: true,
+        chamberDone: false,
+        sideGranarySpawned: false,
+        parentNodeId: 'surface_entry',
+        lastNodeX: entX,
+        lastNodeY: entY - 0.8,
+      },
+    ];
+
+    this.logEvent(
+      'colony',
+      'A queen and 14 founding Pogonomyrmex barbatus workers have been introduced onto fresh soil and are breaking ground.',
+      wallMs
+    );
+    resolvePhysicalCollisions(this, world, 0.1, { iterations: 6 });
+  }
+
+  _ensureNodeLinks(world) {
+    if (!world.shaftNodes || world.shaftNodes.length === 0) return;
+    // Assign sequential parentId links for starter shaft if absent
+    for (let i = 0; i < world.shaftNodes.length; i++) {
+      const n = world.shaftNodes[i];
+      if (n.parentId === undefined) {
+        if (i === 0) n.parentId = null;
+        else if (n.id === 'spur_base') n.parentId = 'junction_deep';
+        else n.parentId = world.shaftNodes[i - 1].id;
+      }
+    }
+    // Also ensure each chamber has a node attached
+    for (const ch of world.chambers) {
+      const nodeId = `node_${ch.id}`;
+      if (!world.shaftNodes.find((n) => n.id === nodeId)) {
+        const nearest = this._nearestNode(world, ch.x, ch.y, (n) => n.id !== 'surface_entry');
+        world.shaftNodes.push({
+          id: nodeId,
+          x: ch.x,
+          y: ch.y + ch.ry * 0.2,
+          parentId: nearest ? nearest.id : 'surface_entry',
+        });
+      }
+    }
+  }
+
+  _createAnt(caste, x, y, angle, ageSec, rng, opts = {}) {
+    const isQueen = caste === CASTE.QUEEN;
+    const id = this._nextAntId++;
+    return {
+      id,
+      caste,
+      x,
+      y,
+      angle: wrapAngle(angle),
+      headAngle: wrapAngle(angle),
+      gasterAngle: wrapAngle(angle),
+      speed: 0,
+      legPhase: rng.range(0, Math.PI * 2),
+      ageSec,
+      maxAgeSec: isQueen
+        ? rng.range(BIO.QUEEN_MIN_LIFESPAN_SEC, BIO.QUEEN_MAX_LIFESPAN_SEC)
+        : rng.range(BIO.WORKER_MIN_LIFESPAN_SEC, BIO.WORKER_MAX_LIFESPAN_SEC),
+      energy: opts.energy ?? 0.85,
+      cropCarbs: opts.cropCarbs ?? 0.3,
+      cropProtein: opts.cropProtein ?? 0.2,
+      hydration: opts.hydration ?? 0.85,
+      state: opts.state ?? ANT_STATE.REST,
+      stateTimer: rng.range(2, 12),
+      targetX: x,
+      targetY: y,
+      carrying: CARRY.NONE,
+      carryingMeta: 0,
+      carryingId: null,
+      partnerId: null,
+      stuckTimer: 0,
+      lastX: x,
+      lastY: y,
+      digBranchId: null,
+      digTargetX: null,
+      digTargetY: null,
+      homeChamberId: opts.homeChamberId ?? null,
+      waypointIds: null,
+      detourPoints: null,
+      facingLeft: Math.cos(wrapAngle(angle)) < 0,
+      lastPheromoneTime: 0,
+      turnProgress: -1,
+      turnDuration: isQueen ? 1.55 : 0.92,
+      turnFromAngle: wrapAngle(angle),
+      turnToAngle: wrapAngle(angle),
+      turnFromFacingLeft: Math.cos(wrapAngle(angle)) < 0,
+      turnToFacingLeft: Math.cos(wrapAngle(angle)) < 0,
+      turnArcScale: 1.0,
+      turnStartZ: 0,
+      turnEndZ: 0,
+      turnFlipped: false,
+      turnDir: -1,
+      speedJitter: isQueen ? 1.0 : rng.range(0.90, 1.12),
+      paceFactor: 1.0,
+      paceTarget: isQueen ? 1.0 : rng.range(0.60, 1.24),
+      paceTimer: rng.range(1.2, 3.0),
+      pacePhase: rng.range(0, Math.PI * 2),
+      burstTimer: rng.range(1.4, 3.2),
+      pauseTimer: 0,
+      pauseKind: 0,
+      groomCooldown: rng.range(8, 22),
+      greetCooldown: 0,
+      facingFlipCooldown: 0,
+      surfacePlane: 0,
+      surfaceHoldTimer: 0,
+      preferredWall: id % 3 === 0 ? -1 : 1,
+      z: isQueen ? rng.range(1.8, 2.8) : rng.range(-2.2, 2.2),
+      targetZ: isQueen ? QUEEN_FORWARD_Z : 0,
+      alarmTimer: 0,
+      digAffinity: isQueen ? 0 : Math.pow(rng.next(), 2.2),
+      forageAffinity: isQueen ? 0 : rng.range(0.25, 1.0),
+      forageStimulus: 0,
+      memoryFoodX: null,
+      memoryFoodStrength: 0,
+      broodTargetChamberId: null,
+      patrolPhase: 0,
+      queenContactAgeSec: isQueen ? 0 : rng.range(60, 300),
+      allogroomCooldown: rng.range(10, 26),
+      queenTendCooldown: rng.range(4, 12),
+      _trailFollowDir: 0,
+      _trailSearchTimer: 0,
+      _trailEndSearchX: null,
+      _layFoodTrail: false,
+    };
+  }
+
+  _keepClearOfWaterDishX(x, world, padMM = 2.4) {
+    const dish = world?.waterDish;
+    if (dish && Math.abs(x - dish.x) <= dish.widthMM * 0.5 + padMM) {
+      const margin = WORLD.WALL_MARGIN_MM + 4;
+      const clearance = dish.widthMM * 0.5 + padMM + 0.4;
+      let side = x < dish.x ? -1 : 1;
+      if (dish.x - clearance < margin) side = 1;
+      else if (dish.x + clearance > WORLD.WIDTH_MM - margin) side = -1;
+      return clamp(dish.x + side * clearance, margin, WORLD.WIDTH_MM - margin);
+    }
+    return clamp(x, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
+  }
+
+  _foodRestOffsetMM(type) {
+    if (type === FOOD_TYPE.SEEDS) return 0.56;
+    if (type === FOOD_TYPE.PROTEIN) return 0.60;
+    return 0.80;
+  }
+
+  _getFoodZ(f) {
+    return getSharedFoodZ(f);
+  }
+
+  _getMandibleDropX(ant, world, minX, maxX, avoidDish = false) {
+    const cosA = Math.cos(ant.angle || 0);
+    const reachList = [2.70, 2.35, 1.95, 1.45, 0.90];
+    for (const r of reachList) {
+      const rawX = clamp(ant.x + cosA * r, minX, maxX);
+      const candX = avoidDish && world ? this._keepClearOfWaterDishX(rawX, world, 2.2) : rawX;
+      if (!world || !world.isSolidMM(candX, ant.y)) {
+        return candX;
+      }
+    }
+    const fb = clamp(ant.x, minX, maxX);
+    return avoidDish && world ? this._keepClearOfWaterDishX(fb, world, 2.2) : fb;
+  }
+
+  _standXForSpot(world, spotX, floorY, chamber) {
+    const dirToCenter = Math.sign(chamber.x - spotX) || 1;
+    const minX = chamber.x - chamber.rx * 0.72;
+    const maxX = chamber.x + chamber.rx * 0.72;
+    const yCheck = floorY - WORKER_FOOT_MM;
+    for (const off of [2.5, 1.8, 1.2]) {
+      for (const s of [dirToCenter, -dirToCenter]) {
+        const cand = clamp(spotX + s * off, minX, maxX);
+        if (!world.isSolidMM(cand, yCheck) && Math.abs(cand - spotX) >= 0.8) {
+          return cand;
+        }
+      }
+    }
+    return clamp(spotX, minX, maxX);
+  }
+
+  _isClearChamberFloorSpot(world, x, y) {
+    return (
+      !world.isSolidMM(x, y) &&
+      !world.isSolidMM(x, y - 1.2) &&
+      !world.isSolidMM(x, y - 2.4) &&
+      !world.isSolidMM(x - 1.2, y - 0.4) &&
+      !world.isSolidMM(x + 1.2, y - 0.4)
+    );
+  }
+
+  _findChamberStorageSpot(world, chamber, type, rng = null, excludeFoodId = null, preferX = null) {
+    const restOff = this._foodRestOffsetMM(type);
+    const minX = chamber.x - chamber.rx * 0.68;
+    const maxX = chamber.x + chamber.rx * 0.68;
+    let best = null;
+    let bestScore = Infinity;
+
+    for (let cx = minX; cx <= maxX + 0.001; cx += 1.0) {
+      const floorY = world.getChamberFloorYMM(chamber, cx);
+      const baseY = floorY - restOff;
+      if (!this._isClearChamberFloorSpot(world, cx, baseY)) continue;
+      const ceilFound = world.findCeilingYMM(cx, baseY, 12);
+      const ceilY = ceilFound !== null ? ceilFound : chamber.y - chamber.ry;
+      if (floorY - ceilY < 4.0) continue;
+
+      let localCount = 0;
+      for (const f of this.food) {
+        if (
+          f.id !== excludeFoodId &&
+          f.stored &&
+          f.carriedBy === null &&
+          f.type !== FOOD_TYPE.WATER &&
+          Math.abs(f.x - cx) < 1.35 &&
+          Math.abs(f.y - baseY) < 4.5
+        ) {
+          localCount++;
+        }
+      }
+
+      const maxLayers = Math.max(0, Math.min(4, Math.floor((floorY - ceilY - 2.6) / 0.62)));
+      let layer = 0;
+      let chosenCount = Infinity;
+      let foundOpen = false;
+      for (let l = 0; l <= maxLayers; l++) {
+        const ly = baseY - l * 0.62;
+        if (world.isSolidMM(cx, ly)) break;
+        let lCount = 0;
+        for (const f of this.food) {
+          if (
+            f.id !== excludeFoodId &&
+            f.stored &&
+            f.carriedBy === null &&
+            f.type !== FOOD_TYPE.WATER &&
+            Math.abs(f.x - cx) < 1.1 &&
+            Math.abs(f.y - ly) < 0.35
+          ) {
+            lCount++;
+          }
+        }
+        if (lCount < 3) {
+          layer = l;
+          foundOpen = true;
+          break;
+        }
+        if (lCount < chosenCount) {
+          chosenCount = lCount;
+          layer = l;
+        }
+      }
+      let fy = baseY - layer * 0.62;
+      if (world.isSolidMM(cx, fy)) fy = baseY;
+      if (!foundOpen && localCount === 0) fy = baseY;
+
+      const queen = this.getQueen();
+      const queenInChamber =
+        queen && dist(queen.x, queen.y, chamber.x, chamber.y) <= chamber.rx + 2;
+      const queenPenalty =
+        queenInChamber && Math.abs(cx - queen.x) < 4.5
+          ? (4.5 - Math.abs(cx - queen.x)) * 5.0
+          : 0;
+      const ledgePenalty = floorY < chamber.floorY - 1.2 ? (chamber.floorY - floorY) * 8.0 : 0;
+      const narrowFootPenalty =
+        world.isSolidMM(cx - 1.4, floorY - WORKER_FOOT_MM) ||
+        world.isSolidMM(cx + 1.4, floorY - WORKER_FOOT_MM)
+          ? 12.0
+          : 0;
+      const score =
+        localCount * 3.0 +
+        Math.abs(cx - chamber.x) * 0.06 +
+        queenPenalty +
+        ledgePenalty +
+        narrowFootPenalty +
+        (preferX !== null ? Math.abs(cx - preferX) * 0.12 : 0) +
+        (rng ? rng.range(0, 0.9) : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        best = { x: cx, y: fy, floorY };
+      }
+    }
+
+    if (best) {
+      if (rng) {
+        const jx = clamp(best.x + rng.range(-0.25, 0.25), minX, maxX);
+        if (this._isClearChamberFloorSpot(world, jx, best.y)) {
+          best.x = jx;
+        }
+      }
+      return best;
+    }
+
+    // Fallback for tiny/unfinished chambers: closest non-solid floor point to chamber center
+    const fbMin = chamber.x - chamber.rx * 0.5;
+    const fbMax = chamber.x + chamber.rx * 0.5;
+    let fbBest = null;
+    let fbDist = Infinity;
+    for (let cx = fbMin; cx <= fbMax + 0.001; cx += 0.5) {
+      const floorY = world.getChamberFloorYMM(chamber, cx);
+      const baseY = floorY - restOff;
+      if (world.isSolidMM(cx, baseY)) continue;
+      const d = Math.abs(cx - chamber.x);
+      if (d < fbDist) {
+        fbDist = d;
+        fbBest = { x: cx, y: baseY, floorY };
+      }
+    }
+    if (fbBest) return fbBest;
+
+    const floorY = world.getChamberFloorYMM(chamber, chamber.x);
+    return { x: chamber.x, y: floorY - restOff, floorY };
+  }
+
+  _selectFoodStorageChamber(world, carryType) {
+    const chambers = world.chambers || [];
+    if (chambers.length === 0) return null;
+    if (chambers.length === 1) return chambers[0];
+
+    const countStoredIn = (ch, onlyType = null) => {
+      let n = 0;
+      for (const f of this.food) {
+        if (!f.stored || f.carriedBy !== null || f.type === FOOD_TYPE.WATER) continue;
+        if (onlyType && f.type !== onlyType) continue;
+        if (dist(f.x, f.y, ch.x, ch.y) <= ch.rx + 3.0) n++;
+      }
+      return n;
+    };
+    const leastCrowded = (list) => {
+      let best = list[0];
+      let bestN = countStoredIn(best);
+      for (let i = 1; i < list.length; i++) {
+        const n = countStoredIn(list[i]);
+        if (n < bestN) {
+          bestN = n;
+          best = list[i];
+        }
+      }
+      return best;
+    };
+
+    const granaries = chambers.filter((c) => c.type === 'granary');
+    const nurseries = chambers.filter((c) => c.type === 'nursery');
+    const livings = chambers.filter((c) => c.type === 'living');
+    const royals = chambers.filter((c) => c.type === 'royal');
+
+    if (carryType === CARRY.SEED) {
+      if (granaries.length > 0) return leastCrowded(granaries);
+      if (livings.length > 0) return leastCrowded(livings);
+      if (nurseries.length > 0) return leastCrowded(nurseries);
+      return royals[0] || chambers[0];
+    }
+
+    // Protein: keep a small working supply (< 6 pieces) in a nursery when larvae are present;
+    // cache surplus protein in granaries rather than crowding the queen's chamber.
+    const hasLarvae = this.brood.some((b) => b.stage === BROOD_STAGE.LARVA);
+    if (hasLarvae && nurseries.length > 0) {
+      let bestNursery = nurseries[0];
+      let bestProt = countStoredIn(bestNursery, FOOD_TYPE.PROTEIN);
+      for (let i = 1; i < nurseries.length; i++) {
+        const p = countStoredIn(nurseries[i], FOOD_TYPE.PROTEIN);
+        if (p < bestProt) {
+          bestProt = p;
+          bestNursery = nurseries[i];
+        }
+      }
+      if (bestProt < 6) return bestNursery;
+    }
+    if (granaries.length > 0) return leastCrowded(granaries);
+    if (nurseries.length > 0) return leastCrowded(nurseries);
+    if (livings.length > 0) return leastCrowded(livings);
+    return royals[0] || chambers[0];
+  }
+
+  _routeReturnFoodToChamber(ant, world, destChamber, rng, queen) {
+    ant.state = ANT_STATE.RETURN_FOOD;
+    ant._retargetDropCount = 0;
+    if (ant.carrying === CARRY.NONE) {
+      // Liquid crop (honeydew or water): deliver straight to the queen or royal/nursery chamber
+      ant._depositSpotX = null;
+      ant._depositSpotZ = null;
+      const queenNeeds =
+        queen &&
+        (queen.energy < 0.82 ||
+          queen.cropProtein < 0.72 ||
+          (queen.hydration < 0.78 && ant.hydration > queen.hydration + 0.10));
+      const royalCh =
+        world.chambers.find((c) => c.type === 'royal') ||
+        world.chambers.find((c) => c.type === 'nursery') ||
+        world.chambers[0] ||
+        null;
+      if (queen && (queenNeeds || !royalCh)) {
+        const qHeadX = queen.x + Math.cos(queen.angle || 0) * 4.7;
+        const tx = royalCh
+          ? clamp(qHeadX, royalCh.x - royalCh.rx * 0.65, royalCh.x + royalCh.rx * 0.65)
+          : clamp(qHeadX, WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+        const ty = royalCh ? world.getChamberFloorYMM(royalCh, tx) - WORKER_FOOT_MM : queen.y;
+        ant.targetZ = clamp((queen.z ?? 0) + (ant.id % 2 === 0 ? 0.35 : -0.35), -3.2, 3.2);
+        this._setDestination(ant, tx, ty, world);
+      } else if (royalCh) {
+        this._setDestination(ant, royalCh.x, world.getChamberFloorYMM(royalCh, royalCh.x) - WORKER_FOOT_MM, world);
+      } else {
+        const deepest = this._deepestNode(world);
+        if (deepest && deepest.y > world.getNaturalSurfaceYMM(deepest.x) + 10) {
+          this._setDestination(ant, deepest.x, deepest.y - 0.8, world);
+        } else {
+          this._setDestination(ant, world.entranceX, world.getSurfaceYMM(world.entranceX) - 0.8, world);
+        }
+      }
+      ant.stateTimer = 120;
+      return;
+    }
+    if (destChamber) {
+      const foodType = ant.carrying === CARRY.SEED ? FOOD_TYPE.SEEDS : FOOD_TYPE.PROTEIN;
+      const spot = this._findChamberStorageSpot(world, destChamber, foodType, rng, ant.carryingId);
+      const standX = this._standXForSpot(world, spot.x, spot.floorY, destChamber);
+      ant._depositSpotX = spot.x;
+      ant._depositSpotZ = clamp(1.3 + ((Math.abs((ant.carryingId || 1) * 17) % 10) / 10) * 0.95, 1.3, 2.25);
+      this._setDestination(ant, standX, spot.floorY - WORKER_FOOT_MM, world);
+    } else {
+      ant._depositSpotX = null;
+      ant._depositSpotZ = null;
+      const deepest = this._deepestNode(world);
+      if (deepest && deepest.y > world.getNaturalSurfaceYMM(deepest.x) + 10) {
+        this._setDestination(ant, deepest.x, deepest.y - 0.8, world);
+      } else if (queen) {
+        this._setDestination(ant, queen.x, queen.y, world);
+      } else {
+        this._setDestination(ant, world.entranceX, world.getSurfaceYMM(world.entranceX) - 0.8, world);
+      }
+    }
+    ant.stateTimer = 120;
+  }
+
+  addFood(world, type, xMM, rng, wallMs = Date.now()) {
+    const preset = FOOD_PRESETS[type];
+    if (!preset) {
+      throw new Error(`Unknown food type: ${type}`);
+    }
+    let clampedX = clamp(Number(xMM), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+    if (
+      type === FOOD_TYPE.WATER &&
+      world.waterDish &&
+      Math.abs(clampedX - world.waterDish.x) <= world.waterDish.widthMM * 0.8
+    ) {
+      const prevLevel = world.waterDish.level;
+      world.waterDish.level = world.waterDish.capacity;
+      if (prevLevel > 0.85) {
+        world.addWater(world.waterDish.x, 0.2);
+      }
+      this.stats.lastWateredWallMs = wallMs;
+      this.logEvent('care', 'Refilled the surface water dish with fresh water.', wallMs);
+      return [];
+    }
+    if (
+      type !== FOOD_TYPE.WATER &&
+      world.waterDish &&
+      Math.abs(clampedX - world.waterDish.x) < world.waterDish.widthMM * 0.6
+    ) {
+      clampedX = clamp(
+        world.waterDish.x + world.waterDish.widthMM * 0.72,
+        WORLD.WALL_MARGIN_MM + 4,
+        WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4
+      );
+    }
+    const created = [];
+
+    for (let i = 0; i < preset.count; i++) {
+      const offsetX =
+        preset.spreadMM > 0
+          ? (i - (preset.count - 1) / 2) * (preset.spreadMM / Math.max(1, preset.count - 1)) * 2 +
+            rng.range(-0.9, 0.9)
+          : 0;
+      const rawX = clampedX + offsetX;
+      let fx =
+        type !== FOOD_TYPE.WATER
+          ? this._keepClearOfWaterDishX(rawX, world, 2.2)
+          : clamp(rawX, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
+      if (
+        type !== FOOD_TYPE.WATER &&
+        world.waterDish &&
+        fx !== clamp(rawX, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2)
+      ) {
+        const pushDir = fx >= world.waterDish.x ? 1 : -1;
+        fx = clamp(
+          fx + (i % 4) * 0.5 * pushDir,
+          WORLD.WALL_MARGIN_MM + 2,
+          WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2
+        );
+      }
+      const fy = world.getSurfaceYMM(fx) - this._foodRestOffsetMM(type);
+      const zVal =
+        type === FOOD_TYPE.HONEY
+          ? Number(rng.range(-0.8, 0.8).toFixed(2))
+          : preset.count > 1
+          ? Number(clamp((((i % 3) - 1) * 1.45) + rng.range(-0.35, 0.35), -2.2, 2.2).toFixed(2))
+          : Number(rng.range(-1.2, 2.0).toFixed(2));
+      const item = {
+        id: this._nextFoodId++,
+        type,
+        x: fx,
+        y: fy,
+        z: zVal,
+        mass: preset.mass,
+        maxMass: preset.mass,
+        carbs: preset.carbs,
+        protein: preset.protein,
+        water: preset.water,
+        ageSec: 0,
+        spoilSec: preset.spoilSec,
+        evapSec: preset.evapSec,
+        spoiled: false,
+        stored: false,
+        onMidden: false,
+        portable: preset.portable,
+        carriedBy: null,
+      };
+      this.food.push(item);
+      created.push(item);
+    }
+
+    if (type !== FOOD_TYPE.WATER) {
+      resolvePhysicalCollisions(this, world, 0.1, { iterations: 4 });
+    }
+
+    if (type === FOOD_TYPE.WATER) {
+      world.addWater(clampedX, 0.35);
+      this.stats.lastWateredWallMs = wallMs;
+      this.logEvent('care', `Added ${preset.label} at ${clampedX.toFixed(0)} mm; moisture soaking into soil.`, wallMs);
+    } else {
+      this.stats.lastFedWallMs = wallMs;
+      this.logEvent('care', `Dropped ${preset.label} at ${clampedX.toFixed(0)} mm.`, wallMs);
+    }
+
+    // Nearby idle surface foragers get a subtle wake-up chance via odor plume
+    const odorRange = type === FOOD_TYPE.SEEDS ? 10 : (preset.odorRangeMM ?? 20);
+    for (const ant of this.ants) {
+      if (ant.caste === CASTE.WORKER && ant.state === ANT_STATE.FORAGE && Math.abs(ant.x - clampedX) < odorRange) {
+        if (ant.y <= world.getSurfaceYMM(ant.x) + 4) {
+          ant.targetX = clampedX;
+          ant.targetY = world.getSurfaceYMM(clampedX) - 0.8;
+        }
+      }
+    }
+
+    return created;
+  }
+
+  getQueen() {
+    return this.ants.find((a) => a.caste === CASTE.QUEEN && a.state !== ANT_STATE.DEAD) || null;
+  }
+
+  getSummary(world) {
+    let workers = 0;
+    let energySum = 0;
+    let hydSum = 0;
+    let living = 0;
+    let callows = 0;
+    let eggs = 0;
+    let larvae = 0;
+    let pupae = 0;
+    let storedFood = 0;
+    let surfaceFood = 0;
+
+    for (const a of this.ants) {
+      if (a.state === ANT_STATE.DEAD) continue;
+      living++;
+      energySum += a.energy;
+      hydSum += a.hydration;
+      if (a.caste === CASTE.WORKER) {
+        workers++;
+        if (a.ageSec < BIO.CALLOW_HARDEN_SEC) callows++;
+      }
+    }
+    for (const b of this.brood) {
+      if (b.stage === BROOD_STAGE.EGG) eggs++;
+      else if (b.stage === BROOD_STAGE.LARVA) larvae++;
+      else pupae++;
+    }
+    for (const f of this.food) {
+      if (f.type === FOOD_TYPE.WATER || f.spoiled) continue;
+      if (f.stored) storedFood++;
+      else surfaceFood++;
+    }
+
+    const queen = this.getQueen();
+    return {
+      queenAlive: Boolean(queen),
+      queenEnergy: queen ? Number(queen.energy.toFixed(3)) : 0,
+      queenHydration: queen ? Number(queen.hydration.toFixed(3)) : 0,
+      queenProtein: queen ? Number(queen.cropProtein.toFixed(3)) : 0,
+      workers,
+      callows,
+      living,
+      eggs,
+      larvae,
+      pupae,
+      corpses: this.corpses.length,
+      storedFood,
+      surfaceFood,
+      avgEnergy: living > 0 ? Number((energySum / living).toFixed(3)) : 0,
+      avgHydration: living > 0 ? Number((hydSum / living).toFixed(3)) : 0,
+      nestMoisture: Number(world.getAverageNestMoisture().toFixed(3)),
+      extinct: living === 0,
+      stats: { ...this.stats },
+    };
+  }
+
+  _nearestNode(world, x, y, filter = null) {
+    let best = null;
+    let bestD = Infinity;
+    for (const n of world.shaftNodes) {
+      if (filter && !filter(n)) continue;
+      const d = dist(x, y, n.x, n.y);
+      if (d < bestD) {
+        bestD = d;
+        best = n;
+      }
+    }
+    return best;
+  }
+
+  _buildNodeGraph(world) {
+    const nodes = world.shaftNodes || [];
+    const cacheKey = `${world._terrainChangeSeq || 0}:${nodes.length}:${nodes
+      .map((n) => `${n.id}@${Math.round(n.x * 10)},${Math.round(n.y * 10)},${n.parentId || ''}`)
+      .join('|')}`;
+    if (world._navGraphCache && world._navGraphCache.key === cacheKey) {
+      return world._navGraphCache.graph;
+    }
+
+    const valid = nodes.filter((n) => n.id === 'surface_entry' || !world.isSolidMM(n.x, n.y));
+    const adj = new Map();
+    const byId = new Map();
+    for (const n of valid) {
+      adj.set(n.id, []);
+      byId.set(n.id, n);
+    }
+    for (let i = 0; i < valid.length; i++) {
+      const a = valid[i];
+      for (let j = i + 1; j < valid.length; j++) {
+        const b = valid[j];
+        const d = dist(a.x, a.y, b.x, b.y);
+        const linked = a.parentId === b.id || b.parentId === a.id || d <= 18.0;
+        if (linked && world.hasClearLine(a.x, a.y, b.x, b.y)) {
+          const wide = world.hasClearCorridor(a.x, a.y, b.x, b.y, 0.9);
+          const w = wide ? d : d * 2.5;
+          adj.get(a.id).push({ id: b.id, w });
+          adj.get(b.id).push({ id: a.id, w });
+        }
+      }
+    }
+    const graph = { adj, byId };
+    world._navGraphCache = { key: cacheKey, graph };
+    return graph;
+  }
+
+  _findNodePath(world, startId, goalId) {
+    if (!startId || !goalId) return null;
+    if (startId === goalId) return [goalId];
+    const { adj } = this._buildNodeGraph(world);
+    if (!adj.has(startId) || !adj.has(goalId)) return null;
+
+    const bestDist = new Map([[startId, 0]]);
+    const prev = new Map([[startId, null]]);
+    const visited = new Set();
+    const open = [{ id: startId, d: 0 }];
+
+    while (open.length > 0) {
+      let bestIdx = 0;
+      for (let i = 1; i < open.length; i++) {
+        if (open[i].d < open[bestIdx].d) bestIdx = i;
+      }
+      const cur = open.splice(bestIdx, 1)[0];
+      if (visited.has(cur.id)) continue;
+      visited.add(cur.id);
+      if (cur.id === goalId) break;
+      for (const edge of adj.get(cur.id) || []) {
+        if (visited.has(edge.id)) continue;
+        const nd = cur.d + edge.w;
+        const prevD = bestDist.get(edge.id);
+        if (prevD === undefined || nd < prevD) {
+          bestDist.set(edge.id, nd);
+          prev.set(edge.id, cur.id);
+          open.push({ id: edge.id, d: nd });
+        }
+      }
+    }
+    if (!prev.has(goalId)) return null;
+    const path = [];
+    for (let cur = goalId; cur !== null; cur = prev.get(cur)) {
+      path.push(cur);
+    }
+    path.reverse();
+    return path;
+  }
+
+  _setDestination(ant, tx, ty, world, forceAirGrid = false) {
+    ant.targetX = tx;
+    ant.targetY = ty;
+    ant.detourPoints = null;
+    ant._pathUnreachable = false;
+    const antSurface = ant.y <= world.getSurfaceYMM(ant.x) + 1.8;
+    const tgtSurface = ty <= world.getSurfaceYMM(tx) + 2.2;
+    const bodyClr = ant.caste === CASTE.QUEEN ? 1.3 : 1.0;
+
+    if (antSurface && tgtSurface) {
+      ant.waypointIds = null;
+      return;
+    }
+
+    if (
+      !forceAirGrid &&
+      !antSurface &&
+      !tgtSurface &&
+      dist(ant.x, ant.y, tx, ty) < 28 &&
+      world.hasClearCorridor(ant.x, ant.y, tx, ty, bodyClr)
+    ) {
+      ant.waypointIds = null;
+      return;
+    }
+
+    if (forceAirGrid) {
+      if (!antSurface && !tgtSurface) {
+        const airPts = world.findAirPath(ant.x, ant.y, tx, ty, 36, 6000, bodyClr);
+        if (airPts) {
+          ant.detourPoints = airPts;
+          ant.waypointIds = null;
+          return;
+        }
+      } else if (!antSurface && tgtSurface) {
+        const entX = world.entranceX;
+        const entY = world.getNaturalSurfaceYMM(entX) - 0.8;
+        const airPts = world.findAirPath(ant.x, ant.y, entX, entY, 42, 6500, bodyClr);
+        if (airPts) {
+          ant.detourPoints = airPts;
+          ant.waypointIds = ['surface_entry'];
+          return;
+        }
+      }
+    }
+
+    const { byId } = this._buildNodeGraph(world);
+    const validNodes = Array.from(byId.values());
+    const surfaceNode = byId.get('surface_entry') || validNodes[0] || null;
+
+    const startInfo = antSurface
+      ? surfaceNode
+        ? { node: surfaceNode, detourPoints: null }
+        : null
+      : world.findNearestAirConnectedNode(ant.x, ant.y, validNodes);
+    const goalInfo = tgtSurface
+      ? surfaceNode
+        ? { node: surfaceNode, detourPoints: null }
+        : null
+      : world.findNearestAirConnectedNode(tx, ty, validNodes);
+
+    if (startInfo && goalInfo) {
+      const path = this._findNodePath(world, startInfo.node.id, goalInfo.node.id);
+      if (path) {
+        ant.detourPoints = startInfo.detourPoints ? [...startInfo.detourPoints] : null;
+        ant.waypointIds = path;
+        return;
+      }
+    }
+
+    if (forceAirGrid && antSurface && !tgtSurface) {
+      const entX = world.entranceX;
+      const entY = world.getNaturalSurfaceYMM(entX) + 1.5;
+      const airPts = world.findAirPath(entX, entY, tx, ty, 42, 6500, bodyClr);
+      if (airPts) {
+        ant.detourPoints = [{ x: entX, y: world.getNaturalSurfaceYMM(entX) - 0.8 }, ...airPts];
+        ant.waypointIds = null;
+        return;
+      }
+    }
+
+    const fallbackPts =
+      world.findAirPath(ant.x, ant.y, tx, ty, 36, 5500, bodyClr) ||
+      world.findAirPath(ant.x, ant.y, tx, ty, 36, 5500, 0);
+    if (fallbackPts) {
+      ant.detourPoints = fallbackPts;
+      ant.waypointIds = null;
+    } else {
+      ant.waypointIds = null;
+      ant._pathUnreachable = true;
+    }
+  }
+
+  step(world, dtSec, rng, env, wallMs = Date.now()) {
+    if (dtSec <= 0) return;
+
+    const moveDt = Math.min(dtSec, 0.5); // Keep physical positions stable during fast-forward tests
+    this._ensureNodeLinks(world);
+    this._starveLogCooldown = Math.max(0, this._starveLogCooldown - dtSec);
+    this._simClockSec = (this._simClockSec || 0) + dtSec;
+    this._lastPatrolReturnAgeSec = (this._lastPatrolReturnAgeSec ?? 0) + dtSec;
+    this._lastLightExposeAgeSec = (this._lastLightExposeAgeSec ?? 9999) + dtSec;
+
+    // 1. Update food spoilage & water soaking/evaporation
+    this._stepFood(dtSec, world, rng, wallMs);
+
+    // 2. Update corpses (necromone onset & slow decay)
+    this._stepCorpses(world, dtSec);
+
+    // 3. Update brood development
+    this._stepBrood(world, dtSec, rng, env, wallMs);
+
+    // 4. Update all living ants (metabolism, tasks, navigation, trophallaxis)
+    const toRemove = new Set();
+    const queen = this.getQueen();
+    const avgEnergy = this._computeAvgEnergy();
+    const hasEdibleFood = this.food.some((f) => f.type !== FOOD_TYPE.WATER && !f.spoiled && f.mass > 0.05);
+    const solidObjects = collectSolidObjects(this);
+
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD) {
+        toRemove.add(ant.id);
+        continue;
+      }
+
+      // Aging
+      ant.ageSec += dtSec;
+      ant.alarmTimer = Math.max(0, (ant.alarmTimer || 0) - dtSec);
+      ant.allogroomCooldown = Math.max(0, (ant.allogroomCooldown || 0) - dtSec);
+      ant.queenTendCooldown = Math.max(0, (ant.queenTendCooldown || 0) - dtSec);
+      if (ant.caste === CASTE.QUEEN) {
+        ant.queenContactAgeSec = 0;
+      } else {
+        ant.queenContactAgeSec = Math.min(86400, (ant.queenContactAgeSec ?? 0) + dtSec);
+      }
+
+      // Metabolism
+      const diedReason = this._stepMetabolism(ant, world, dtSec, env);
+      if (diedReason) {
+        this._killAnt(ant, world, diedReason, wallMs);
+        toRemove.add(ant.id);
+        continue;
+      }
+
+      // Queen egg laying
+      if (ant.caste === CASTE.QUEEN) {
+        this._stepQueen(ant, world, dtSec, rng, wallMs);
+      } else {
+        this._stepWorkerBehavior(ant, world, dtSec, moveDt, rng, queen, avgEnergy, hasEdibleFood, env, wallMs);
+      }
+
+      // Movement & physics
+      ant._prevStepDx = ant._stepStart ? ant.x - ant._stepStart.x : 0;
+      ant._stepStart = {
+        x: ant.x,
+        y: ant.y,
+        z: ant.z ?? 0,
+        surfacePlane: ant.surfacePlane || 0,
+      };
+      this._moveAnt(ant, moveDt, world, rng, env, solidObjects);
+
+      // Strict multi-point body clearance & joint limit enforcement (every tick, even resting/digging)
+      this._constrainBodyInOpenAir(ant, world, moveDt);
+    }
+
+    if (toRemove.size > 0) {
+      this.ants = this.ants.filter((a) => !toRemove.has(a.id));
+    }
+
+    // Apply physical gravity to uncarried food, brood, and corpses
+    this._stepEntityGravity(world, moveDt);
+
+    // Update soil/glass-plane attachment, then enforce 3D rigid-body non-penetration in one coherent pass
+    const postSolidObjects = collectSolidObjects(this);
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD) continue;
+      this._updateSurfaceAttachment(ant, world, moveDt, postSolidObjects);
+    }
+    resolvePhysicalCollisions(this, world, moveDt, {
+      solidObjects: postSolidObjects,
+      iterations: 36,
+      lockSurfacePlaneZ: true,
+    });
+
+    // Cancel EXCAVATE_DIG if collision separation pushed the worker away from her soil wall
+    for (const ant of this.ants) {
+      if (
+        ant.state === ANT_STATE.EXCAVATE_DIG &&
+        ant.digTargetX !== null &&
+        ant.digTargetY !== null &&
+        (!world.isSolidMM(ant.digTargetX, ant.digTargetY) ||
+          dist(ant.x, ant.y, ant.digTargetX, ant.digTargetY) > 3.65)
+      ) {
+        ant.state = ANT_STATE.EXCAVATE_SEEK;
+        ant.stateTimer = Math.min(ant.stateTimer || 4, 4);
+      }
+    }
+
+    // Sync carried-object mandible poses after final resolved positions
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD) continue;
+      this._syncCarriedObject(ant);
+    }
+
+    // 5. Periodic colony-wide checks (e.g. starvation journal notice, digTip health)
+    this._colonyCheckAccum += dtSec;
+    if (this._colonyCheckAccum >= 60) {
+      this._colonyCheckAccum = 0;
+      if (this.ants.length > 0 && avgEnergy < 0.28 && !hasEdibleFood && this._starveLogCooldown <= 0) {
+        this.logEvent(
+          'warning',
+          'Food reserves are critically depleted! Workers are conserving energy and prioritizing the queen.',
+          wallMs
+        );
+        this._starveLogCooldown = 12 * 3600;
+      }
+      this._maintainDigTips(world, rng);
+    }
+  }
+
+  _computeAvgEnergy() {
+    if (this.ants.length === 0) return 0;
+    let sum = 0;
+    let n = 0;
+    for (const a of this.ants) {
+      if (a.state !== ANT_STATE.DEAD) {
+        sum += a.energy;
+        n++;
+      }
+    }
+    return n > 0 ? sum / n : 0;
+  }
+
+  _stepEntityGravity(world, moveDt) {
+    if (!world || moveDt <= 0) return false;
+    const G = 260;
+    const MAX_VY = 90;
+    let anyMoved = false;
+
+    const uncarriedFood = this.food
+      .filter((f) => (f.carriedBy === null || f.carriedBy === undefined) && f.type !== FOOD_TYPE.WATER)
+      .sort((a, b) => b.y - a.y);
+
+    const isGranular = (t) => t === FOOD_TYPE.SEEDS || t === FOOD_TYPE.PROTEIN;
+    const groundedSolids = [];
+
+    for (const f of uncarriedFood) {
+      const restOff = this._foodRestOffsetMM(f.type);
+      const solidFloorY = world.findFloorYMM(f.x, f.y, WORLD.HEIGHT_MM);
+      if (solidFloorY === null) {
+        if (f._vy !== undefined) delete f._vy;
+        if (f._falling !== undefined) delete f._falling;
+        continue;
+      }
+
+      let supportY = solidFloorY - restOff;
+      if (isGranular(f.type)) {
+        const minPileY = solidFloorY - restOff - 2.6;
+        for (const o of groundedSolids) {
+          if (o.id === f.id) continue;
+          if (Math.abs(o.x - f.x) <= 1.15 && o.y > f.y + 0.15 && o.y <= solidFloorY) {
+            const candY = o.y - 0.62;
+            if (candY >= minPileY && candY < supportY && !world.isSolidMM(f.x, candY)) {
+              supportY = candY;
+            }
+          }
+        }
+      }
+
+      if (f.y < supportY - 0.08) {
+        f._falling = true;
+        f._vy = Math.min(MAX_VY, (f._vy || 0) + G * moveDt);
+        const nextY = f.y + f._vy * moveDt;
+        const prevY = f.y;
+        f.y = Math.min(nextY, supportY);
+        const fBounds = getFoodBounds(f);
+        if (fBounds) {
+          const antHit = resolveFallingObjectAgainstAnts(f, fBounds, this, world);
+          if (antHit && antHit.supportY !== null && antHit.supportY < supportY) {
+            supportY = Math.max(prevY, antHit.supportY);
+            if (f.y >= supportY) f.y = supportY;
+          }
+        }
+        if (f.y >= supportY) {
+          f.y = supportY;
+          delete f._vy;
+          delete f._falling;
+          if (isGranular(f.type)) groundedSolids.push(f);
+        }
+        anyMoved = true;
+      } else {
+        if (f._vy !== undefined) delete f._vy;
+        if (f._falling !== undefined) delete f._falling;
+        if (isGranular(f.type)) groundedSolids.push(f);
+      }
+    }
+
+    const stepSimpleGravity = (list, restOff, isCorpse = false) => {
+      for (const item of list) {
+        if (item.carriedBy !== null && item.carriedBy !== undefined) continue;
+        const solidFloorY = world.findFloorYMM(item.x, item.y, WORLD.HEIGHT_MM);
+        if (solidFloorY === null) {
+          if (item._vy !== undefined) delete item._vy;
+          if (item._falling !== undefined) delete item._falling;
+          continue;
+        }
+        let supportY = solidFloorY - restOff;
+        if (item.y < supportY - 0.08) {
+          item._falling = true;
+          item._vy = Math.min(MAX_VY, (item._vy || 0) + G * moveDt);
+          const nextY = item.y + item._vy * moveDt;
+          const prevY = item.y;
+          item.y = Math.min(nextY, supportY);
+          const b = isCorpse ? getCorpseBounds(item) : {
+            kind: 'brood',
+            climbable: true,
+            x: item.x,
+            y: item.y,
+            z: getBroodZ(item),
+            rx: item.stage === BROOD_STAGE.PUPA ? 1.30 : 0.78,
+            ry: item.stage === BROOD_STAGE.EGG ? 0.46 : 0.54,
+            rz: item.stage === BROOD_STAGE.PUPA ? 0.52 : 0.46,
+            topY: item.y - (item.stage === BROOD_STAGE.EGG ? 0.46 : 0.54),
+            bottomY: item.y + (item.stage === BROOD_STAGE.EGG ? 0.46 : 0.54),
+            ref: item,
+          };
+          if (b) {
+            const antHit = resolveFallingObjectAgainstAnts(item, b, this, world);
+            if (antHit && antHit.supportY !== null && antHit.supportY < supportY) {
+              supportY = Math.max(prevY, antHit.supportY);
+              if (item.y >= supportY) item.y = supportY;
+            }
+          }
+          if (item.y >= supportY) {
+            item.y = supportY;
+            delete item._vy;
+            delete item._falling;
+          }
+          anyMoved = true;
+        } else {
+          if (item._vy !== undefined) delete item._vy;
+          if (item._falling !== undefined) delete item._falling;
+        }
+      }
+    };
+
+    stepSimpleGravity(this.brood, 0.55, false);
+    stepSimpleGravity(this.corpses, 0.60, true);
+    return anyMoved;
+  }
+
+  _stepFood(dtSec, world, rng, wallMs) {
+    const clearCarrier = (f) => {
+      if (f.carriedBy === null || f.carriedBy === undefined) return;
+      const carrier = this.ants.find((a) => a.id === f.carriedBy);
+      if (carrier && carrier.carryingId === f.id) {
+        carrier.carrying = CARRY.NONE;
+        carrier.carryingId = null;
+        carrier.carryingMeta = 0;
+      }
+      f.carriedBy = null;
+    };
+    const keep = [];
+    for (const f of this.food) {
+      if (f.mass <= 0.01) {
+        clearCarrier(f);
+        continue;
+      }
+      f.ageSec += dtSec;
+
+      if (f.type === FOOD_TYPE.WATER) {
+        const evap = Math.max(1, f.evapSec || 28);
+        if (f.ageSec >= evap) {
+          clearCarrier(f);
+          continue;
+        }
+        const soakFrac = Math.min(1, dtSec / evap);
+        f.mass = Math.max(0, f.maxMass * (1 - f.ageSec / evap));
+        if (world) world.addWater(f.x, soakFrac * 0.65);
+        if (f.mass <= 0.01) {
+          clearCarrier(f);
+          continue;
+        }
+        keep.push(f);
+        continue;
+      }
+
+      if (!f.spoiled && f.spoilSec && f.ageSec >= f.spoilSec) {
+        // Stored dry seeds last longer inside granary
+        if (!(f.stored && f.type === FOOD_TYPE.SEEDS && f.ageSec < f.spoilSec * 2.2)) {
+          f.spoiled = true;
+          if (f.type !== FOOD_TYPE.SEEDS) {
+            this.logEvent('colony', `Uneaten ${f.type} has spoiled and workers will clear it to the midden.`, wallMs);
+          }
+        }
+      }
+      if (f.spoiled && !f.portable && f.ageSec >= (f.spoilSec || 0) + 3 * DAY_SEC) {
+        clearCarrier(f);
+        continue;
+      }
+      if (f.spoiled && f.onMidden) {
+        f.middenAgeSec = (f.middenAgeSec || 0) + dtSec;
+        if (f.middenAgeSec >= BIO.SPOILED_FOOD_DECAY_SEC) {
+          clearCarrier(f);
+          continue;
+        }
+      }
+      keep.push(f);
+    }
+    this.food = keep;
+  }
+
+  _stepCorpses(world, dtSec) {
+    const keep = [];
+    for (const c of this.corpses) {
+      c.deadSec += dtSec;
+      if (c.deadSec >= BIO.CORPSE_DECAY_SEC) continue;
+      // Corpses do not emit mandibular alarm pheromone (4-methyl-3-heptanone);
+      // low-volatility oleic/linoleic acids accumulate locally after necromone onset (Wilson et al. 1958).
+      keep.push(c);
+    }
+    this.corpses = keep;
+  }
+
+  _stepBrood(world, dtSec, rng, env, wallMs) {
+    const broodTempScale = thermalScale(env?.tempC ?? BIO.REF_TEMP_C, BIO.BROOD_Q10);
+    const keep = [];
+    for (const b of this.brood) {
+      const m = world.getMoistureMM(b.x, b.y);
+      const pref = BIO.BROOD_MOISTURE[b.stage] || BIO.BROOD_MOISTURE[BROOD_STAGE.LARVA];
+      if (m < pref.min) {
+        b.drySec += dtSec;
+      } else {
+        b.drySec = Math.max(0, b.drySec - dtSec * 2);
+      }
+
+      // Stage-specific desiccation tolerance
+      if (b.drySec > pref.maxDrySec) {
+        continue;
+      }
+
+      // Emit gentle brood pheromone in nursery
+      if (b.carriedBy === null && dtSec >= 0.05) {
+        world.depositPheromone('brood', b.x, b.y, Math.min(0.15, dtSec * 0.002));
+      }
+
+      if (b.stage === BROOD_STAGE.EGG) {
+        b.progress += (dtSec / BIO.EGG_DURATION_SEC) * broodTempScale;
+        if (b.progress >= 1.0) {
+          b.stage = BROOD_STAGE.LARVA;
+          b.progress = 0;
+          b.nutrition = 0.72;
+        }
+      } else if (b.stage === BROOD_STAGE.LARVA) {
+        b.nutrition = Math.max(0, b.nutrition - BIO.LARVA_HUNGER_PER_SEC * dtSec);
+        if (b.nutrition > 0.12) {
+          const growthScale = 0.4 + b.nutrition * 0.6;
+          b.progress += (dtSec / BIO.LARVA_DURATION_SEC) * growthScale * broodTempScale;
+          if (b.progress >= 1.0) {
+            b.stage = BROOD_STAGE.PUPA;
+            b.progress = 0;
+          }
+        } else if (b.nutrition <= 0 && b.drySec > 120) {
+          // Starved larva dies
+          continue;
+        }
+      } else if (b.stage === BROOD_STAGE.PUPA) {
+        const wetPenalty = m > 0.85 ? 0.75 : 1.0;
+        b.progress += (dtSec / BIO.PUPA_DURATION_SEC) * broodTempScale * wetPenalty;
+        if (b.progress >= 1.0) {
+          // Hatch callow worker!
+          const royal = world.chambers.find((c) => c.type === 'royal') || world.chambers[0];
+          const callow = this._createAnt(
+            CASTE.WORKER,
+            b.x,
+            b.y,
+            rng.range(0, Math.PI * 2),
+            0, // ageSec = 0 (callow!)
+            rng,
+            {
+              energy: 0.78,
+              cropCarbs: 0.25,
+              cropProtein: 0.15,
+              hydration: 0.85,
+              state: ANT_STATE.NURSE,
+              homeChamberId: royal ? royal.id : null,
+            }
+          );
+          this.ants.push(callow);
+          this.stats.totalWorkersHatched++;
+          this.logEvent('colony', 'A pale callow worker has eclosed from her pupa in the nursery.', wallMs);
+          continue;
+        }
+      }
+      keep.push(b);
+    }
+    this.brood = keep;
+  }
+
+  _stepMetabolism(ant, world, dtSec, env) {
+    const isQueen = ant.caste === CASTE.QUEEN;
+    let mult = BIO.MULT_NURSE;
+    if (ant.state === ANT_STATE.REST) mult = BIO.MULT_REST;
+    else if (
+      ant.state === ANT_STATE.PATROL ||
+      ant.state === ANT_STATE.FORAGE ||
+      ant.state === ANT_STATE.EXCAVATE_DIG ||
+      ant.state === ANT_STATE.CARRY_SPOIL ||
+      ant.state === ANT_STATE.RETURN_FOOD ||
+      ant.state === ANT_STATE.NECROPHORESIS
+    ) {
+      mult = BIO.MULT_ACTIVE;
+    }
+    if (ant.energy < 0.3) mult *= BIO.MULT_STARVING;
+
+    // Exponential Q10 thermal scaling relative to 21.5°C (Lighton 1993, 1994)
+    const tempScale = thermalScale(env?.tempC ?? BIO.REF_TEMP_C, BIO.METABOLIC_Q10);
+    const burnRate = isQueen ? BIO.QUEEN_ENERGY_PER_SEC : BIO.WORKER_BASAL_ENERGY_PER_SEC;
+    ant.energy = Math.max(0, ant.energy - burnRate * mult * tempScale * dtSec);
+
+    // Digest crop carbs (yielding endogenous metabolic water) and protein if very hungry
+    if (ant.energy < 0.85 && ant.cropCarbs > 0.001) {
+      const digest = Math.min(ant.cropCarbs, BIO.DIGEST_CARBS_PER_SEC * dtSec);
+      ant.cropCarbs -= digest;
+      ant.energy = Math.min(1.0, ant.energy + digest * 1.15);
+      ant.hydration = Math.min(1.0, ant.hydration + digest * BIO.METABOLIC_WATER_PER_CARB);
+    }
+    if (ant.energy < 0.4 && ant.cropProtein > 0.001) {
+      const digestP = Math.min(ant.cropProtein, BIO.DIGEST_PROTEIN_PER_SEC * dtSec);
+      ant.cropProtein -= digestP;
+      ant.energy = Math.min(1.0, ant.energy + digestP * 0.9);
+    }
+
+    // Hydration loss (slower inside humid chambers, scaled by metabolic activity)
+    const m = world.getMoistureMM(ant.x, ant.y);
+    const isSurface = ant.y <= world.getSurfaceYMM(ant.x) + 2;
+    const humFactor = !isSurface && m >= BIO.HYDRATION_HUMID_THRESHOLD ? BIO.HYDRATION_HUMID_FACTOR : 1.0;
+    const actHydMult =
+      ant.state === ANT_STATE.REST
+        ? BIO.HYDRATION_REST_MULT
+        : mult >= BIO.MULT_ACTIVE
+        ? BIO.HYDRATION_ACTIVE_MULT
+        : 1.0;
+    ant.hydration = Math.max(
+      0,
+      ant.hydration - BIO.HYDRATION_LOSS_DRY_PER_SEC * humFactor * actHydMult * tempScale * dtSec
+    );
+
+    // Workers drinking slightly from damp sand floor inside nest
+    if (!isSurface && m >= 0.65 && ant.hydration < 0.65) {
+      ant.hydration = Math.min(0.68, ant.hydration + 0.00008 * dtSec);
+    }
+
+    if (ant.energy <= 0) return 'starvation';
+    if (ant.hydration <= 0) return 'dehydration';
+    if (ant.ageSec >= ant.maxAgeSec) return 'old_age';
+    return null;
+  }
+
+  _killAnt(ant, world, reason, wallMs) {
+    // Release any carried item safely onto the floor
+    this._dropCarriedObject(ant, world);
+    ant.state = ANT_STATE.DEAD;
+    this.stats.totalDeaths++;
+    if (reason === 'starvation') this.stats.starvationDeaths++;
+    else if (reason === 'dehydration') this.stats.dehydrationDeaths++;
+    else this.stats.oldAgeDeaths++;
+
+    const onMidden = Math.abs(ant.x - world.middenX) < 16 && ant.y <= world.getSurfaceYMM(ant.x) + 3;
+    this.corpses.push({
+      id: this._nextCorpseId++,
+      caste: ant.caste,
+      x: ant.x,
+      y: ant.y,
+      z: clamp(ant.z ?? -0.6, -3.2, 3.2),
+      angle: ant.angle,
+      deadSec: 0,
+      onMidden,
+      carriedBy: null,
+    });
+
+    if (ant.caste === CASTE.QUEEN) {
+      this.logEvent('critical', `The colony queen has died (${reason.replace('_', ' ')}).`, wallMs);
+    } else if (reason === 'starvation' && this.stats.starvationDeaths % 5 === 1) {
+      this.logEvent(
+        'warning',
+        `A worker died of starvation (${this.stats.starvationDeaths} starvation losses total).`,
+        wallMs
+      );
+    } else if (reason === 'dehydration' && this.stats.dehydrationDeaths % 5 === 1) {
+      this.logEvent('warning', 'A worker died from dehydration. Add water to moisten the nest.', wallMs);
+    }
+  }
+
+  _dropCarriedObject(ant, world) {
+    if (ant.carrying === CARRY.NONE) return;
+    const onSurface = world && ant.y <= world.getSurfaceYMM(ant.x) + 3.0;
+    if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+      const f = this.food.find((it) => it.id === ant.carryingId);
+      if (f) {
+        f.carriedBy = null;
+        f.z = clamp(ant.z ?? this._getFoodZ(f), -3.2, 3.2);
+        const restOff = this._foodRestOffsetMM(f.type);
+        if (onSurface) {
+          f.x = this._getMandibleDropX(
+            ant,
+            world,
+            WORLD.WALL_MARGIN_MM + 2,
+            WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2,
+            true
+          );
+          f.y = world.getSurfaceYMM(f.x) - restOff;
+        } else {
+          f.x = this._getMandibleDropX(
+            ant,
+            world,
+            WORLD.WALL_MARGIN_MM + 2,
+            WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2,
+            false
+          );
+          const floorY = world ? world.findFloorYMM(f.x, ant.y, 12) : null;
+          f.y = floorY !== null ? floorY - restOff : ant.y;
+          if (world && world.isSolidMM(f.x, f.y)) {
+            f.x = ant.x;
+            f.y = ant.y;
+          }
+        }
+      }
+    } else if (ant.carrying === CARRY.EGG || ant.carrying === CARRY.LARVA || ant.carrying === CARRY.PUPA) {
+      const b = this.brood.find((it) => it.id === ant.carryingId);
+      if (b) {
+        b.carriedBy = null;
+        b.x = ant.x;
+        b.y = ant.y;
+        b.z = clamp(ant.z ?? getBroodZ(b), -3.2, 3.2);
+      }
+    } else if (ant.carrying === CARRY.CORPSE) {
+      const c = this.corpses.find((it) => it.id === ant.carryingId);
+      if (c) {
+        c.carriedBy = null;
+        c.z = clamp(ant.z ?? getCorpseZ(c), -3.2, 3.2);
+        if (onSurface) {
+          c.x = this._keepClearOfWaterDishX(ant.x, world, 2.2);
+          c.y = world.getSurfaceYMM(c.x) - 0.6;
+        } else {
+          c.x = ant.x;
+          c.y = ant.y;
+        }
+      }
+    }
+    ant.carrying = CARRY.NONE;
+    ant.carryingId = null;
+    ant.carryingMeta = 0;
+    ant._refuseFoodId = null;
+  }
+
+  _getEffectiveLight(env) {
+    if (this._lastLightMode === 'on') return 0.95;
+    if (this._lastLightMode === 'off' || this._lastLightMode === 'red') return 0.08;
+    return env?.light ?? 0.85;
+  }
+
+  _sampleSurfaceTrailSide(world, side) {
+    const offsets = [4, 10, 16, 24];
+    const weights = [0.35, 0.30, 0.20, 0.15];
+    let sum = 0;
+    for (let i = 0; i < offsets.length; i++) {
+      const sx = clamp(
+        world.entranceX + side * offsets[i],
+        WORLD.WALL_MARGIN_MM + 2,
+        WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2
+      );
+      sum += world.getPheromone('trail', sx, world.getSurfaceYMM(sx)) * weights[i];
+    }
+    return sum;
+  }
+
+  _chooseTrailDirectionFromEntrance(world, rng) {
+    const tL = this._sampleSurfaceTrailSide(world, -1);
+    const tR = this._sampleSurfaceTrailSide(world, 1);
+    if (Math.max(tL, tR) < 0.025) return 0;
+    const wL = Math.pow(BIO.TRAIL_CHOICE_K + tL, BIO.TRAIL_CHOICE_ALPHA);
+    const wR = Math.pow(BIO.TRAIL_CHOICE_K + tR, BIO.TRAIL_CHOICE_ALPHA);
+    return rng.chance(wR / (wL + wR)) ? 1 : -1;
+  }
+
+  _sampleSurfaceHomeDir(world, x) {
+    const lx = clamp(x - 8, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
+    const rx = clamp(x + 8, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
+    const hL = world.getPheromone('home', lx, world.getSurfaceYMM(lx));
+    const hR = world.getPheromone('home', rx, world.getSurfaceYMM(rx));
+    if (Math.abs(hR - hL) < 0.015) return 0;
+    return hR > hL ? 1 : -1;
+  }
+
+  _desiredRetinueSize(world) {
+    if (world.chambers.length === 0) return 1;
+    let workerCount = 0;
+    for (const a of this.ants) {
+      if (a.caste === CASTE.WORKER && a.state !== ANT_STATE.DEAD) workerCount++;
+    }
+    return Math.min(4, Math.max(2, Math.floor(workerCount * 0.20)));
+  }
+
+  _countQueenRetinue(queen, radiusMM = 16) {
+    if (!queen) return 0;
+    let count = 0;
+    for (const a of this.ants) {
+      if (a.caste !== CASTE.WORKER || a.state !== ANT_STATE.NURSE) continue;
+      if (dist(a.x, a.y, queen.x, queen.y) <= radiusMM || dist(a.targetX, a.targetY, queen.x, queen.y) <= 8) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  _aimHeadToward(ant, tx, ty, world, maxFlex = 0.52) {
+    const angTo = Math.atan2(ty - ant.y, tx - ant.x);
+    const candHead = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, angTo), -maxFlex, maxFlex));
+    const pts = this.getAntSegmentPoints(ant, ant.angle, candHead, ant.gasterAngle);
+    if (!world || !world.isSolidMM(pts.headX, pts.headY)) {
+      ant.headAngle = candHead;
+    }
+  }
+
+  _tryAllogrooming(ant, world, rng) {
+    if (
+      ant.caste !== CASTE.WORKER ||
+      ant.carrying !== CARRY.NONE ||
+      (ant.alarmTimer || 0) > 0.05 ||
+      (ant.allogroomCooldown || 0) > 0 ||
+      (ant.pauseTimer || 0) > 0 ||
+      ant.turnProgress >= 0 ||
+      ant.speed >= 0.35
+    ) {
+      return false;
+    }
+    const az = ant.z ?? 0;
+    let chosen = null;
+    let chosenCallow = false;
+    for (const other of this.ants) {
+      if (other.id === ant.id || other.caste !== CASTE.WORKER || other.state === ANT_STATE.DEAD) continue;
+      if (other.state === ANT_STATE.EXCAVATE_DIG || other.state === ANT_STATE.TROPHALLAXIS) continue;
+      if (other.carrying === CARRY.SOIL || other.carrying === CARRY.CORPSE) continue;
+      if ((other.pauseTimer || 0) > 0 || other.turnProgress >= 0 || other.speed >= 0.4) continue;
+      if ((other.alarmTimer || 0) > 0.1) continue;
+      if (Math.abs(az - (other.z ?? 0)) > 3.2) continue;
+      if (dist(ant.x, ant.y, other.x, other.y) > BIO.ALLOGROOM_DIST_MM) continue;
+      if (!world.hasClearLine(ant.x, ant.y, other.x, other.y)) continue;
+      const isCallow = other.ageSec < BIO.CALLOW_HARDEN_SEC;
+      if (isCallow) {
+        chosen = other;
+        chosenCallow = true;
+        break;
+      }
+      if (!chosen) chosen = other;
+    }
+    if (!chosen) return false;
+    if (!rng.chance(chosenCallow ? 0.45 : 0.12)) {
+      ant.allogroomCooldown = rng.range(6, 12);
+      return false;
+    }
+    const dur = rng.range(2.0, 3.4);
+    ant.pauseKind = 6;
+    ant.pauseTimer = dur;
+    ant._greetPartnerId = chosen.id;
+    ant.allogroomCooldown = rng.range(18, 36);
+    ant.targetZ = clamp(chosen.z ?? az, -3.2, 3.2);
+    ant.speed = 0;
+    this._aimHeadToward(ant, chosen.x, chosen.y, world, 0.52);
+
+    chosen.pauseKind = 7;
+    chosen.pauseTimer = dur;
+    chosen._greetPartnerId = ant.id;
+    chosen.allogroomCooldown = rng.range(14, 28);
+    chosen.speed = 0;
+    if ((ant.queenContactAgeSec ?? 9999) < 300) {
+      chosen.queenContactAgeSec = Math.min(
+        chosen.queenContactAgeSec ?? 9999,
+        (ant.queenContactAgeSec ?? 0) + 180
+      );
+    }
+    this.stats.allogroomCount++;
+    return true;
+  }
+
+  _tryAntennationEncounter(ant, world, rng, queen) {
+    if (
+      ant.caste !== CASTE.WORKER ||
+      ant.carrying === CARRY.SOIL ||
+      ant.carrying === CARRY.CORPSE ||
+      ant.turnProgress >= 0 ||
+      (ant.pauseTimer || 0) > 0
+    ) {
+      return false;
+    }
+    const az = ant.z ?? 0;
+
+    // 1. Tactile alarm propagation on passing contact (no pause, does not interrupt flight)
+    if ((ant.alarmTimer || 0) > 0.6) {
+      for (const other of this.ants) {
+        if (other.id === ant.id || other.caste !== CASTE.WORKER || other.state === ANT_STATE.DEAD) continue;
+        if ((other.alarmTimer || 0) >= 0.5) continue;
+        if (Math.abs(az - (other.z ?? 0)) > 3.6) continue;
+        if (dist(ant.x, ant.y, other.x, other.y) > BIO.ANTENNATION_DIST_MM) continue;
+        if (!world.hasClearLine(ant.x, ant.y, other.x, other.y)) continue;
+        other.alarmTimer = Math.max(other.alarmTimer || 0, rng.range(1.6, 3.0));
+        if (other.state === ANT_STATE.REST) {
+          other.stateTimer = Math.min(other.stateTimer, rng.range(0.5, 2.0));
+        }
+      }
+      return false;
+    }
+
+    if ((ant.greetCooldown || 0) > 0 || Math.abs(Math.sin(ant.angle)) >= 0.72) {
+      return false;
+    }
+
+    const antHasFood =
+      ant.state === ANT_STATE.RETURN_FOOD ||
+      ant.carrying === CARRY.SEED ||
+      ant.carrying === CARRY.PROTEIN ||
+      ant.cropCarbs > 0.55;
+    const antReturningPatrol = ant.state === ANT_STATE.PATROL && (ant.patrolPhase || 0) >= 1;
+    const antCd = antHasFood || antReturningPatrol ? rng.range(4, 8) : rng.range(8, 15);
+
+    // 2. Worker-to-Queen tactile antennation (resets queenContactAgeSec; never turns queen.angle)
+    if (
+      queen &&
+      queen.state !== ANT_STATE.TROPHALLAXIS &&
+      queen.turnProgress < 0 &&
+      Math.abs(az - (queen.z ?? 0)) <= 3.6 &&
+      dist(ant.x, ant.y, queen.x, queen.y) <= BIO.QUEEN_ANTENNATION_DIST_MM &&
+      world.hasClearLine(ant.x, ant.y, queen.x, queen.y)
+    ) {
+      if (rng.chance(0.55)) {
+        const dur = rng.range(0.55, 1.05);
+        ant.pauseTimer = dur;
+        ant.pauseKind = 2;
+        ant.greetCooldown = rng.range(8, 14);
+        ant._greetPartnerId = queen.id;
+        ant.targetZ = clamp(queen.z ?? az, -3.2, 3.2);
+        ant.queenContactAgeSec = 0;
+        this._aimHeadToward(ant, queen.x, queen.y, world, 0.52);
+        if (queen.speed < 0.25 && (queen.pauseTimer || 0) <= 0) {
+          queen.pauseTimer = dur;
+          queen.pauseKind = 2;
+          queen._greetPartnerId = ant.id;
+          this._aimHeadToward(queen, ant.x, ant.y, world, 0.45);
+        }
+        this.stats.antennationCount++;
+        return true;
+      }
+      ant.greetCooldown = rng.range(4, 8);
+    }
+
+    // 3. Worker-to-worker antennation (head-on passing OR returning worker touching resting nestmate)
+    const ax = Math.cos(ant.angle);
+    const ay = Math.sin(ant.angle);
+    for (const other of this.ants) {
+      if (other.id === ant.id || other.caste !== CASTE.WORKER || other.state === ANT_STATE.DEAD) continue;
+      if (other.state === ANT_STATE.EXCAVATE_DIG || other.state === ANT_STATE.TROPHALLAXIS) continue;
+      if (other.carrying === CARRY.SOIL || other.carrying === CARRY.CORPSE) continue;
+      if ((other.greetCooldown || 0) > 0 || other.turnProgress >= 0 || (other.pauseTimer || 0) > 0) continue;
+      if (Math.abs(Math.sin(other.angle)) >= 0.72) continue;
+      if (Math.abs(az - (other.z ?? 0)) > 3.6) continue;
+      if (dist(ant.x, ant.y, other.x, other.y) > BIO.ANTENNATION_DIST_MM) continue;
+      if (!world.hasClearLine(ant.x, ant.y, other.x, other.y)) continue;
+
+      const otherResting = other.state === ANT_STATE.REST || other.speed < 0.4;
+      const headOn = ax * Math.cos(other.angle) + ay * Math.sin(other.angle) < -0.35;
+      if (!headOn && !(otherResting && (antHasFood || antReturningPatrol))) continue;
+
+      if (rng.chance(antHasFood || antReturningPatrol ? 0.65 : 0.42)) {
+        const otherHasFood =
+          other.state === ANT_STATE.RETURN_FOOD ||
+          other.carrying === CARRY.SEED ||
+          other.carrying === CARRY.PROTEIN ||
+          other.cropCarbs > 0.55;
+        const otherReturningPatrol = other.state === ANT_STATE.PATROL && (other.patrolPhase || 0) >= 1;
+        if (antHasFood) other.forageStimulus = Math.min(1.5, (other.forageStimulus || 0) + 0.55);
+        if (otherHasFood) ant.forageStimulus = Math.min(1.5, (ant.forageStimulus || 0) + 0.55);
+        if (antReturningPatrol) other.forageStimulus = Math.min(1.5, (other.forageStimulus || 0) + 0.42);
+        if (otherReturningPatrol) ant.forageStimulus = Math.min(1.5, (ant.forageStimulus || 0) + 0.42);
+
+        // Relay queen cuticular hydrocarbon scent between nestmates
+        const qAgeA = ant.queenContactAgeSec ?? 9999;
+        const qAgeB = other.queenContactAgeSec ?? 9999;
+        if (qAgeA < 300) other.queenContactAgeSec = Math.min(qAgeB, qAgeA + 180);
+        if (qAgeB < 300) ant.queenContactAgeSec = Math.min(qAgeA, qAgeB + 180);
+
+        const dur = rng.range(0.55, 1.05);
+        const midZ = clamp((az + (other.z ?? 0)) * 0.5, -3.2, 3.2);
+        ant.pauseTimer = dur;
+        ant.pauseKind = 2;
+        ant.greetCooldown = antCd;
+        ant._greetPartnerId = other.id;
+        ant.targetZ = midZ;
+        this._aimHeadToward(ant, other.x, other.y, world, 0.52);
+
+        other.pauseTimer = dur;
+        other.pauseKind = 2;
+        other.greetCooldown = otherHasFood || otherReturningPatrol ? rng.range(4, 8) : rng.range(8, 15);
+        other._greetPartnerId = ant.id;
+        other.targetZ = midZ;
+        this._aimHeadToward(other, ant.x, ant.y, world, 0.52);
+        this.stats.antennationCount++;
+        return true;
+      }
+      ant.greetCooldown = rng.range(3, 6);
+      break;
+    }
+    return false;
+  }
+
+  _stimulateForagingNeighbors(giver, world, boost) {
+    for (const other of this.ants) {
+      if (other.id === giver.id || other.caste !== CASTE.WORKER || other.state === ANT_STATE.DEAD) continue;
+      if (
+        other.state !== ANT_STATE.REST &&
+        other.state !== ANT_STATE.EXCAVATE_SEEK &&
+        other.state !== ANT_STATE.NURSE
+      ) {
+        continue;
+      }
+      if (dist(giver.x, giver.y, other.x, other.y) <= 4.5 && world.hasClearLine(giver.x, giver.y, other.x, other.y)) {
+        const nearEntrance = other.y <= world.getNaturalSurfaceYMM(other.x) + 18;
+        if (other.state === ANT_STATE.REST || nearEntrance) {
+          other.forageStimulus = Math.min(1.5, (other.forageStimulus || 0) + boost);
+        }
+      }
+    }
+  }
+
+  _scoreChamberForBrood(world, ch, stage) {
+    const m = world.getMoistureMM(ch.x, ch.y);
+    const pref = BIO.BROOD_MOISTURE[stage] || BIO.BROOD_MOISTURE[BROOD_STAGE.LARVA];
+    let score = 1.0;
+    if (m < pref.optMin) score -= (pref.optMin - m) * 2.2;
+    else if (m > pref.optMax) score -= (m - pref.optMax) * 2.2;
+    if (ch.type === 'granary') score -= 0.45;
+    else if (ch.type === 'nursery') score += 0.25;
+    else if (ch.type === 'royal' && stage !== BROOD_STAGE.PUPA) score += 0.15;
+    return score;
+  }
+
+  _getBroodStageChamberAndSpot(world, stage, isLightRescue, rng) {
+    if (!world.chambers || world.chambers.length === 0) return null;
+    let chosen = world.chambers[0];
+    if (isLightRescue) {
+      for (const ch of world.chambers) {
+        if (ch.y > chosen.y) chosen = ch;
+      }
+    } else {
+      let bestScore = -Infinity;
+      for (const ch of world.chambers) {
+        const s = this._scoreChamberForBrood(world, ch, stage);
+        if (s > bestScore) {
+          bestScore = s;
+          chosen = ch;
+        }
+      }
+    }
+    const xFrac = stage === BROOD_STAGE.EGG ? -0.30 : stage === BROOD_STAGE.PUPA ? 0.32 : 0.0;
+    const jitter = rng ? rng.range(-1.5, 1.5) : 0;
+    const sx = clamp(
+      chosen.x + chosen.rx * xFrac + jitter,
+      chosen.x - chosen.rx * 0.68,
+      chosen.x + chosen.rx * 0.68
+    );
+    const sy = world.getChamberFloorYMM(chosen, sx) - 0.55;
+    return { chamber: chosen, x: sx, y: sy };
+  }
+
+  _chooseChamberType(world, x, y, rng) {
+    if (!world.chambers || world.chambers.length === 0) return 'royal';
+    const depth = y - world.getNaturalSurfaceYMM(x);
+    const m = world.getMoistureMM(x, y);
+    let granaries = 0;
+    let nurseries = 0;
+    for (const ch of world.chambers) {
+      if (ch.type === 'granary') granaries++;
+      else if (ch.type === 'nursery') nurseries++;
+    }
+    if (depth < 58 || m < 0.46) {
+      return granaries < 2 ? 'granary' : 'living';
+    }
+    if (nurseries <= granaries) return 'nursery';
+    return rng && rng.chance(0.6) ? 'nursery' : 'living';
+  }
+
+  _reconcileChamberRoles(world) {
+    const chambers = world.chambers;
+    if (!chambers || chambers.length === 0) return;
+    if (chambers.length === 1) {
+      chambers[0].type = 'royal';
+      return;
+    }
+    const royals = chambers.filter((c) => c.type === 'royal');
+    if (royals.length === 0) {
+      const candidates = chambers.filter((c) => c.type !== 'granary');
+      const pool = candidates.length > 0 ? candidates : chambers;
+      let deepest = pool[0];
+      for (let i = 1; i < pool.length; i++) {
+        if (pool[i].y > deepest.y) deepest = pool[i];
+      }
+      deepest.type = 'royal';
+      return;
+    }
+    if (royals.length > 1) {
+      royals.sort((a, b) => b.y - a.y);
+      let hasGranary = chambers.some((c) => c.type === 'granary');
+      for (let i = 1; i < royals.length; i++) {
+        const ch = royals[i];
+        const depth = ch.y - world.getNaturalSurfaceYMM(ch.x);
+        if (!hasGranary || depth < 58) {
+          ch.type = 'granary';
+          hasGranary = true;
+        } else {
+          ch.type = 'living';
+        }
+      }
+      return;
+    }
+    // Single royal chamber: if shallow with no granary yet and a deeper chamber exists, swap roles
+    if (!chambers.some((c) => c.type === 'granary')) {
+      const curRoyal = royals[0];
+      const royalDepth = curRoyal.y - world.getNaturalSurfaceYMM(curRoyal.x);
+      let deepest = curRoyal;
+      for (const ch of chambers) {
+        if (ch.y > deepest.y) deepest = ch;
+      }
+      if (royalDepth < 42 && deepest.id !== curRoyal.id && deepest.y >= curRoyal.y + 12) {
+        deepest.type = 'royal';
+        curRoyal.type = 'granary';
+      }
+    }
+  }
+
+  getAntSegmentPoints(ant, testAngle = ant.angle, testHeadAngle = ant.headAngle, testGasterAngle = ant.gasterAngle) {
+    const isQueen = ant.caste === CASTE.QUEEN;
+    const s = isQueen ? 4.45 : 2.75;
+    const ha = testHeadAngle ?? testAngle;
+    const ga = testGasterAngle ?? testAngle;
+    const proj =
+      ant.turnProgress >= 0 && ant.turnProgress <= 1
+        ? Math.max(0.22, Math.abs(Math.cos(ant.turnProgress * Math.PI)))
+        : 1;
+    const neckX = ant.x + Math.cos(testAngle) * (0.34 * s * proj);
+    const neckY = ant.y + Math.sin(testAngle) * (0.34 * s * proj);
+    const headX = neckX + Math.cos(ha) * (0.36 * s * proj);
+    const headY = neckY + Math.sin(ha) * (0.36 * s * proj);
+    const waistX = ant.x - Math.cos(testAngle) * (0.14 * s * proj);
+    const waistY = ant.y - Math.sin(testAngle) * (0.14 * s * proj);
+    const gasterX = waistX - Math.cos(ga) * (0.72 * s * proj);
+    const gasterY = waistY - Math.sin(ga) * (0.72 * s * proj);
+    return {
+      s,
+      neckX,
+      neckY,
+      headX,
+      headY,
+      waistX,
+      waistY,
+      gasterX,
+      gasterY,
+    };
+  }
+
+  _syncCarriedObject(ant) {
+    if (ant.carrying === CARRY.NONE || ant.carryingId === null) return;
+    const pts = this.getAntSegmentPoints(ant);
+    const ha = ant.headAngle ?? ant.angle;
+    const fx = pts.headX + Math.cos(ha) * (ant.caste === CASTE.QUEEN ? 1.15 : 1.05);
+    const fy = pts.headY + Math.sin(ha) * (ant.caste === CASTE.QUEEN ? 1.15 : 1.05);
+    if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+      const f = this.food.find((it) => it.id === ant.carryingId);
+      if (f) {
+        f.x = fx;
+        f.y = fy;
+        f.z = clamp(ant.z ?? 0, -3.2, 3.2);
+        if (f._vy !== undefined) delete f._vy;
+        if (f._falling !== undefined) delete f._falling;
+      }
+    } else if (ant.carrying === CARRY.EGG || ant.carrying === CARRY.LARVA || ant.carrying === CARRY.PUPA) {
+      const b = this.brood.find((it) => it.id === ant.carryingId);
+      if (b) {
+        b.x = fx;
+        b.y = fy;
+        b.z = clamp(ant.z ?? getBroodZ(b), -3.2, 3.2);
+        if (b._vy !== undefined) delete b._vy;
+        if (b._falling !== undefined) delete b._falling;
+      }
+    } else if (ant.carrying === CARRY.CORPSE) {
+      const c = this.corpses.find((it) => it.id === ant.carryingId);
+      if (c) {
+        c.x = fx;
+        c.y = fy;
+        c.z = clamp(ant.z ?? getCorpseZ(c), -3.2, 3.2);
+        c.angle = ha + Math.PI * 0.5;
+        if (c._vy !== undefined) delete c._vy;
+        if (c._falling !== undefined) delete c._falling;
+      }
+    }
+  }
+
+  _deepestNode(world) {
+    let best = world.shaftNodes[0] || null;
+    for (const n of world.shaftNodes) {
+      if (!best || n.y > best.y) best = n;
+    }
+    return best;
+  }
+
+  _stepQueen(ant, world, dtSec, rng, wallMs) {
+    const royal = world.chambers.find((c) => c.type === 'royal') || world.chambers[0] || null;
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+
+    if (ant.state === ANT_STATE.TROPHALLAXIS) {
+      ant.stateTimer -= dtSec;
+      ant.speed = 0;
+      const cz = ant.z ?? 0;
+      ant.z = clamp(cz + clamp((ant.targetZ ?? cz) - cz, -2.5 * Math.min(dtSec, 0.5), 2.5 * Math.min(dtSec, 0.5)), -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT);
+      if (ant.stateTimer <= 0) {
+        ant.state = ANT_STATE.REST;
+        ant.partnerId = null;
+        ant.stateTimer = rng.range(20, 45);
+      }
+    } else if (royal) {
+      const royalCenterFloor = world.getChamberFloorYMM(royal, royal.x);
+      const distToRoyal = dist(ant.x, ant.y, royal.x, royalCenterFloor - QUEEN_FOOT_MM);
+      ant.stateTimer -= dtSec;
+      if (distToRoyal < royal.rx * 0.65 && ant.stateTimer <= 0) {
+        // Settle calmly on royal chamber floor; make rare gentle shifts every 45-90s
+        let tx = royal.x + rng.range(-royal.rx * 0.35, royal.rx * 0.35);
+        let floorY = world.getChamberFloorYMM(royal, tx);
+        const ceilY = world.findCeilingYMM(tx, floorY - 1.0, royal.ry + 4.0);
+        const tight = ceilY !== null && floorY - ceilY < 3.2;
+        const sideBlocked =
+          world.isSolidMM(tx + 3.0, floorY - QUEEN_FOOT_MM) ||
+          world.isSolidMM(tx - 3.0, floorY - QUEEN_FOOT_MM);
+        if (tight || sideBlocked) {
+          tx = royal.x;
+          floorY = royalCenterFloor;
+        }
+        this._setDestination(ant, tx, floorY - QUEEN_FOOT_MM, world);
+        ant.stateTimer = rng.range(45, 90);
+      } else if (
+        distToRoyal >= royal.rx * 0.65 &&
+        (ant.stateTimer <= 0 || dist(ant.targetX, ant.targetY, royal.x, royal.y) > royal.rx)
+      ) {
+        this._setDestination(ant, royal.x, royalCenterFloor - QUEEN_FOOT_MM, world);
+        ant.stateTimer = rng.range(20, 35);
+      }
+    } else {
+      // No royal chamber carved yet
+      const deepest = this._deepestNode(world);
+      if (deepest && deepest.y > entY + 30) {
+        // Rest calmly well above the active digging face so she never yo-yos into the dead-end or chases a mid-air height
+        const shelterY = Math.max(entY + 12, deepest.y - 12);
+        const shelterX = deepest.x;
+        const dShelter = dist(ant.x, ant.y, shelterX, shelterY);
+        const inShelterBand =
+          Math.abs(ant.x - shelterX) <= 6.5 && ant.y >= entY + 12 && ant.y <= deepest.y - 2;
+        if (dShelter <= 6.5 || inShelterBand) {
+          ant.targetX = ant.x;
+          ant.targetY = ant.y;
+          ant.speed = 0;
+          ant.stateTimer = rng.range(45, 90);
+        } else {
+          ant.stateTimer -= dtSec;
+          if (ant.stateTimer <= 0 || (dist(ant.targetX, ant.targetY, shelterX, shelterY) > 6.0 && dist(ant.x, ant.y, ant.targetX, ant.targetY) > 0.5)) {
+            this._setDestination(ant, shelterX, shelterY, world);
+            ant.stateTimer = rng.range(25, 45);
+          }
+        }
+      } else {
+        // Wait calmly on top surface near entrance until founding shaft is > 30 mm deep
+        ant.stateTimer -= dtSec;
+        if (ant.stateTimer <= 0) {
+          const tx = clamp(entX + rng.range(-14, 14), WORLD.WALL_MARGIN_MM + 10, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 10);
+          this._setDestination(ant, tx, world.getSurfaceYMM(tx) - 0.8, world);
+          ant.stateTimer = rng.range(20, 40);
+        }
+      }
+    }
+
+    // Egg laying only once sheltered underground (inside royal chamber or deep founding shaft)
+    const sheltered = Boolean(royal) || ant.y > world.getNaturalSurfaceYMM(ant.x) + 14;
+    if (!sheltered) return;
+
+    this._queenEggTimer += dtSec;
+    const localMoisture = world.getMoistureMM(ant.x, ant.y);
+    const totalPop = this.ants.length + this.brood.length;
+    if (
+      this._queenEggTimer >= BIO.QUEEN_EGG_INTERVAL_SEC &&
+      ant.energy > BIO.QUEEN_EGG_MIN_ENERGY &&
+      ant.cropProtein > BIO.QUEEN_EGG_MIN_PROTEIN &&
+      localMoisture > BIO.QUEEN_EGG_MIN_MOISTURE &&
+      totalPop < BIO.CARRYING_CAPACITY
+    ) {
+      this._queenEggTimer = 0;
+      ant.cropProtein = Math.max(0, ant.cropProtein - BIO.QUEEN_PROTEIN_PER_EGG);
+      ant.energy = Math.max(0.2, ant.energy - BIO.QUEEN_ENERGY_PER_EGG);
+      const pts = this.getAntSegmentPoints(ant);
+      const backDirX = -Math.cos(ant.gasterAngle ?? ant.angle);
+      const backDirY = -Math.sin(ant.gasterAngle ?? ant.angle);
+      let eggX = royal
+        ? clamp(pts.gasterX + backDirX * 0.95, royal.x - royal.rx * 0.65, royal.x + royal.rx * 0.65)
+        : pts.gasterX + backDirX * 0.95;
+      let eggY = royal ? world.getChamberFloorYMM(royal, eggX) - 0.55 : ant.y + backDirY * 0.4 + 0.6;
+      if (world.isSolidMM(eggX, eggY)) {
+        eggX = royal
+          ? clamp(pts.gasterX, royal.x - royal.rx * 0.65, royal.x + royal.rx * 0.65)
+          : pts.gasterX;
+        eggY = royal ? world.getChamberFloorYMM(royal, eggX) - 0.55 : ant.y + 0.6;
+      }
+      if (world.isSolidMM(eggX, eggY)) {
+        eggX = royal
+          ? clamp(ant.x + rng.range(-2, 2), royal.x - royal.rx * 0.65, royal.x + royal.rx * 0.65)
+          : ant.x;
+        eggY = royal ? world.getChamberFloorYMM(royal, eggX) - 0.55 : ant.y + 0.6;
+      }
+      this.brood.push({
+        id: this._nextBroodId++,
+        stage: BROOD_STAGE.EGG,
+        x: eggX,
+        y: eggY,
+        z: clamp(ant.z ?? 2.0, -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT),
+        progress: 0,
+        nutrition: 1.0,
+        drySec: 0,
+        carriedBy: null,
+        freshLaid: true,
+      });
+      world._paintFieldDisk(world.pheromoneBrood, eggX, eggY, 4.0, 0.25);
+      this.stats.totalEggsLaid++;
+      this.logEvent('colony', 'The queen laid a fresh egg in the nest.', wallMs);
+    }
+  }
+
+  _stepWorkerBehavior(ant, world, dtSec, moveDt, rng, queen, avgEnergy, hasEdibleFood, env, wallMs) {
+    ant.stateTimer -= dtSec;
+    if ((ant._avoidFoodTimer || 0) > 0) {
+      ant._avoidFoodTimer = Math.max(0, ant._avoidFoodTimer - dtSec);
+    }
+    if ((ant._avoidBroodTimer || 0) > 0) {
+      ant._avoidBroodTimer = Math.max(0, ant._avoidBroodTimer - dtSec);
+    }
+    if ((ant._avoidTipTimer || 0) > 0) {
+      ant._avoidTipTimer = Math.max(0, ant._avoidTipTimer - dtSec);
+    }
+    if ((ant._avoidCorpseTimer || 0) > 0) {
+      ant._avoidCorpseTimer = Math.max(0, ant._avoidCorpseTimer - dtSec);
+    }
+    ant.forageStimulus = (ant.forageStimulus || 0) * Math.exp(-dtSec / BIO.FORAGE_STIMULUS_DECAY_SEC);
+    ant.memoryFoodStrength = (ant.memoryFoodStrength || 0) * Math.exp(-dtSec / BIO.SITE_MEMORY_DECAY_SEC);
+    if (ant.memoryFoodStrength < 0.05) ant.memoryFoodX = null;
+    ant._trailSearchTimer = Math.max(0, (ant._trailSearchTimer || 0) - dtSec);
+
+    // 4-methyl-3-heptanone volatile alarm pheromone reception & dampened relay (Wilson & Bossert 1963)
+    const localAlarm = world.getPheromone('alarm', ant.x, ant.y);
+    if (localAlarm < 0.05) {
+      ant._alarmRelayed = false;
+    } else if (localAlarm > 0.14 && (ant.alarmTimer || 0) < 1.0) {
+      ant.alarmTimer = Math.max(ant.alarmTimer || 0, rng.range(1.8, 3.6));
+      if (localAlarm > 0.30 && !ant._alarmRelayed) {
+        world.depositPheromone('alarm', ant.x, ant.y, 0.06);
+        ant._alarmRelayed = true;
+      }
+      if (ant.state === ANT_STATE.REST) {
+        ant.stateTimer = Math.min(ant.stateTimer, rng.range(0.5, 2.0));
+      }
+    }
+
+    const royal = world.chambers.find((c) => c.type === 'royal') || world.chambers[0] || null;
+    const granary = world.chambers.find((c) => c.type === 'granary') || royal;
+    const effLight = this._getEffectiveLight(env);
+    const dryConserve =
+      world.chambers.length > 0 &&
+      world.getAverageNestMoisture() < 0.30 &&
+      (!world.waterDish || world.waterDish.level < 0.05) &&
+      avgEnergy > 0.45;
+
+    // 1. Handle active trophallaxis pause
+    if (ant.state === ANT_STATE.TROPHALLAXIS) {
+      ant.speed = 0;
+      const cz = ant.z ?? 0;
+      ant.z = clamp(cz + clamp((ant.targetZ ?? cz) - cz, -2.5 * moveDt, 2.5 * moveDt), -3.4, 3.4);
+      if (ant.stateTimer <= 0) {
+        ant.partnerId = null;
+        ant.state = this._defaultRoleState(ant, rng, world, env, avgEnergy);
+        ant.stateTimer = rng.range(5, 16);
+      }
+      return;
+    }
+
+    // 2. Opportunistic trophallaxis (prioritize queen & hungry/thirsty nestmates)
+    if (ant.carrying === CARRY.NONE && (ant.cropCarbs > 0.25 || ant.cropProtein > 0.2 || ant.hydration > 0.72)) {
+      const partner = this._findTrophallaxisPartner(ant, queen, world);
+      if (partner) {
+        this._performTrophallaxis(ant, partner, world, rng);
+        return;
+      }
+    }
+
+    // 3. Hungry worker checks stored granary seeds if hungry & nothing better
+    if (
+      ant.energy < 0.5 &&
+      ant.cropCarbs < 0.12 &&
+      ant.carrying === CARRY.NONE &&
+      ant.state !== ANT_STATE.RETURN_FOOD &&
+      ant.state !== ANT_STATE.HARVEST &&
+      ant.state !== ANT_STATE.DRINK
+    ) {
+      const granaryFood = this.food.find(
+        (f) => f.stored && !f.spoiled && f.type !== FOOD_TYPE.WATER && f.mass > 0.05 && f.carriedBy === null
+      );
+      if (granaryFood && granary) {
+        ant.state = ANT_STATE.HARVEST;
+        this._setDestination(ant, granaryFood.x, granaryFood.y, world);
+        ant.stateTimer = 20;
+      } else if (ant.ageSec >= BIO.NURSE_MAX_AGE_SEC * 0.5) {
+        // Venture out to forage when hungry!
+        ant.state = ANT_STATE.FORAGE;
+        const surfX = clamp(world.entranceX + rng.range(-75, 75), 14, WORLD.WIDTH_MM - 14);
+        this._setDestination(ant, surfX, world.getSurfaceYMM(surfX) - 0.8, world);
+        ant.stateTimer = 35;
+      }
+    }
+
+    // 4. Hygienic refuse & necrophoresis check (aged corpses & spoiled portable food)
+    if (
+      ant.carrying === CARRY.NONE &&
+      ant.state !== ANT_STATE.RETURN_FOOD &&
+      ant.state !== ANT_STATE.CARRY_SPOIL &&
+      ant.state !== ANT_STATE.NECROPHORESIS
+    ) {
+      const isInterior = (pt) => world.chambers.some((ch) => dist(pt.x, pt.y, ch.x, ch.y) <= ch.rx + 4);
+      const corpse = this.corpses.find(
+        (c) =>
+          !c.onMidden &&
+          c.carriedBy === null &&
+          !(c.id === ant._avoidCorpseId && (ant._avoidCorpseTimer || 0) > 0) &&
+          c.deadSec >= BIO.NECROMONE_ONSET_SEC &&
+          (ant.ageSec >= BIO.NURSE_MAX_AGE_SEC || isInterior(c)) &&
+          dist(ant.x, ant.y, c.x, c.y) < BIO.CORPSE_SENSE_DIST_MM
+      );
+      const spoiledFood = !corpse
+        ? this.food.find(
+            (f) =>
+              f.spoiled &&
+              f.portable &&
+              !f.onMidden &&
+              f.carriedBy === null &&
+              !(f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) &&
+              dist(ant.x, ant.y, f.x, f.y) < BIO.CORPSE_SENSE_DIST_MM
+          )
+        : null;
+      if ((corpse || spoiledFood) && rng.chance(0.22)) {
+        ant.state = ANT_STATE.NECROPHORESIS;
+        const tgt = corpse || spoiledFood;
+        ant._refuseFoodId = spoiledFood ? spoiledFood.id : null;
+        this._setDestination(ant, tgt.x, tgt.y, world);
+        ant.stateTimer = 60;
+        return;
+      }
+    }
+
+    switch (ant.state) {
+      case ANT_STATE.REST:
+        // Underground vestibule trail sensing: incoming recruitment scent nudges waiting workers out
+        if (
+          world.chambers.length > 0 &&
+          ant.y > world.getSurfaceYMM(ant.x) + 1.5 &&
+          ant.y <= world.getNaturalSurfaceYMM(ant.x) + 26 &&
+          Math.abs(ant.x - world.entranceX) < 24
+        ) {
+          const localTrail = world.getPheromone('trail', ant.x, ant.y);
+          if (localTrail > 0.08) {
+            ant.forageStimulus = Math.min(1.5, (ant.forageStimulus || 0) + Math.min(0.25, localTrail * 0.14 * dtSec));
+          }
+        }
+        if (
+          world.chambers.length > 0 &&
+          (ant.forageStimulus || 0) >= BIO.FORAGE_STIMULUS_THRESHOLD &&
+          effLight >= BIO.DIURNAL_NIGHT_LIGHT &&
+          !dryConserve &&
+          ant.ageSec >= BIO.NURSE_MAX_AGE_SEC * 0.4
+        ) {
+          ant.state = ANT_STATE.FORAGE;
+          const hasMem = ant.memoryFoodX !== null && (ant.memoryFoodStrength || 0) > 0.25;
+          let rawX;
+          if (hasMem) {
+            rawX = ant.memoryFoodX + rng.range(-5, 5);
+            ant._trailFollowDir = 0;
+          } else {
+            const tDir = this._chooseTrailDirectionFromEntrance(world, rng);
+            if (tDir !== 0) {
+              ant._trailFollowDir = tDir;
+              this.stats.trailRecruits++;
+              rawX = world.entranceX + tDir * rng.range(22, 30);
+            } else {
+              ant._trailFollowDir = 0;
+              rawX = world.entranceX + rng.range(-75, 75);
+            }
+          }
+          const surfX = this._keepClearOfWaterDishX(rawX, world, 2.2);
+          this._setDestination(ant, surfX, world.getSurfaceYMM(surfX) - 0.8, world);
+          ant.stateTimer = rng.range(18, 36);
+          break;
+        }
+        // Calm idle workers occasionally allogroom nearby nestmates (prioritizing callows)
+        if (this._tryAllogrooming(ant, world, rng)) break;
+        if (ant.stateTimer <= 0) {
+          // Royal-chamber housekeeping: relocate cached food items out of the queen's chamber into granary
+          if (ant.carrying === CARRY.NONE && royal && granary && granary.id !== royal.id) {
+            const stray = this.food.find(
+              (f) =>
+                !f.spoiled &&
+                f.portable &&
+                f.carriedBy === null &&
+                (f.type === FOOD_TYPE.SEEDS || f.type === FOOD_TYPE.PROTEIN) &&
+                dist(f.x, f.y, royal.x, royal.y) <= royal.rx + 2 &&
+                dist(ant.x, ant.y, f.x, f.y) < 2.4
+            );
+            if (stray && rng.chance(0.18)) {
+              stray.carriedBy = ant.id;
+              stray.stored = false;
+              ant.carrying = stray.type === FOOD_TYPE.SEEDS ? CARRY.SEED : CARRY.PROTEIN;
+              ant.carryingId = stray.id;
+              ant.carryingMeta = stray.type === FOOD_TYPE.SEEDS ? 1 : 2;
+              ant._layFoodTrail = false;
+              ant.pauseKind = 4;
+              ant.pauseTimer = 0.40;
+              ant.speed = 0;
+              const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
+              this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+              break;
+            }
+          }
+          // Young workers sensing brood pheromone are drawn to nursing duties
+          if (
+            ant.ageSec < BIO.NURSE_MAX_AGE_SEC &&
+            this.brood.length > 0 &&
+            world.getPheromone('brood', ant.x, ant.y) > 0.06 &&
+            rng.chance(0.65)
+          ) {
+            ant.state = ANT_STATE.NURSE;
+            ant.stateTimer = rng.range(16, 36);
+            break;
+          }
+          const stayRestChance =
+            world.chambers.length === 0
+              ? 0.35
+              : effLight < BIO.DIURNAL_NIGHT_LIGHT
+              ? 0.80
+              : avgEnergy > 0.60
+              ? 0.52
+              : 0.35;
+          if (!rng.chance(stayRestChance)) {
+            ant.state = this._defaultRoleState(ant, rng, world, env, avgEnergy);
+            ant.stateTimer = rng.range(14, 38);
+          } else {
+            const ch = world.chambers.find((c) => c.id === ant.homeChamberId) || royal;
+            if (ch) {
+              // Social aggregation (thigmotaxis) near queen or fellow resting ants
+              const restMate =
+                queen && dist(queen.x, queen.y, ch.x, ch.y) < ch.rx
+                  ? queen
+                  : this.ants.find(
+                      (o) =>
+                        o.id !== ant.id &&
+                        o.state === ANT_STATE.REST &&
+                        dist(o.x, o.y, ch.x, ch.y) < ch.rx
+                    );
+              const anchorX = restMate ? restMate.x : ch.x;
+              const tx = clamp(
+                anchorX + rng.range(-ch.rx * 0.45, ch.rx * 0.45),
+                ch.x - ch.rx * 0.65,
+                ch.x + ch.rx * 0.65
+              );
+              this._setDestination(ant, tx, world.getChamberFloorYMM(ch, tx) - WORKER_FOOT_MM, world);
+            } else {
+              const deepest = this._deepestNode(world);
+              if (deepest && deepest.y > world.getNaturalSurfaceYMM(deepest.x) + 12) {
+                this._setDestination(ant, deepest.x + rng.range(-1.5, 1.5), deepest.y - 0.8, world);
+              } else if (queen) {
+                const tx = clamp(queen.x + rng.range(-10, 10), WORLD.WALL_MARGIN_MM + 6, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 6);
+                this._setDestination(ant, tx, world.getSurfaceYMM(tx) - 0.8, world);
+              }
+            }
+            const restDist = dist(ant.x, ant.y, ant.targetX, ant.targetY);
+            ant.stateTimer = Math.max(rng.range(10, 22), restDist / 2.2 + 8);
+          }
+        }
+        break;
+
+      case ANT_STATE.PATROL: {
+        if ((ant.alarmTimer || 0) > 0.5) {
+          // Abort patrol due to threat WITHOUT resetting _lastPatrolReturnAgeSec (Greene & Gordon 2003)
+          const refuge = royal || world.chambers[0] || null;
+          if (refuge) {
+            this._setDestination(ant, refuge.x, world.getChamberFloorYMM(refuge, refuge.x) - WORKER_FOOT_MM, world);
+          } else {
+            this._setDestination(ant, world.entranceX, world.getSurfaceYMM(world.entranceX) - 0.8, world);
+          }
+          ant.patrolPhase = 0;
+          ant.state = ANT_STATE.REST;
+          ant.stateTimer = rng.range(12, 24);
+          break;
+        }
+
+        const onSurface = ant.y <= world.getSurfaceYMM(ant.x) + 2.5;
+        if (onSurface && moveDt >= 0.05) {
+          world.depositPheromone('home', ant.x, ant.y, 0.025);
+        }
+
+        const patrolFood = this._findBestFood(ant, world);
+        if (patrolFood && patrolFood.type !== FOOD_TYPE.WATER) {
+          ant.memoryFoodX = patrolFood.x;
+          ant.memoryFoodStrength = 1.0;
+          ant.patrolPhase = 0;
+          ant.state = ANT_STATE.HARVEST;
+          this._setDestination(ant, patrolFood.x, patrolFood.y, world);
+          ant.stateTimer = 45;
+          break;
+        }
+
+        // Return leg: re-enter nest safely to unlock foraging
+        if ((ant.patrolPhase || 0) >= 2) {
+          const returnedUnderground = ant.y > world.getNaturalSurfaceYMM(ant.x) + 6;
+          const returnedAtEntrance =
+            onSurface && Math.abs(ant.x - world.entranceX) < 5.0 && world.chambers.length === 0;
+          if (returnedUnderground || returnedAtEntrance || dist(ant.x, ant.y, ant.targetX, ant.targetY) < 3.5) {
+            this._lastPatrolReturnAgeSec = 0;
+            this._stimulateForagingNeighbors(ant, world, 0.35);
+            ant.patrolPhase = 0;
+            ant.state =
+              effLight >= BIO.DIURNAL_NIGHT_LIGHT && !dryConserve && rng.chance(0.55)
+                ? ANT_STATE.FORAGE
+                : ANT_STATE.REST;
+            ant.stateTimer = rng.range(12, 26);
+          }
+          break;
+        }
+
+        // Outward zig-zag patrol legs
+        const needsSurfaceLaunch =
+          !onSurface &&
+          (ant.patrolPhase || 0) === 0 &&
+          ant.targetY > world.getSurfaceYMM(ant.targetX) + 4;
+        if (
+          ant.stateTimer <= 0 ||
+          needsSurfaceLaunch ||
+          (onSurface && Math.abs(ant.x - ant.targetX) < 3.8)
+        ) {
+          const phase = ant.patrolPhase || 0;
+          if (phase === 0) {
+            const dir = rng.chance(0.5) ? 1 : -1;
+            const rawX = clamp(
+              world.entranceX + dir * rng.range(18, 52),
+              WORLD.WALL_MARGIN_MM + 4,
+              WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4
+            );
+            const tx = this._keepClearOfWaterDishX(rawX, world, 2.4);
+            this._setDestination(ant, tx, world.getSurfaceYMM(tx) - 0.8, world);
+            ant.patrolPhase = 1;
+            ant.stateTimer = rng.range(14, 26);
+          } else {
+            ant.patrolPhase = 2;
+            const destChamber = royal || world.chambers[0] || null;
+            if (destChamber) {
+              this._setDestination(
+                ant,
+                destChamber.x,
+                world.getChamberFloorYMM(destChamber, destChamber.x) - WORKER_FOOT_MM,
+                world
+              );
+            } else {
+              this._setDestination(ant, world.entranceX, world.getSurfaceYMM(world.entranceX) - 0.8, world);
+            }
+            ant.stateTimer = 45;
+          }
+        }
+        break;
+      }
+
+      case ANT_STATE.NURSE: {
+        // Active brood carrier: deliver brood to target chamber & sorted zone
+        if (
+          ant.carrying === CARRY.EGG ||
+          ant.carrying === CARRY.LARVA ||
+          ant.carrying === CARRY.PUPA
+        ) {
+          const b = this.brood.find((it) => it.id === ant.carryingId);
+          if (!b) {
+            ant.carrying = CARRY.NONE;
+            ant.carryingId = null;
+            ant.carryingMeta = 0;
+            ant.broodTargetChamberId = null;
+            break;
+          }
+          if (dist(ant.x, ant.y, ant.targetX, ant.targetY) < 3.8) {
+            b.carriedBy = null;
+            let bx = ant.targetX;
+            let by = ant.targetY;
+            if (world.isSolidMM(bx, by)) {
+              bx = ant.x;
+              by = ant.y;
+            }
+            const floorY = world.findFloorYMM(bx, by, 8.0);
+            if (floorY !== null && !world.isSolidMM(bx, floorY - 0.55)) {
+              by = floorY - 0.55;
+            }
+            b.x = bx;
+            b.y = by;
+            b.z = clamp(ant.z ?? getBroodZ(b), -3.2, 3.2);
+            ant.carrying = CARRY.NONE;
+            ant.carryingId = null;
+            ant.carryingMeta = 0;
+            ant.broodTargetChamberId = null;
+            this.stats.broodRelocated = (this.stats.broodRelocated || 0) + 1;
+            ant.stateTimer = rng.range(5, 12);
+          } else if (ant.stateTimer <= 0) {
+            if (ant.carryingId !== null) {
+              ant._avoidBroodId = ant.carryingId;
+              ant._avoidBroodTimer = 20;
+            }
+            this._dropCarriedObject(ant, world);
+            ant.broodTargetChamberId = null;
+            ant.targetX = ant.x;
+            ant.targetY = ant.y;
+            ant.waypointIds = null;
+            ant.detourPoints = null;
+            ant.stateTimer = rng.range(4, 10);
+          }
+          break;
+        }
+
+        // Emergency trophic recycling when colony is critically starving & no food exists
+        if (avgEnergy < 0.22 && !hasEdibleFood && ant.energy < 0.35 && this.brood.length > 0) {
+          const victimIdx = this.brood.findIndex((b) => b.stage === BROOD_STAGE.LARVA && b.carriedBy === null);
+          if (victimIdx !== -1) {
+            this.brood.splice(victimIdx, 1);
+            ant.cropProtein = Math.min(1, ant.cropProtein + 0.45);
+            ant.energy = Math.min(0.65, ant.energy + 0.22);
+            this.stats.cannibalizedBrood++;
+            this.logEvent(
+              'warning',
+              'Under severe starvation, a nurse consumed a starving larva to recycle protein for the queen.',
+              wallMs
+            );
+            break;
+          }
+        }
+
+        // Feed hungry larva (prioritize nearby or highest brood-pheromone chamber; chew stored solid protein/seeds if crop is low)
+        const findHungryLarva = () => {
+          const candidates = this.brood.filter(
+            (b) =>
+              b.stage === BROOD_STAGE.LARVA &&
+              b.nutrition < 0.72 &&
+              b.carriedBy === null &&
+              !(b.id === ant._avoidBroodId && (ant._avoidBroodTimer || 0) > 0)
+          );
+          if (candidates.length === 0) return null;
+          let best = candidates[0];
+          let bestScore = -Infinity;
+          for (const b of candidates) {
+            const d = dist(ant.x, ant.y, b.x, b.y);
+            const scent = world.getPheromone('brood', b.x, b.y);
+            const score = (d <= 24 ? 10 : 0) + scent * 4.0 - d * 0.08 + (1 - b.nutrition) * 2.0;
+            if (score > bestScore) {
+              bestScore = score;
+              best = b;
+            }
+          }
+          return best;
+        };
+        const hungryLarva = findHungryLarva();
+        if (hungryLarva) {
+          if (ant.cropProtein > 0.08) {
+            if (dist(ant.x, ant.y, hungryLarva.x, hungryLarva.y) < 3.6) {
+              const give = Math.min(ant.cropProtein, 0.28, 1 - hungryLarva.nutrition);
+              ant.cropProtein -= give;
+              hungryLarva.nutrition = Math.min(1, hungryLarva.nutrition + give);
+              ant.stateTimer = rng.range(6, 14);
+            } else if (ant.stateTimer <= 0 || dist(ant.targetX, ant.targetY, hungryLarva.x, hungryLarva.y) > 4) {
+              this._setDestination(ant, hungryLarva.x, hungryLarva.y, world);
+              ant.stateTimer = 18;
+            }
+            break;
+          }
+          // Fetch stored solid food (protein preferred over seeds) to feed larvae
+          const storedFood =
+            this.food.find(
+              (f) =>
+                f.stored &&
+                !f.spoiled &&
+                f.type === FOOD_TYPE.PROTEIN &&
+                f.mass > 0.05 &&
+                f.carriedBy === null
+            ) ||
+            this.food.find(
+              (f) =>
+                f.stored &&
+                !f.spoiled &&
+                f.type !== FOOD_TYPE.WATER &&
+                f.protein > 0.1 &&
+                f.mass > 0.05 &&
+                f.carriedBy === null
+            );
+          if (storedFood) {
+            if (dist(ant.x, ant.y, storedFood.x, storedFood.y) < 3.6) {
+              const bite = Math.min(storedFood.mass, 0.24);
+              storedFood.mass -= bite;
+              ant.cropProtein = Math.min(1, ant.cropProtein + bite * storedFood.protein * 1.15);
+              ant.cropCarbs = Math.min(1, ant.cropCarbs + bite * storedFood.carbs * 0.5);
+              if (storedFood.mass <= 0.05) {
+                this.food = this.food.filter((it) => it.id !== storedFood.id);
+              }
+              this._setDestination(ant, hungryLarva.x, hungryLarva.y, world);
+              ant.stateTimer = 20;
+            } else if (ant.stateTimer <= 0 || dist(ant.targetX, ant.targetY, storedFood.x, storedFood.y) > 4) {
+              this._setDestination(ant, storedFood.x, storedFood.y, world);
+              ant.stateTimer = 22;
+            }
+            break;
+          }
+        }
+
+        // Proactive queen provisioning: deliver crop nutrients/water directly OR fetch stored protein/seeds/water
+        if (
+          queen &&
+          (queen.cropProtein < 0.62 || queen.energy < 0.72 || queen.hydration < 0.72) &&
+          ant.carrying === CARRY.NONE
+        ) {
+          const alreadyHasForQueen =
+            (queen.cropProtein < 0.62 && ant.cropProtein > 0.16) ||
+            (queen.energy < 0.72 && ant.cropCarbs > 0.20) ||
+            (queen.hydration < 0.72 && ant.hydration > queen.hydration + 0.14);
+          if (alreadyHasForQueen) {
+            const qCh = world.chambers.find((c) => dist(queen.x, queen.y, c.x, c.y) <= c.rx + 2) || null;
+            const qHeadX = queen.x + Math.cos(queen.angle || 0) * 4.7;
+            const tx = qCh
+              ? clamp(qHeadX, qCh.x - qCh.rx * 0.65, qCh.x + qCh.rx * 0.65)
+              : clamp(qHeadX, WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+            const ty = qCh ? world.getChamberFloorYMM(qCh, tx) - WORKER_FOOT_MM : queen.y;
+            ant.targetZ = clamp((queen.z ?? 0) + (ant.id % 2 === 0 ? 0.35 : -0.35), -3.2, 3.2);
+            if (dist(ant.targetX, ant.targetY, tx, ty) > 2.5 || ant.stateTimer <= 0) {
+              this._setDestination(ant, tx, ty, world);
+              ant.stateTimer = Math.max(18, dist(ant.x, ant.y, tx, ty) / 3.0 + 8);
+            }
+            break;
+          }
+          if ((queen.cropProtein < 0.62 || queen.energy < 0.72) && ant.cropProtein < 0.25) {
+            const storedFood =
+              (queen.cropProtein < 0.62
+                ? this.food.find(
+                    (f) =>
+                      f.stored &&
+                      !f.spoiled &&
+                      f.type === FOOD_TYPE.PROTEIN &&
+                      f.mass > 0.05 &&
+                      f.carriedBy === null
+                  )
+                : null) ||
+              this.food.find(
+                (f) =>
+                  f.stored &&
+                  !f.spoiled &&
+                  f.type !== FOOD_TYPE.WATER &&
+                  (queen.cropProtein < 0.62 ? f.protein > 0.1 : f.carbs > 0.1) &&
+                  f.mass > 0.05 &&
+                  f.carriedBy === null
+              );
+            if (storedFood) {
+              if (dist(ant.x, ant.y, storedFood.x, storedFood.y) < 3.6) {
+                const bite = Math.min(storedFood.mass, 0.24);
+                storedFood.mass -= bite;
+                ant.cropProtein = Math.min(1, ant.cropProtein + bite * storedFood.protein * 1.15);
+                ant.cropCarbs = Math.min(1, ant.cropCarbs + bite * storedFood.carbs * 0.5);
+                if (storedFood.mass <= 0.05) {
+                  this.food = this.food.filter((it) => it.id !== storedFood.id);
+                }
+                this._setDestination(ant, queen.x, queen.y, world);
+                ant.stateTimer = 24;
+              } else if (ant.stateTimer <= 0 || dist(ant.targetX, ant.targetY, storedFood.x, storedFood.y) > 4) {
+                this._setDestination(ant, storedFood.x, storedFood.y, world);
+                ant.stateTimer = 22;
+              }
+              break;
+            }
+          }
+          // Send 1 nurse to fetch water from dish when queen is thirsty and nurse is not yet hydrated enough
+          if (
+            queen.hydration < 0.62 &&
+            ant.hydration <= queen.hydration + 0.14 &&
+            world.waterDish &&
+            world.waterDish.level > 0.05 &&
+            !this.ants.some((o) => o.id !== ant.id && o.state === ANT_STATE.DRINK && o._drinkingForQueen)
+          ) {
+            const dish = world.waterDish;
+            const rimX = dish.x + (ant.x >= dish.x ? dish.widthMM * 0.5 - 0.35 : -(dish.widthMM * 0.5 - 0.35));
+            const rimY = world.getWaterDishRimYMM() - WORKER_FOOT_MM;
+            ant._drinkingForQueen = true;
+            ant._layFoodTrail = false;
+            ant.state = ANT_STATE.DRINK;
+            this._setDestination(ant, rimX, rimY, world);
+            ant.stateTimer = 90;
+            break;
+          }
+        }
+
+        // Active brood transport: bright-light rescue, hygroregulation, and spatial stage sorting
+        if (ant.carrying === CARRY.NONE && this.brood.length > 0 && world.chambers.length > 0) {
+          const lightRescueActive =
+            (this._lastLightExposeAgeSec ?? 9999) < 45 ||
+            ((ant.alarmTimer || 0) > 0.5 && (this._lastLightExposeAgeSec ?? 9999) < 90);
+          let pickBrood = null;
+          let destSpot = null;
+
+          if (lightRescueActive) {
+            const deepCh = world.chambers.reduce((d, c) => (c.y > d.y ? c : d), world.chambers[0]);
+            pickBrood = this.brood.find(
+              (b) =>
+                b.carriedBy === null &&
+                !(b.id === ant._avoidBroodId && (ant._avoidBroodTimer || 0) > 0) &&
+                dist(b.x, b.y, deepCh.x, deepCh.y) > deepCh.rx + 4
+            );
+            if (pickBrood) {
+              destSpot = this._getBroodStageChamberAndSpot(world, pickBrood.stage, true, rng);
+            }
+          }
+
+          if (!pickBrood) {
+            for (const b of this.brood) {
+              if (b.carriedBy !== null) continue;
+              if (b.id === ant._avoidBroodId && (ant._avoidBroodTimer || 0) > 0) continue;
+              const pref = BIO.BROOD_MOISTURE[b.stage] || BIO.BROOD_MOISTURE[BROOD_STAGE.LARVA];
+              const m = world.getMoistureMM(b.x, b.y);
+              const needsMove =
+                m < pref.min + 0.06 || (b.stage === BROOD_STAGE.PUPA && m > 0.78);
+              if (!needsMove) continue;
+              const best = this._getBroodStageChamberAndSpot(world, b.stage, false, rng);
+              if (!best) continue;
+              const curCh = world.chambers.find((c) => dist(b.x, b.y, c.x, c.y) <= c.rx + 4);
+              const curScore = curCh ? this._scoreChamberForBrood(world, curCh, b.stage) : -1.0;
+              const bestScore = this._scoreChamberForBrood(world, best.chamber, b.stage);
+              if (bestScore > curScore + 0.12) {
+                pickBrood = b;
+                destSpot = best;
+                break;
+              }
+            }
+          }
+
+          if (
+            !pickBrood &&
+            !lightRescueActive &&
+            (ant.stateTimer <= 0 || dist(ant.x, ant.y, ant.targetX, ant.targetY) < 4.5) &&
+            rng.chance(0.35)
+          ) {
+            for (const b of this.brood) {
+              if (b.carriedBy !== null) continue;
+              if (b.id === ant._avoidBroodId && (ant._avoidBroodTimer || 0) > 0) continue;
+              const best = this._getBroodStageChamberAndSpot(world, b.stage, false, rng);
+              if (!best) continue;
+              const curCh = world.chambers.find((c) => dist(b.x, b.y, c.x, c.y) <= c.rx + 4);
+              const curScore = curCh ? this._scoreChamberForBrood(world, curCh, b.stage) : -1.0;
+              const bestScore = this._scoreChamberForBrood(world, best.chamber, b.stage);
+              const betterChamber = (!curCh || curCh.id !== best.chamber.id) && bestScore > curScore + 0.08;
+              const sameChamberSort = curCh && curCh.id === best.chamber.id && Math.abs(b.x - best.x) > 5.0;
+              if (betterChamber || sameChamberSort) {
+                pickBrood = b;
+                destSpot = best;
+                break;
+              }
+            }
+          }
+
+          if (pickBrood && destSpot) {
+            if (dist(ant.x, ant.y, pickBrood.x, pickBrood.y) < 3.6) {
+              pickBrood.carriedBy = ant.id;
+              ant.carrying =
+                pickBrood.stage === BROOD_STAGE.EGG
+                  ? CARRY.EGG
+                  : pickBrood.stage === BROOD_STAGE.LARVA
+                  ? CARRY.LARVA
+                  : CARRY.PUPA;
+              ant.carryingId = pickBrood.id;
+              ant.carryingMeta = pickBrood.stage;
+              ant.broodTargetChamberId = destSpot.chamber.id;
+              this._setDestination(ant, destSpot.x, destSpot.y, world);
+              ant.stateTimer = 45;
+              break;
+            }
+            if (ant.stateTimer <= 0 || dist(ant.targetX, ant.targetY, pickBrood.x, pickBrood.y) > 4) {
+              this._setDestination(ant, pickBrood.x, pickBrood.y, world);
+              ant.stateTimer = Math.max(20, dist(ant.x, ant.y, pickBrood.x, pickBrood.y) / 3.0 + 8);
+              break;
+            }
+          }
+        }
+
+        // Brood grooming / licking (low priority; reduces desiccation slightly)
+        if (
+          ant.carrying === CARRY.NONE &&
+          (ant.allogroomCooldown || 0) <= 0 &&
+          (ant.pauseTimer || 0) <= 0 &&
+          ant.turnProgress < 0 &&
+          this.brood.length > 0
+        ) {
+          const nearBrood = this.brood.find(
+            (b) =>
+              b.carriedBy === null &&
+              dist(ant.x, ant.y, b.x, b.y) <= 3.4 &&
+              world.hasClearLine(ant.x, ant.y, b.x, b.y)
+          );
+          if (nearBrood && rng.chance(0.28)) {
+            ant.pauseKind = 6;
+            ant.pauseTimer = rng.range(1.6, 2.8);
+            ant._groomBroodId = nearBrood.id;
+            ant.allogroomCooldown = rng.range(10, 20);
+            ant.speed = 0;
+            this._aimHeadToward(ant, nearBrood.x, nearBrood.y, world, 0.52);
+            nearBrood.drySec = Math.max(0, (nearBrood.drySec || 0) - 300);
+            nearBrood.freshLaid = false;
+            this.stats.broodGroomCount++;
+            break;
+          }
+        }
+
+        // Allogroom nearby idle/callow nestmates when nothing urgent awaits
+        if (this._tryAllogrooming(ant, world, rng)) {
+          break;
+        }
+
+        // Queen retinue tending: groom & antennate the queen when standing near her
+        if (
+          queen &&
+          ant.carrying === CARRY.NONE &&
+          queen.state !== ANT_STATE.TROPHALLAXIS &&
+          queen.turnProgress < 0 &&
+          ant.turnProgress < 0 &&
+          (ant.pauseTimer || 0) <= 0 &&
+          Math.abs((ant.z ?? 0) - (queen.z ?? 0)) <= 3.2 &&
+          dist(ant.x, ant.y, queen.x, queen.y) <= BIO.QUEEN_TEND_DIST_MM &&
+          world.hasClearLine(ant.x, ant.y, queen.x, queen.y)
+        ) {
+          const facingAway = (queen.x - ant.x) * (ant.facingLeft ? -1 : 1) < -0.8;
+          if (facingAway && Math.abs(Math.sin(ant.angle)) < 0.65 && (ant._uTurnCooldown || 0) <= 0) {
+            const toQAngle = wrapAngle(Math.atan2(queen.y - ant.y, queen.x - ant.x));
+            if (this._startPivotTurn(ant, toQAngle, world, rng)) {
+              break;
+            }
+          } else if ((ant.queenTendCooldown || 0) <= 0) {
+            const doGroom = rng.chance(0.60);
+            const dur = doGroom ? rng.range(2.2, 3.8) : rng.range(0.7, 1.3);
+            ant.pauseKind = doGroom ? 6 : 2;
+            ant.pauseTimer = dur;
+            ant._greetPartnerId = queen.id;
+            ant.targetZ = clamp(queen.z ?? (ant.z ?? 0), -3.2, 3.2);
+            ant.queenContactAgeSec = 0;
+            ant.queenTendCooldown = doGroom ? rng.range(9, 18) : rng.range(8, 15);
+            ant.speed = 0;
+            this._aimHeadToward(ant, queen.x, queen.y, world, 0.52);
+            if (queen.speed < 0.25 && (queen.pauseTimer || 0) <= 0) {
+              queen.pauseKind = doGroom ? 7 : 2;
+              queen.pauseTimer = dur;
+              queen._greetPartnerId = ant.id;
+              if (!doGroom) {
+                this._aimHeadToward(queen, ant.x, ant.y, world, 0.45);
+              }
+            }
+            if (doGroom) this.stats.queenTendCount++;
+            else this.stats.antennationCount++;
+            break;
+          }
+        }
+
+        // Keep tending around brood cluster (guided by brood pheromone) or queen retinue attendance ring
+        if (ant.stateTimer <= 0 || dist(ant.x, ant.y, ant.targetX, ant.targetY) < 2.2) {
+          const needRetinue = queen && (this._countQueenRetinue(queen, 10) < this._desiredRetinueSize(world) || this.brood.length === 0 || rng.chance(0.55));
+          let broodTarget = null;
+          if (!needRetinue && this.brood.length > 0) {
+            let bestBroodCh = null;
+            let bestScent = -1;
+            for (const ch of world.chambers) {
+              const s = world.getPheromone('brood', ch.x, ch.y);
+              if (s > bestScent) {
+                bestScent = s;
+                bestBroodCh = ch;
+              }
+            }
+            const uncarried = this.brood.filter((b) => b.carriedBy === null);
+            if (bestBroodCh && bestScent > 0.01) {
+              broodTarget = uncarried.find((b) => dist(b.x, b.y, bestBroodCh.x, bestBroodCh.y) <= bestBroodCh.rx + 4) || uncarried[0] || null;
+            } else {
+              broodTarget = uncarried[0] || null;
+            }
+          }
+          if (broodTarget) {
+            this._setDestination(ant, broodTarget.x + rng.range(-2.5, 2.5), broodTarget.y, world);
+          } else if (queen) {
+            const offsets = [-4.8, -3.5, 3.5, 4.8];
+            const off = offsets[ant.id % 4];
+            const qCh = world.chambers.find((c) => dist(queen.x, queen.y, c.x, c.y) <= c.rx + 2) || null;
+            if (qCh) {
+              const tx = clamp(queen.x + off, qCh.x - qCh.rx * 0.65, qCh.x + qCh.rx * 0.65);
+              this._setDestination(ant, tx, world.getChamberFloorYMM(qCh, tx) - WORKER_FOOT_MM, world);
+            } else if (queen.y > world.getNaturalSurfaceYMM(queen.x) + 10) {
+              // Inside narrow founding shaft: wait calmly just above/below the queen instead of pacing into side walls
+              const sy = clamp(queen.y + (ant.id % 2 === 0 ? -3.4 : 3.4), world.getNaturalSurfaceYMM(queen.x) + 8, WORLD.HEIGHT_MM - 18);
+              this._setDestination(ant, queen.x, world.isSolidMM(queen.x, sy) ? queen.y : sy, world);
+            } else {
+              const tx = this._keepClearOfWaterDishX(queen.x + off, world, 2.2);
+              this._setDestination(ant, tx, world.getSurfaceYMM(tx) - WORKER_FOOT_MM, world);
+            }
+            ant.targetZ = clamp((queen.z ?? 0) + ((ant.id % 3) - 1) * 0.35, -3.0, 3.0);
+          } else if (royal) {
+            const tx = clamp(
+              royal.x + rng.range(-royal.rx * 0.55, royal.rx * 0.55),
+              royal.x - royal.rx * 0.65,
+              royal.x + royal.rx * 0.65
+            );
+            this._setDestination(
+              ant,
+              tx,
+              world.getChamberFloorYMM(royal, tx) - WORKER_FOOT_MM,
+              world
+            );
+          }
+          ant.stateTimer = Math.max(rng.range(10, 20), dist(ant.x, ant.y, ant.targetX, ant.targetY) / 3.2 + 8);
+          if (!needRetinue && rng.chance(0.2)) ant.state = ANT_STATE.REST;
+        }
+        break;
+      }
+
+      case ANT_STATE.FORAGE: {
+        // Diurnal retreat at night in established colonies (Gordon 1983, 2002)
+        if (
+          effLight < BIO.DIURNAL_NIGHT_LIGHT &&
+          world.chambers.length > 0 &&
+          avgEnergy > 0.35 &&
+          ant.hydration > 0.35 &&
+          ant.carrying === CARRY.NONE
+        ) {
+          if (ant.y <= world.getSurfaceYMM(ant.x) + 2.5 && moveDt >= 0.05) {
+            world.depositPheromone('home', ant.x, ant.y, 0.015);
+          }
+          const home = world.chambers.find((c) => c.id === ant.homeChamberId) || royal;
+          if (home) {
+            this._setDestination(
+              ant,
+              home.x + rng.range(-home.rx * 0.4, home.rx * 0.4),
+              world.getChamberFloorYMM(home, home.x) - WORKER_FOOT_MM,
+              world
+            );
+          }
+          ant._trailFollowDir = 0;
+          ant.state = ANT_STATE.REST;
+          ant.stateTimer = rng.range(18, 40);
+          break;
+        }
+
+        // Never lose track of carried food while foraging (prevents double-pickup leaks)
+        if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+          const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
+          this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+          break;
+        }
+
+        // Deposit faint home breadcrumb while leaving
+        if (moveDt >= 0.05) {
+          world.depositPheromone('home', ant.x, ant.y, ant.y > world.getSurfaceYMM(ant.x) + 1 ? 0.015 : 0.012);
+        }
+
+        // Sense food or water on surface
+        const targetFood = this._findBestFood(ant, world);
+        if (targetFood) {
+          if (targetFood.type !== FOOD_TYPE.WATER) {
+            ant.memoryFoodX = targetFood.x;
+            ant.memoryFoodStrength = 1.0;
+          }
+          if ((ant.pauseTimer || 0) > 0 && ant.pauseKind === 5) {
+            break;
+          }
+          ant.state = targetFood.type === FOOD_TYPE.WATER ? ANT_STATE.DRINK : ANT_STATE.HARVEST;
+          this._setDestination(ant, targetFood.x, targetFood.y, world);
+          ant.stateTimer = targetFood.isWaterDish ? 90 : 45;
+          break;
+        }
+
+        // True outward trail tropotaxis + end-of-trail local search (never reverses toward entrance peak)
+        const onSurface = ant.y <= world.getSurfaceYMM(ant.x) + 2.5;
+        const hasSiteMemory = ant.memoryFoodX !== null && (ant.memoryFoodStrength || 0) > 0.25;
+        if (onSurface && !hasSiteMemory) {
+          if ((ant._trailFollowDir || 0) === 0 && (ant._trailSearchTimer || 0) <= 0) {
+            const nearEntrance = Math.abs(ant.x - world.entranceX) <= 12;
+            if (nearEntrance) {
+              const tDir = this._chooseTrailDirectionFromEntrance(world, rng);
+              if (tDir !== 0) {
+                ant._trailFollowDir = tDir;
+                this.stats.trailRecruits++;
+                const nx = this._keepClearOfWaterDishX(world.entranceX + tDir * rng.range(22, 30), world, 2.2);
+                this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
+                ant.stateTimer = rng.range(16, 28);
+              }
+            } else {
+              const tHere = world.getPheromone('trail', ant.x, world.getSurfaceYMM(ant.x));
+              if (tHere > 0.04) {
+                const outDir =
+                  Math.abs(ant.x - world.entranceX) > 4
+                    ? Math.sign(ant.x - world.entranceX)
+                    : this._sampleSurfaceTrailSide(world, 1) >= this._sampleSurfaceTrailSide(world, -1)
+                    ? 1
+                    : -1;
+                const ax = clamp(ant.x + outDir * 5, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
+                if (world.getPheromone('trail', ax, world.getSurfaceYMM(ax)) > BIO.TRAIL_FOLLOW_THRESHOLD) {
+                  ant._trailFollowDir = outDir;
+                }
+              }
+            }
+          }
+
+          if ((ant._trailFollowDir || 0) !== 0) {
+            const dir = ant._trailFollowDir;
+            const x1 = clamp(ant.x + dir * 5, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
+            const x2 = clamp(ant.x + dir * 11, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
+            const t1 = world.getPheromone('trail', x1, world.getSurfaceYMM(x1));
+            const t2 = world.getPheromone('trail', x2, world.getSurfaceYMM(x2));
+            if (Math.max(t1, t2) > BIO.TRAIL_FOLLOW_THRESHOLD) {
+              const targetNotOutward = Math.sign(ant.targetX - ant.x) !== dir;
+              if (Math.abs(ant.targetX - ant.x) < 10 || targetNotOutward) {
+                const nx = this._keepClearOfWaterDishX(ant.x + dir * rng.range(18, 26), world, 2.2);
+                this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
+                ant.stateTimer = rng.range(14, 24);
+              }
+            } else {
+              // Reached far tip of pheromone trail: switch to short local search
+              ant._trailFollowDir = 0;
+              ant._trailEndSearchX = ant.x;
+              ant._trailSearchTimer = rng.range(10, 18);
+              const nx = this._keepClearOfWaterDishX(ant._trailEndSearchX + rng.range(-12, 12), world, 2.2);
+              this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
+              ant.stateTimer = rng.range(8, 14);
+            }
+          }
+        }
+
+        // Return home if tired, thirsty, or long foraging bout finished
+        if (ant.energy < 0.25 && !hasEdibleFood) {
+          ant.state = ANT_STATE.REST;
+          if (royal) this._setDestination(ant, royal.x, world.getChamberFloorYMM(royal, royal.x) - WORKER_FOOT_MM, world);
+          ant.stateTimer = 30;
+          break;
+        }
+
+        const needsSurfaceLaunch =
+          !onSurface &&
+          (ant.targetY > world.getSurfaceYMM(ant.targetX) + 4 ||
+            dist(ant.x, ant.y, ant.targetX, ant.targetY) < 2.2);
+        if (ant.stateTimer <= 0 || needsSurfaceLaunch || (onSurface && Math.abs(ant.x - ant.targetX) < 3.5)) {
+          let nx;
+          if (hasSiteMemory) {
+            if (onSurface && Math.abs(ant.x - ant.memoryFoodX) < 8) {
+              // Patch depleted: extinguish site fidelity memory (Beverly et al. 2009)
+              ant.memoryFoodStrength *= 0.30;
+              if (ant.memoryFoodStrength < 0.15) ant.memoryFoodX = null;
+              const dir = rng.chance(0.5) ? 1 : -1;
+              nx = clamp(ant.x + dir * rng.range(28, 75), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+            } else {
+              nx = ant.memoryFoodX + rng.range(-5, 5);
+            }
+          } else if (onSurface && (ant._trailSearchTimer || 0) > 0 && ant._trailEndSearchX !== null) {
+            nx = clamp(ant._trailEndSearchX + rng.range(-14, 14), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+          } else if (onSurface && (ant._trailFollowDir || 0) !== 0) {
+            nx = clamp(ant.x + ant._trailFollowDir * rng.range(18, 26), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+          } else {
+            const tDir = this._chooseTrailDirectionFromEntrance(world, rng);
+            if (tDir !== 0 && (needsSurfaceLaunch || Math.abs(ant.x - world.entranceX) <= 12)) {
+              ant._trailFollowDir = tDir;
+              this.stats.trailRecruits++;
+              nx = clamp(world.entranceX + tDir * rng.range(22, 30), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+            } else {
+              // Pick a fresh foraging stretch (lightly biased by Dufour's gland home trunk odor near entrance)
+              let dir = rng.chance(0.5) ? 1 : -1;
+              if (Math.abs(ant.x - world.entranceX) <= 12 && rng.chance(0.65)) {
+                const hDir = this._sampleSurfaceHomeDir(world, world.entranceX);
+                if (hDir !== 0) dir = hDir;
+              }
+              const distWalk = rng.range(28, 95);
+              nx = onSurface
+                ? clamp(ant.x + dir * distWalk, WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4)
+                : clamp(world.entranceX + dir * rng.range(24, 85), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+            }
+          }
+          nx = this._keepClearOfWaterDishX(nx, world, 2.2);
+          this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
+          ant.stateTimer = rng.range(16, 36);
+        }
+        break;
+      }
+
+      case ANT_STATE.HARVEST: {
+        if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+          const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
+          this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+          break;
+        }
+        // Locate nearest edible food close to target
+        const food = this._findNearestFoodNear(ant.targetX, ant.targetY, 12, false);
+        if (!food) {
+          ant.state = ANT_STATE.FORAGE;
+          ant.stateTimer = 10;
+          break;
+        }
+        ant._approachFoodZ = this._getFoodZ(food);
+        const onSurface = ant.y <= world.getSurfaceYMM(ant.x) + 2.5;
+        const fBounds = getFoodBounds(food);
+        const reachR = food.portable
+          ? Math.max(2.6, fBounds ? fBounds.rx + 1.82 : 2.6)
+          : fBounds
+          ? fBounds.rx + 2.15
+          : 4.6;
+        const canReach =
+          dist(ant.x, ant.y, food.x, food.y) < reachR ||
+          (onSurface &&
+            !food.stored &&
+            food.y <= world.getSurfaceYMM(food.x) + 2.8 &&
+            Math.abs(ant.x - food.x) < reachR &&
+            Math.abs(ant.y - food.y) < (food.portable ? 3.2 : 3.4));
+        if (canReach) {
+          // Record site fidelity & assess patch richness for recruitment trail strength (Hölldobler 1976; Beverly et al. 2009)
+          ant._layFoodTrail = !food.stored;
+          if (!food.stored) {
+            ant.memoryFoodX = food.x;
+            ant.memoryFoodStrength = 1.0;
+          }
+          const nearbyCount = this.food.filter(
+            (f) =>
+              f.id !== food.id &&
+              !f.stored &&
+              !f.spoiled &&
+              f.type !== FOOD_TYPE.WATER &&
+              f.carriedBy === null &&
+              dist(f.x, f.y, food.x, food.y) < 14
+          ).length;
+          ant._lastPatchRich = nearbyCount >= 1 || food.type === FOOD_TYPE.HONEY;
+
+          if (food.stored) {
+            // Eat from stored granary/chamber food
+            const bite = Math.min(food.mass, 0.22);
+            food.mass -= bite;
+            ant.energy = Math.min(1.0, ant.energy + bite * food.carbs * 1.15);
+            ant.cropCarbs = Math.min(1.0, ant.cropCarbs + bite * food.carbs * 0.9);
+            ant.cropProtein = Math.min(1.0, ant.cropProtein + bite * food.protein * 1.1);
+            ant.hydration = Math.min(1.0, ant.hydration + bite * food.water * 0.8);
+            if (food.mass <= 0.05) {
+              this.food = this.food.filter((f) => f.id !== food.id);
+            }
+            ant.state = this._defaultRoleState(ant, rng, world, env, avgEnergy);
+            ant.stateTimer = 14;
+            break;
+          }
+
+          if (food.portable) {
+            // Only take a quick surface bite if genuinely hungry so normal pickups keep dropped pieces intact
+            if (ant.energy < 0.50 && food.carbs > 0) {
+              const bite = Math.min(food.mass, 0.22);
+              food.mass -= bite;
+              ant.energy = Math.min(1.0, ant.energy + bite * food.carbs * 1.15);
+              ant.cropCarbs = Math.min(1.0, ant.cropCarbs + bite * food.carbs * 0.9);
+              ant.cropProtein = Math.min(1.0, ant.cropProtein + bite * food.protein * 1.1);
+              ant.hydration = Math.min(1.0, ant.hydration + bite * food.water * 0.8);
+            }
+            if (food.mass <= 0.05) {
+              this.food = this.food.filter((f) => f.id !== food.id);
+              ant.state = this._defaultRoleState(ant, rng, world, env, avgEnergy);
+              ant.stateTimer = 14;
+              break;
+            }
+            if (ant.carrying === CARRY.NONE && food.carriedBy === null && food.mass > 0.05) {
+              food.carriedBy = ant.id;
+              ant.carrying = food.type === FOOD_TYPE.SEEDS ? CARRY.SEED : CARRY.PROTEIN;
+              ant.carryingId = food.id;
+              ant.carryingMeta = food.type === FOOD_TYPE.SEEDS ? 1 : 2;
+              ant._approachFoodZ = null;
+              ant.pauseKind = 4;
+              ant.pauseTimer = 0.40;
+              ant.speed = 0;
+              const angTo = Math.atan2(food.y - ant.y, food.x - ant.x);
+              const candHead = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, angTo), -0.45, 0.45));
+              const pts = this.getAntSegmentPoints(ant, ant.angle, candHead, ant.gasterAngle);
+              if (!world.isSolidMM(pts.headX, pts.headY)) {
+                ant.headAngle = candHead;
+              }
+            }
+          } else {
+            // Honeydew or non-portable food: fill social crop!
+            if (ant.energy < 0.82 && food.carbs > 0) {
+              const bite = Math.min(food.mass, 0.22);
+              food.mass -= bite;
+              ant.energy = Math.min(1.0, ant.energy + bite * food.carbs * 1.15);
+              ant.cropCarbs = Math.min(1.0, ant.cropCarbs + bite * food.carbs * 0.9);
+              ant.cropProtein = Math.min(1.0, ant.cropProtein + bite * food.protein * 1.1);
+              ant.hydration = Math.min(1.0, ant.hydration + bite * food.water * 0.8);
+            }
+            const sip = Math.min(food.mass, 0.35);
+            food.mass -= sip;
+            ant.cropCarbs = Math.min(1.0, ant.cropCarbs + sip * food.carbs * 1.2);
+            ant.cropProtein = Math.min(1.0, ant.cropProtein + sip * food.protein * 1.2);
+            ant.hydration = Math.min(1.0, ant.hydration + sip * food.water * 1.0);
+            if (food.mass <= 0.05) {
+              this.food = this.food.filter((f) => f.id !== food.id);
+            }
+          }
+
+          // Return home laying recruitment trail!
+          const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
+          this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+        } else if (ant.stateTimer <= 0) {
+          ant._avoidFoodId = food.id;
+          ant._avoidFoodTimer = 30;
+          ant.state = ANT_STATE.FORAGE;
+          const awayDir = ant.x >= food.x ? 1 : -1;
+          const nx = this._keepClearOfWaterDishX(
+            food.x + awayDir * rng.range(18, 42),
+            world,
+            2.2
+          );
+          this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
+          ant.stateTimer = 18;
+        } else if (dist(ant.targetX, ant.targetY, food.x, food.y) > 1.0) {
+          this._setDestination(ant, food.x, food.y, world);
+        }
+        break;
+      }
+
+      case ANT_STATE.DRINK: {
+        const dish = world.waterDish;
+        const targetingDish =
+          dish && dish.level > 0.02 && Math.abs(ant.targetX - dish.x) <= dish.widthMM * 0.8;
+        if (targetingDish) {
+          const rimX = dish.x + (ant.x >= dish.x ? dish.widthMM * 0.5 - 0.35 : -(dish.widthMM * 0.5 - 0.35));
+          const rimY = world.getWaterDishRimYMM() - WORKER_FOOT_MM;
+          if ((dist(ant.x, ant.y, rimX, rimY) < 2.2 || dist(ant.x, ant.y, ant.targetX, ant.targetY) < 2.2) && ant.y <= rimY + 0.9) {
+            const wasForQueen = Boolean(ant._drinkingForQueen);
+            ant._drinkingForQueen = false;
+            ant._layFoodTrail = false;
+            ant.hydration = Math.min(1.0, ant.hydration + 0.45);
+            dish.level = Math.max(0, dish.level - 0.004);
+            if (
+              queen &&
+              queen.hydration < 0.72 &&
+              (wasForQueen || (ant.y <= world.getSurfaceYMM(ant.x) + 2.5 && queen.y > world.getNaturalSurfaceYMM(queen.x) + 10))
+            ) {
+              this._routeReturnFoodToChamber(ant, world, null, rng, queen);
+              ant.stateTimer = 80;
+            } else {
+              ant.state = ANT_STATE.FORAGE;
+              ant.stateTimer = 15;
+            }
+          } else if (ant.stateTimer <= 0) {
+            ant._drinkingForQueen = false;
+            ant.state = ANT_STATE.FORAGE;
+            ant.stateTimer = 10;
+          }
+          break;
+        }
+        const drop = this._findNearestFoodNear(ant.targetX, ant.targetY, 12, true);
+        if (!drop) {
+          ant._drinkingForQueen = false;
+          ant.state = ANT_STATE.FORAGE;
+          ant.stateTimer = 10;
+          break;
+        }
+        if (dist(ant.x, ant.y, drop.x, drop.y) < 3.6) {
+          ant._drinkingForQueen = false;
+          ant._layFoodTrail = false;
+          const drink = Math.min(drop.mass, 0.25);
+          drop.mass -= drink;
+          ant.hydration = Math.min(1.0, ant.hydration + drink * 2.2);
+          ant.state = ANT_STATE.FORAGE;
+          ant.stateTimer = 15;
+        } else if (ant.stateTimer <= 0) {
+          ant._drinkingForQueen = false;
+          ant.state = ANT_STATE.FORAGE;
+          ant.stateTimer = 10;
+        } else if (dist(ant.targetX, ant.targetY, drop.x, drop.y) > 1.2) {
+          this._setDestination(ant, drop.x, drop.y, world);
+        }
+        break;
+      }
+
+      case ANT_STATE.RETURN_FOOD: {
+        // Lay recruitment trail pheromone ONLY for un-stored surface food, proportional to patch richness (Hölldobler 1976)
+        if (ant._layFoodTrail) {
+          const trailAmt = ant._lastPatchRich
+            ? Math.min(0.48, moveDt * 0.48 + (dtSec > 1 ? 0.30 : 0))
+            : Math.min(0.18, moveDt * 0.14 + (dtSec > 1 ? 0.10 : 0));
+          world.depositPheromone('trail', ant.x, ant.y, trailAmt);
+        }
+        // Antennal encounter-rate stimulation for waiting foragers near entrance (Prabhakar et al. 2012)
+        if (
+          ant.y > world.getNaturalSurfaceYMM(ant.x) - 2 &&
+          ant.y < world.getNaturalSurfaceYMM(ant.x) + 18
+        ) {
+          this._stimulateForagingNeighbors(ant, world, 0.28 * Math.min(1, dtSec));
+        }
+
+        // Liquid crop (honeydew or water): deliver via trophallaxis to queen or hungry/thirsty nestmate
+        if (ant.carrying === CARRY.NONE) {
+          if (
+            queen &&
+            queen.state !== ANT_STATE.TROPHALLAXIS &&
+            queen.turnProgress < 0 &&
+            ant.turnProgress < 0 &&
+            dist(ant.x, ant.y, queen.x, queen.y) < 8.0 &&
+            world.hasClearLine(ant.x, ant.y, queen.x, queen.y)
+          ) {
+            this._performTrophallaxis(ant, queen, world, rng);
+            ant._layFoodTrail = false;
+            ant._lastPatchRich = false;
+            break;
+          }
+          const needyNurse = this.ants.find(
+            (o) =>
+              o.id !== ant.id &&
+              o.caste === CASTE.WORKER &&
+              o.state !== ANT_STATE.DEAD &&
+              o.state !== ANT_STATE.TROPHALLAXIS &&
+              o.carrying === CARRY.NONE &&
+              o.turnProgress < 0 &&
+              (o.energy < 0.65 || o.hydration < 0.62) &&
+              dist(ant.x, ant.y, o.x, o.y) < 8.0 &&
+              world.hasClearLine(ant.x, ant.y, o.x, o.y)
+          );
+          if (needyNurse && dist(ant.x, ant.y, ant.targetX, ant.targetY) < 4.5) {
+            this._performTrophallaxis(ant, needyNurse, world, rng);
+            ant._layFoodTrail = false;
+            ant._lastPatchRich = false;
+            break;
+          }
+          if (dist(ant.x, ant.y, ant.targetX, ant.targetY) < 3.0) {
+            ant._layFoodTrail = false;
+            ant._lastPatchRich = false;
+            ant.state = this._defaultRoleState(ant, rng, world, env, avgEnergy);
+            ant.stateTimer = rng.range(8, 18);
+          } else if (ant.stateTimer <= 0) {
+            ant._layFoodTrail = false;
+            ant._lastPatchRich = false;
+            ant.targetX = ant.x;
+            ant.targetY = ant.y;
+            ant.waypointIds = null;
+            ant.detourPoints = null;
+            ant.state = ANT_STATE.REST;
+            ant.stateTimer = 10;
+          }
+          break;
+        }
+        const targetStorageChamber = world.chambers.find(
+          (c) =>
+            c.type !== 'royal' &&
+            Math.abs(ant.targetX - c.x) <= c.rx * 0.85 &&
+            Math.abs(ant.targetY - c.y) <= c.ry + 4.0
+        );
+        const destChamber = targetStorageChamber || this._selectFoodStorageChamber(world, ant.carrying);
+        if (destChamber && dist(ant.x, ant.y, ant.targetX, ant.targetY) < 18) {
+          ant._approachDepositZ = ant._depositSpotZ ?? 1.75;
+        }
+        const deepest = !destChamber ? this._deepestNode(world) : null;
+        const arrivedTargetInChamber =
+          destChamber &&
+          Math.abs(ant.targetX - destChamber.x) <= destChamber.rx * 0.85 &&
+          Math.abs(ant.targetY - destChamber.y) <= destChamber.ry + 4.0 &&
+          dist(ant.x, ant.y, ant.targetX, ant.targetY) < 1.8;
+
+        let arrivedChamberCenter = false;
+        if (destChamber && !arrivedTargetInChamber) {
+          const centerFloorY = world.getChamberFloorYMM(destChamber, destChamber.x) - WORKER_FOOT_MM;
+          if (dist(ant.x, ant.y, destChamber.x, centerFloorY) < 2.4) {
+            const cMinX = destChamber.x - destChamber.rx * 0.68;
+            const cMaxX = destChamber.x + destChamber.rx * 0.68;
+            const foodObj = this.food.find((it) => it.id === ant.carryingId);
+            const rOff = this._foodRestOffsetMM(foodObj?.type || FOOD_TYPE.SEEDS);
+            const jawTestX = this._getMandibleDropX(ant, world, cMinX, cMaxX, false);
+            const jawFloorY = world.getChamberFloorYMM(destChamber, jawTestX);
+            const jawBaseY = jawFloorY - rOff;
+            const jawClear = this._isClearChamberFloorSpot(world, jawTestX, jawBaseY);
+            const qInDest = queen && dist(queen.x, queen.y, destChamber.x, destChamber.y) <= destChamber.rx + 2;
+            const clearQ = !qInDest || Math.abs(jawTestX - queen.x) >= 4.2;
+            let jawNear = 0;
+            for (const o of this.food) {
+              if (
+                o.id !== ant.carryingId &&
+                o.stored &&
+                o.carriedBy === null &&
+                o.type !== FOOD_TYPE.WATER &&
+                Math.abs(o.x - jawTestX) < 1.35 &&
+                Math.abs(o.y - jawBaseY) < 4.5
+              ) {
+                jawNear++;
+              }
+            }
+            arrivedChamberCenter = jawClear && clearQ && jawNear === 0;
+          }
+        }
+        const arrivedChamber = Boolean(arrivedTargetInChamber || arrivedChamberCenter);
+        const arrivedFallback =
+          !destChamber &&
+          ((deepest && dist(ant.x, ant.y, deepest.x, deepest.y) < 4.5) ||
+            (queen && dist(ant.x, ant.y, queen.x, queen.y) < 5.0));
+
+        if (arrivedChamber || arrivedFallback) {
+          if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+            const f = this.food.find((it) => it.id === ant.carryingId);
+            if (f) {
+              const restOff = this._foodRestOffsetMM(f.type);
+              const underground = ant.y > world.getNaturalSurfaceYMM(ant.x) + 10;
+              if (destChamber) {
+                const cMinX = destChamber.x - destChamber.rx * 0.68;
+                const cMaxX = destChamber.x + destChamber.rx * 0.68;
+                let jawX = this._getMandibleDropX(ant, world, cMinX, cMaxX, false);
+                if (
+                  Number.isFinite(ant._depositSpotX) &&
+                  Math.abs(ant._depositSpotX - ant.x) <= 2.5
+                ) {
+                  const candX = clamp(ant._depositSpotX, cMinX, cMaxX);
+                  const candFloorY = world.getChamberFloorYMM(destChamber, candX);
+                  if (this._isClearChamberFloorSpot(world, candX, candFloorY - restOff)) {
+                    jawX = candX;
+                  }
+                }
+                const aheadFloorY = world.getChamberFloorYMM(destChamber, jawX);
+                const aheadBaseY = aheadFloorY - restOff;
+                const aheadClear = this._isClearChamberFloorSpot(world, jawX, aheadBaseY);
+                let nearCount = 0;
+                if (aheadClear) {
+                  for (const o of this.food) {
+                    if (
+                      o.id !== f.id &&
+                      o.stored &&
+                      o.carriedBy === null &&
+                      o.type !== FOOD_TYPE.WATER &&
+                      Math.abs(o.x - jawX) < 1.35 &&
+                      Math.abs(o.y - aheadBaseY) < 4.5
+                    ) {
+                      nearCount++;
+                    }
+                  }
+                }
+                const queenInDest =
+                  queen && dist(queen.x, queen.y, destChamber.x, destChamber.y) <= destChamber.rx + 2;
+                const clearOfQueen = !queenInDest || Math.abs(jawX - queen.x) >= 4.2;
+                const hitFallbackCap = (ant._retargetDropCount || 0) >= 2 || ant.stateTimer <= 4;
+
+                let placeX = null;
+                let placeY = null;
+                if (aheadClear && clearOfQueen && nearCount < 3) {
+                  placeX = jawX;
+                  placeY = aheadBaseY - Math.floor(nearCount / 3) * 0.62;
+                  if (world.isSolidMM(placeX, placeY)) placeY = aheadBaseY;
+                } else if (hitFallbackCap) {
+                  // Place at nearest clear floor point within <= 2.5 mm of ant.x (NEVER teleport across chamber)
+                  let bestLocalDist = Infinity;
+                  for (const dx of [0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5]) {
+                    const cx = clamp(ant.x + dx, cMinX, cMaxX);
+                    const cfy = world.getChamberFloorYMM(destChamber, cx) - restOff;
+                    if (!world.isSolidMM(cx, cfy)) {
+                      const dJ = Math.abs(cx - jawX);
+                      if (dJ < bestLocalDist) {
+                        bestLocalDist = dJ;
+                        placeX = cx;
+                        placeY = cfy;
+                      }
+                    }
+                  }
+                  if (placeX === null) {
+                    placeX = clamp(ant.x, cMinX, cMaxX);
+                    placeY = Math.min(aheadBaseY, ant.y);
+                  }
+                } else {
+                  const spot = this._findChamberStorageSpot(world, destChamber, f.type, rng, f.id, ant.x);
+                  if (Math.abs(spot.x - ant.x) <= 2.5 && Math.abs(spot.y - ant.y) <= 3.0) {
+                    placeX = spot.x;
+                    placeY = spot.y;
+                  } else {
+                    // Physically walk over to the open spot carrying the piece in her jaws!
+                    ant._retargetDropCount = (ant._retargetDropCount || 0) + 1;
+                    ant._depositSpotX = spot.x;
+                    const standX = this._standXForSpot(world, spot.x, spot.floorY, destChamber);
+                    this._setDestination(ant, standX, spot.floorY - WORKER_FOOT_MM, world);
+                    break;
+                  }
+                }
+
+                f.carriedBy = null;
+                f.stored = Boolean(destChamber || underground);
+                f.x = placeX;
+                f.y = placeY;
+                f.z = clamp(ant.z ?? 1.75, -2.8, 2.8);
+                ant.pauseKind = 5;
+                ant.pauseTimer = 0.44;
+                ant.speed = 0;
+              } else {
+                f.carriedBy = null;
+                f.stored = Boolean(underground);
+                f.x = this._getMandibleDropX(
+                  ant,
+                  world,
+                  WORLD.WALL_MARGIN_MM + 2,
+                  WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2,
+                  !underground
+                );
+                f.z = clamp(ant.z ?? 0, -3.2, 3.2);
+                if (underground) {
+                  const floorY = world.findFloorYMM(f.x, ant.y, 12);
+                  f.y = floorY !== null ? floorY - restOff : ant.y;
+                  if (world.isSolidMM(f.x, f.y)) {
+                    f.x = ant.x;
+                    const fbFloorY = world.findFloorYMM(ant.x, ant.y, 12);
+                    f.y = fbFloorY !== null && !world.isSolidMM(ant.x, fbFloorY - restOff) ? fbFloorY - restOff : ant.y;
+                  }
+                } else {
+                  f.y = world.getSurfaceYMM(f.x) - restOff;
+                }
+                ant.pauseKind = 5;
+                ant.pauseTimer = 0.42;
+                ant.speed = 0;
+                if (!f.stored) {
+                  ant._avoidFoodId = f.id;
+                  ant._avoidFoodTimer = 3.0;
+                }
+              }
+              if (f.stored && f.type === FOOD_TYPE.SEEDS) this.stats.seedsStored++;
+            }
+            ant.carrying = CARRY.NONE;
+            ant.carryingId = null;
+            ant.carryingMeta = 0;
+            ant._depositSpotX = null;
+            ant._depositSpotZ = null;
+            ant._approachDepositZ = null;
+            ant._retargetDropCount = 0;
+          } else {
+            // Share liquid crop via trophallaxis
+            if (queen && dist(ant.x, ant.y, queen.x, queen.y) < 12) {
+              this._performTrophallaxis(ant, queen, world, rng);
+              ant._layFoodTrail = false;
+              ant._lastPatchRich = false;
+              break;
+            }
+          }
+          const shouldReForage =
+            effLight >= BIO.DIURNAL_NIGHT_LIGHT &&
+            !dryConserve &&
+            ant.energy > 0.35 &&
+            ant.hydration > 0.35 &&
+            (Boolean(ant._lastPatchRich) ||
+              (ant.memoryFoodX !== null && (ant.memoryFoodStrength || 0) > 0.25) ||
+              (ant.forageStimulus || 0) >= BIO.FORAGE_STIMULUS_THRESHOLD * 0.8);
+          ant._layFoodTrail = false;
+          ant._lastPatchRich = false;
+          if (shouldReForage) {
+            ant.state = ANT_STATE.FORAGE;
+            const entX = world.entranceX;
+            this._setDestination(ant, entX, world.getSurfaceYMM(entX) - 0.8, world);
+            ant.stateTimer = 40;
+          } else {
+            ant.state = ANT_STATE.REST;
+            const restCh =
+              (royal && (!destChamber || royal.id !== destChamber.id) ? royal : null) ||
+              world.chambers.find((c) => c.id === ant.homeChamberId) ||
+              royal ||
+              destChamber;
+            if (restCh) {
+              const rx = clamp(
+                restCh.x + rng.range(-restCh.rx * 0.45, restCh.rx * 0.45),
+                restCh.x - restCh.rx * 0.65,
+                restCh.x + restCh.rx * 0.65
+              );
+              this._setDestination(ant, rx, world.getChamberFloorYMM(restCh, rx) - WORKER_FOOT_MM, world);
+              ant.stateTimer = Math.max(rng.range(10, 22), dist(ant.x, ant.y, ant.targetX, ant.targetY) / 2.5 + 8);
+            } else {
+              ant.stateTimer = rng.range(8, 16);
+            }
+          }
+        } else if (ant.stateTimer <= 0) {
+          if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+            ant._avoidFoodId = ant.carryingId;
+            ant._avoidFoodTimer = 20;
+            this._dropCarriedObject(ant, world);
+          }
+          ant.targetX = ant.x;
+          ant.targetY = ant.y;
+          ant.waypointIds = null;
+          ant.detourPoints = null;
+          ant.state = ANT_STATE.REST;
+          ant.stateTimer = 10;
+        }
+        break;
+      }
+
+      case ANT_STATE.EXCAVATE_SEEK: {
+        // Never hold onto food/soil while seeking a new wall face to excavate
+        if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+          const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
+          this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+          break;
+        }
+        if (ant.carrying === CARRY.SOIL) {
+          const bias = world.getCraterSideBias();
+          const side = bias !== 0 && rng.chance(0.72) ? bias : rng.chance(0.5) ? -1 : 1;
+          let dumpX = clamp(world.entranceX + side * rng.range(11, 28), 14, WORLD.WIDTH_MM - 14);
+          if (world.waterDish && Math.abs(dumpX - world.waterDish.x) < world.waterDish.widthMM * 0.75) {
+            dumpX = clamp(world.entranceX + -side * rng.range(11, 28), 14, WORLD.WIDTH_MM - 14);
+          }
+          ant.state = ANT_STATE.CARRY_SPOIL;
+          this._setDestination(ant, dumpX, world.getSurfaceYMM(dumpX) - 0.8, world);
+          ant.stateTimer = 95;
+          break;
+        }
+        if (ant.carrying !== CARRY.NONE) {
+          this._dropCarriedObject(ant, world);
+        }
+
+        // Pause expansion once excavated space comfortably fits colony population
+        const targetOpen = 2400 + this.ants.length * 165;
+        if (this.digTips.length === 0 || world.getSubterraneanOpenCells() > targetOpen) {
+          ant.digTargetX = null;
+          ant.digTargetY = null;
+          ant.state = rng.chance(0.5) ? ANT_STATE.REST : ANT_STATE.FORAGE;
+          ant.stateTimer = rng.range(14, 30);
+          break;
+        }
+
+        let tip = this.digTips.find((t) => t.id === ant.digBranchId);
+        if (!tip || (tip.id === ant._avoidTipId && (ant._avoidTipTimer || 0) > 0 && this.digTips.length > 1)) {
+          const freshTips = this.digTips.filter(
+            (t) => !(t.id === ant._avoidTipId && (ant._avoidTipTimer || 0) > 0)
+          );
+          tip = rng.pick(freshTips.length > 0 ? freshTips : this.digTips);
+          ant.digBranchId = tip.id;
+          ant.digTargetX = null;
+          ant.digTargetY = null;
+        }
+
+        // Collective clog control (Aguilar et al. 2018): in established multi-tunnel colonies,
+        // low-affinity diggers back off when a tunnel face is busy or blocked by an outgoing carrier.
+        const dTipPre = dist(ant.x, ant.y, tip.x, tip.y);
+        if (
+          world.chambers.length > 0 &&
+          tip.mode === 'tunnel' &&
+          dTipPre > 4.0 &&
+          dTipPre < 16 &&
+          ant.y > world.getSurfaceYMM(ant.x) + 4
+        ) {
+          const activeOnTipPre = this.ants.filter(
+            (other) => other.state === ANT_STATE.EXCAVATE_DIG && other.digBranchId === tip.id
+          ).length;
+          const blockingCarrier = this.ants.some(
+            (other) =>
+              other.id !== ant.id &&
+              other.state === ANT_STATE.CARRY_SPOIL &&
+              dist(other.x, other.y, ant.x, ant.y) < 4.0
+          );
+          if (
+            (blockingCarrier || (activeOnTipPre >= 2 && (ant.digAffinity ?? 0.5) < 0.45)) &&
+            rng.chance(0.55)
+          ) {
+            const otherTip = this.digTips.find((t) => t.id !== tip.id);
+            if (otherTip) {
+              ant.digBranchId = otherTip.id;
+              ant.digTargetX = null;
+              ant.digTargetY = null;
+            } else {
+              ant.digBranchId = null;
+              ant.digTargetX = null;
+              ant.digTargetY = null;
+              ant.state = ANT_STATE.REST;
+              ant.stateTimer = rng.range(6, 14);
+              break;
+            }
+          }
+        }
+
+        if (
+          ant.digTargetX === null ||
+          ant.digTargetY === null ||
+          !world.isSolidMM(ant.digTargetX, ant.digTargetY) ||
+          ant.stateTimer <= 0
+        ) {
+          const wallTarget = world.findTipDigTarget(tip, ant.x, ant.y, rng);
+          if (!wallTarget) {
+            this._excavateAtTip(world, tip, rng, wallMs);
+            ant.digBranchId = null;
+            ant.digTargetX = null;
+            ant.digTargetY = null;
+            ant.stateTimer = 6;
+            break;
+          }
+          ant.digTargetX = wallTarget.cellX;
+          ant.digTargetY = wallTarget.cellY;
+          this._setDestination(ant, wallTarget.standX, wallTarget.standY, world);
+          ant.stateTimer = 28;
+        }
+
+        const dTip = dist(ant.x, ant.y, tip.x, tip.y);
+        const dirToTip = Math.atan2(tip.y - ant.y, tip.x - ant.x);
+        const dWall = dist(ant.x, ant.y, ant.digTargetX, ant.digTargetY);
+        let atWall = dWall <= 3.4 && world.isSolidMM(ant.digTargetX, ant.digTargetY);
+        if (!atWall && dTip < 5.5) {
+          const px = ant.x + Math.cos(dirToTip) * 2.4;
+          const py = ant.y + Math.sin(dirToTip) * 2.4;
+          if (world.isSolidMM(px, py)) {
+            ant.digTargetX = px;
+            ant.digTargetY = py;
+            atWall = true;
+          }
+        }
+
+        if (atWall) {
+          const activeOnTip = this.ants.filter(
+            (other) => other.state === ANT_STATE.EXCAVATE_DIG && other.digBranchId === tip.id
+          ).length;
+          if (tip.mode === 'chamber' || activeOnTip < 3) {
+            const faceA = wrapAngle(Math.atan2(ant.digTargetY - ant.y, ant.digTargetX - ant.x));
+            const faceDiff = angleDiff(ant.angle, faceA);
+            if (Math.abs(faceDiff) > 1.7 && ant.turnProgress < 0 && this._startPivotTurn(ant, faceA, world, rng)) {
+              // Pivoting smoothly to face the digging wall
+            } else {
+              ant.state = ANT_STATE.EXCAVATE_DIG;
+              ant.stateTimer = rng.range(1.0, 1.8) * world.getSoilDigFactor(ant.digTargetX, ant.digTargetY);
+              ant.angle = wrapAngle(ant.angle + clamp(faceDiff, -0.22, 0.22));
+              ant.headAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, faceA), -0.6, 0.6));
+            }
+          } else {
+            // Queue politely behind the active diggers instead of piling up spinning at the bottom
+            ant.state = ANT_STATE.REST;
+            ant.targetX = ant.x;
+            ant.targetY = ant.y;
+            ant.speed = 0;
+            ant.stateTimer = rng.range(4, 10);
+            if (this.digTips.length > 1) {
+              const otherTip = this.digTips.find((t) => t.id !== tip.id);
+              if (otherTip) {
+                ant.digBranchId = otherTip.id;
+                ant.digTargetX = null;
+                ant.digTargetY = null;
+              }
+            }
+          }
+        }
+        break;
+      }
+
+      case ANT_STATE.EXCAVATE_DIG: {
+        ant.speed = 0;
+        if (
+          ant.digTargetX !== null &&
+          ant.digTargetY !== null &&
+          !world.isSolidMM(ant.digTargetX, ant.digTargetY)
+        ) {
+          ant.digTargetX = null;
+          ant.digTargetY = null;
+          ant.state = ANT_STATE.EXCAVATE_SEEK;
+          ant.stateTimer = 0.2;
+          break;
+        }
+        if (ant.digTargetX !== null && ant.digTargetY !== null) {
+          const faceA = wrapAngle(Math.atan2(ant.digTargetY - ant.y, ant.digTargetX - ant.x));
+          ant.headAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, faceA), -0.6, 0.6));
+        }
+        if (ant.stateTimer <= 0) {
+          const tip = this.digTips.find((t) => t.id === ant.digBranchId);
+          if (!tip) {
+            ant.digTargetX = null;
+            ant.digTargetY = null;
+            ant.state = ANT_STATE.EXCAVATE_SEEK;
+            ant.stateTimer = 5;
+            break;
+          }
+
+          // Advance & excavate a small pellet at the solid wall face right by the mandibles
+          const res = this._excavateAtTip(world, tip, rng, wallMs, ant.digTargetX, ant.digTargetY);
+          ant.digTargetX = null;
+          ant.digTargetY = null;
+          if (res) {
+            this.stats.pelletsExcavated++;
+            ant.carrying = CARRY.SOIL;
+            ant.carryingMeta = res.variant;
+            ant.carryingId = null;
+
+            // Climb up to surface crater rim (11-28 mm, preferring lower rim & avoiding water dish)
+            const bias = world.getCraterSideBias();
+            const side = bias !== 0 && rng.chance(0.72) ? bias : rng.chance(0.5) ? -1 : 1;
+            let dumpX = clamp(world.entranceX + side * rng.range(11, 28), 14, WORLD.WIDTH_MM - 14);
+            if (world.waterDish && Math.abs(dumpX - world.waterDish.x) < world.waterDish.widthMM * 0.75) {
+              dumpX = clamp(world.entranceX + -side * rng.range(11, 28), 14, WORLD.WIDTH_MM - 14);
+            }
+            ant.state = ANT_STATE.CARRY_SPOIL;
+            this._setDestination(ant, dumpX, world.getSurfaceYMM(dumpX) - 0.8, world);
+            ant.stateTimer = 95;
+          } else {
+            // Tip blocked or chamber completed
+            ant.digBranchId = null;
+            ant.state = ANT_STATE.EXCAVATE_SEEK;
+            ant.stateTimer = 8;
+          }
+        }
+        break;
+      }
+
+      case ANT_STATE.CARRY_SPOIL: {
+        const onSurface = ant.y <= world.getSurfaceYMM(ant.x) + 2.4;
+        if (onSurface && Math.abs(ant.x - ant.targetX) < 3.6) {
+          world.depositSpoilGrain(ant.x, ant.carryingMeta || 28);
+          for (const other of this.ants) {
+            if (other.id !== ant.id && Math.abs(other.x - ant.x) < 6 && Math.abs(other.y - ant.y) < 4) {
+              this._constrainBodyInOpenAir(other, world, 0);
+            }
+          }
+          ant.carrying = CARRY.NONE;
+          ant.carryingMeta = 0;
+          ant.state = ANT_STATE.EXCAVATE_SEEK;
+          ant.stateTimer = 25;
+        } else if (ant.stateTimer <= 0) {
+          if (onSurface && Math.abs(ant.x - world.entranceX) >= 8.5) {
+            world.depositSpoilGrain(ant.x, ant.carryingMeta || 28);
+            for (const other of this.ants) {
+              if (other.id !== ant.id && Math.abs(other.x - ant.x) < 6 && Math.abs(other.y - ant.y) < 4) {
+                this._constrainBodyInOpenAir(other, world, 0);
+              }
+            }
+          }
+          ant.carrying = CARRY.NONE;
+          ant.carryingMeta = 0;
+          ant.targetX = ant.x;
+          ant.targetY = ant.y;
+          ant.waypointIds = null;
+          ant.detourPoints = null;
+          ant.state = ANT_STATE.REST;
+          ant.stateTimer = 12;
+        }
+        break;
+      }
+
+      case ANT_STATE.NECROPHORESIS: {
+        if (ant.carrying === CARRY.NONE) {
+          let targetItem = null;
+          let targetIsFood = false;
+          if (ant._refuseFoodId !== null && ant._refuseFoodId !== undefined) {
+            const sf = this.food.find(
+              (f) =>
+                f.id === ant._refuseFoodId &&
+                f.spoiled &&
+                f.portable &&
+                !f.onMidden &&
+                f.carriedBy === null &&
+                dist(ant.x, ant.y, f.x, f.y) < 30
+            );
+            if (sf) {
+              targetItem = sf;
+              targetIsFood = true;
+            }
+          }
+          if (!targetItem) {
+            targetItem = this.corpses.find(
+              (c) =>
+                !c.onMidden &&
+                c.carriedBy === null &&
+                !(c.id === ant._avoidCorpseId && (ant._avoidCorpseTimer || 0) > 0) &&
+                dist(ant.x, ant.y, c.x, c.y) < 30
+            );
+          }
+          if (!targetItem) {
+            const sf = this.food.find(
+              (f) =>
+                f.spoiled &&
+                f.portable &&
+                !f.onMidden &&
+                f.carriedBy === null &&
+                !(f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) &&
+                dist(ant.x, ant.y, f.x, f.y) < 30
+            );
+            if (sf) {
+              targetItem = sf;
+              targetIsFood = true;
+            }
+          }
+          if (!targetItem) {
+            ant._refuseFoodId = null;
+            ant.state = ANT_STATE.FORAGE;
+            ant.stateTimer = 10;
+            break;
+          }
+          if (targetIsFood) {
+            ant._approachFoodZ = this._getFoodZ(targetItem);
+          }
+          const onSurface = ant.y <= world.getSurfaceYMM(ant.x) + 2.5;
+          const tBounds = targetIsFood ? getFoodBounds(targetItem) : getCorpseBounds(targetItem);
+          const grabR = Math.max(2.6, tBounds ? tBounds.rx + 1.82 : 2.6);
+          const canGrab =
+            dist(ant.x, ant.y, targetItem.x, targetItem.y) < grabR ||
+            (onSurface &&
+              targetItem.y <= world.getSurfaceYMM(targetItem.x) + 2.8 &&
+              Math.abs(ant.x - targetItem.x) < grabR &&
+              Math.abs(ant.y - targetItem.y) < 3.2);
+          if (canGrab) {
+            targetItem.carriedBy = ant.id;
+            if (targetIsFood) {
+              targetItem.stored = false;
+              ant.carrying = targetItem.type === FOOD_TYPE.SEEDS ? CARRY.SEED : CARRY.PROTEIN;
+              ant.carryingId = targetItem.id;
+              ant.carryingMeta = targetItem.type === FOOD_TYPE.SEEDS ? 1 : 2;
+              ant._refuseFoodId = targetItem.id;
+              ant._approachFoodZ = null;
+              ant.pauseKind = 4;
+              ant.pauseTimer = 0.40;
+              ant.speed = 0;
+            } else {
+              ant.carrying = CARRY.CORPSE;
+              ant.carryingId = targetItem.id;
+              ant._refuseFoodId = null;
+            }
+            const mx = clamp(world.middenX + rng.range(-7, 7), WORLD.WIDTH_MM - 48, WORLD.WIDTH_MM - 10);
+            this._setDestination(ant, mx, world.getSurfaceYMM(mx) - 0.8, world);
+            ant.stateTimer = 110;
+          } else if (ant.stateTimer <= 0) {
+            if (targetIsFood) {
+              ant._avoidFoodId = targetItem.id;
+              ant._avoidFoodTimer = 20;
+            } else {
+              ant._avoidCorpseId = targetItem.id;
+              ant._avoidCorpseTimer = 20;
+            }
+            ant._refuseFoodId = null;
+            ant.targetX = ant.x;
+            ant.targetY = ant.y;
+            ant.waypointIds = null;
+            ant.detourPoints = null;
+            ant.state = ANT_STATE.REST;
+            ant.stateTimer = 10;
+          } else if (dist(ant.targetX, ant.targetY, targetItem.x, targetItem.y) > 1.2) {
+            this._setDestination(ant, targetItem.x, targetItem.y, world);
+          }
+        } else {
+          // Carrying corpse or spoiled refuse to surface midden
+          const onSurface = ant.y <= world.getSurfaceYMM(ant.x) + 2.6;
+          if (onSurface && Math.abs(ant.x - ant.targetX) < 5.0) {
+            const dropX = this._keepClearOfWaterDishX(ant.x, world, 2.2);
+            if (ant.carrying === CARRY.CORPSE) {
+              const c = this.corpses.find((it) => it.id === ant.carryingId);
+              if (c) {
+                c.carriedBy = null;
+                c.onMidden = true;
+                c.x = dropX;
+                c.y = world.getSurfaceYMM(dropX) - 0.6;
+                c.z = clamp(ant.z ?? getCorpseZ(c), -3.2, 3.2);
+              }
+              this.stats.corpsesMoved++;
+            } else {
+              const sf = this.food.find((it) => it.id === ant.carryingId);
+              if (sf) {
+                const aheadX = this._getMandibleDropX(
+                  ant,
+                  world,
+                  WORLD.WALL_MARGIN_MM + 2,
+                  WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2,
+                  true
+                );
+                sf.carriedBy = null;
+                sf.stored = false;
+                sf.onMidden = true;
+                sf.x = aheadX;
+                sf.y = world.getSurfaceYMM(aheadX) - this._foodRestOffsetMM(sf.type);
+                sf.z = clamp(ant.z ?? 0, -3.2, 3.2);
+              }
+              this.stats.refuseCleared = (this.stats.refuseCleared || 0) + 1;
+            }
+            ant.carrying = CARRY.NONE;
+            ant.carryingId = null;
+            ant.carryingMeta = 0;
+            ant._refuseFoodId = null;
+            // Immediate post-undertaking hygienic self-grooming (Diez et al. 2012; Zhukovskaya et al. 2013)
+            ant.pauseKind = 3;
+            ant.pauseTimer = rng.range(2.4, 4.0);
+            ant.groomCooldown = rng.range(16, 30);
+            ant.speed = 0;
+            ant.state = ANT_STATE.REST;
+            ant.stateTimer = rng.range(6, 14);
+          } else if (ant.stateTimer <= 0) {
+            if (ant.carrying === CARRY.CORPSE) {
+              ant._avoidCorpseId = ant.carryingId;
+              ant._avoidCorpseTimer = 20;
+            } else if (ant.carryingId !== null) {
+              ant._avoidFoodId = ant.carryingId;
+              ant._avoidFoodTimer = 20;
+            }
+            this._dropCarriedObject(ant, world);
+            ant.targetX = ant.x;
+            ant.targetY = ant.y;
+            ant.waypointIds = null;
+            ant.detourPoints = null;
+            ant.state = ANT_STATE.REST;
+            ant.stateTimer = 12;
+          }
+        }
+        break;
+      }
+
+      default:
+        ant.state = ANT_STATE.REST;
+        ant.stateTimer = 8;
+        break;
+    }
+  }
+
+  _defaultRoleState(ant, rng, world = null, env = null, avgEnergy = 0.8) {
+    // Founding colony prioritizes excavating shelter while keeping 1 attendant beside the queen
+    const queen = this.getQueen();
+    if (world && world.chambers.length === 0) {
+      if (queen && this._countQueenRetinue(queen, 16) < 1 && ant.ageSec < BIO.EXCAVATOR_MAX_AGE_SEC) {
+        return ANT_STATE.NURSE;
+      }
+      return rng.chance(0.82) ? ANT_STATE.EXCAVATE_SEEK : ANT_STATE.FORAGE;
+    }
+    const effLight = this._getEffectiveLight(env);
+    const isDay = effLight >= BIO.DIURNAL_NIGHT_LIGHT;
+    const dryConserve =
+      world &&
+      world.getAverageNestMoisture() < 0.30 &&
+      (!world.waterDish || world.waterDish.level < 0.05) &&
+      avgEnergy > 0.45;
+    const targetOpen = 2400 + this.ants.length * 165;
+    const needsExcavation =
+      world && this.digTips.length > 0 && world.getSubterraneanOpenCells() < targetOpen;
+    const hasActivePatroller = this.ants.some(
+      (o) => o.state === ANT_STATE.PATROL && o.state !== ANT_STATE.DEAD
+    );
+
+    if (
+      isDay &&
+      !dryConserve &&
+      (this._lastPatrolReturnAgeSec ?? 0) > BIO.PATROL_FRESHNESS_SEC &&
+      !hasActivePatroller &&
+      ant.ageSec >= BIO.NURSE_MAX_AGE_SEC
+    ) {
+      return ANT_STATE.PATROL;
+    }
+
+    if (ant.ageSec < BIO.NURSE_MAX_AGE_SEC) {
+      if (queen && world && this._countQueenRetinue(queen, 16) < this._desiredRetinueSize(world)) {
+        return ANT_STATE.NURSE;
+      }
+      const lightRescue = (this._lastLightExposeAgeSec ?? 9999) < 45;
+      if (lightRescue && this.brood.length > 0) return ANT_STATE.NURSE;
+      return rng.chance(this.brood.length > 0 ? 0.72 : 0.55) ? ANT_STATE.NURSE : ANT_STATE.REST;
+    }
+
+    // Asymmetric task switching into foraging on antennal encounter stimulus or colony hunger (Gordon 1989)
+    if (
+      isDay &&
+      !dryConserve &&
+      ((ant.forageStimulus || 0) >= BIO.FORAGE_STIMULUS_THRESHOLD * 0.85 || avgEnergy < 0.50)
+    ) {
+      return ANT_STATE.FORAGE;
+    }
+
+    // Uneven excavation workload: ~30% avid diggers do most excavation (Aguilar et al. 2018)
+    const digAff = ant.digAffinity ?? 0.5;
+    if (needsExcavation && (digAff >= 0.42 || rng.chance(0.15))) {
+      return ANT_STATE.EXCAVATE_SEEK;
+    }
+
+    if (!isDay) {
+      return rng.chance(this.brood.length > 0 ? 0.30 : 0.15) ? ANT_STATE.NURSE : ANT_STATE.REST;
+    }
+
+    if (!dryConserve && rng.chance((ant.forageAffinity ?? 0.6) * 0.72)) {
+      return ANT_STATE.FORAGE;
+    }
+    return ANT_STATE.REST;
+  }
+
+  _findTrophallaxisPartner(giver, queen, world = null) {
+    if (giver.turnProgress >= 0) return null;
+    const gz = giver.z ?? 0;
+
+    // Prioritize Queen first (carbs, protein, or water)
+    if (
+      queen &&
+      queen.id !== giver.id &&
+      queen.state !== ANT_STATE.TROPHALLAXIS &&
+      queen.turnProgress < 0 &&
+      Math.abs(gz - (queen.z ?? 0)) <= 3.8 &&
+      ((queen.energy < 0.82 && giver.cropCarbs > 0.20) ||
+        (queen.cropProtein < 0.72 && giver.cropProtein > 0.16) ||
+        (queen.hydration < 0.75 && giver.hydration > queen.hydration + 0.12)) &&
+      dist(giver.x, giver.y, queen.x, queen.y) < BIO.QUEEN_TROPHALLAXIS_DIST_MM &&
+      (!world || world.hasClearLine(giver.x, giver.y, queen.x, queen.y))
+    ) {
+      return queen;
+    }
+
+    // Pogonomyrmex are primarily granivorous: suppress constant Formicinae-like worker-to-worker
+    // crop swapping among well-fed adults, preserving starvation relief and liquid honeydew/water sharing.
+    for (const other of this.ants) {
+      if (other.id === giver.id || other.state === ANT_STATE.DEAD || other.state === ANT_STATE.TROPHALLAXIS) continue;
+      if (other.carrying !== CARRY.NONE || other.turnProgress >= 0) continue;
+      if (Math.abs(gz - (other.z ?? 0)) > 3.8) continue;
+      const hungryNeed = other.energy < 0.45 && (giver.cropCarbs > 0.25 || giver.cropProtein > 0.20);
+      const liquidShare =
+        (giver.cropCarbs > 0.45 && other.cropCarbs < 0.35) ||
+        (giver.hydration > other.hydration + 0.22 && other.hydration < 0.65);
+      if (!hungryNeed && !liquidShare) continue;
+      if (
+        dist(giver.x, giver.y, other.x, other.y) < BIO.TROPHALLAXIS_DIST_MM &&
+        (!world || world.hasClearLine(giver.x, giver.y, other.x, other.y))
+      ) {
+        return other;
+      }
+    }
+    return null;
+  }
+
+  _performTrophallaxis(giver, receiver, world, rng) {
+    const carbsTransfer = Math.max(0, Math.min(giver.cropCarbs * 0.45, 1.0 - receiver.cropCarbs));
+    const proteinTransfer =
+      receiver.caste === CASTE.QUEEN
+        ? Math.max(0, Math.min(giver.cropProtein * 0.75, 1.0 - receiver.cropProtein))
+        : Math.max(0, Math.min(giver.cropProtein * 0.35, 1.0 - receiver.cropProtein));
+
+    giver.cropCarbs -= carbsTransfer;
+    receiver.cropCarbs += carbsTransfer;
+    giver.cropProtein -= proteinTransfer;
+    receiver.cropProtein += proteinTransfer;
+
+    // Equalize liquid water toward queen (55%) or nestmate (35%)
+    if (giver.hydration > receiver.hydration + 0.10) {
+      const share = receiver.caste === CASTE.QUEEN ? 0.55 : 0.35;
+      const h = (giver.hydration - receiver.hydration) * share;
+      giver.hydration -= h;
+      receiver.hydration += h;
+    }
+
+    const ang = wrapAngle(Math.atan2(receiver.y - giver.y, receiver.x - giver.x));
+    const opp = wrapAngle(ang + Math.PI);
+    giver.angle = wrapAngle(giver.angle + clamp(angleDiff(giver.angle, ang), -0.40, 0.40));
+    if (receiver.caste !== CASTE.QUEEN) {
+      receiver.angle = wrapAngle(receiver.angle + clamp(angleDiff(receiver.angle, opp), -0.40, 0.40));
+    }
+    this._aimHeadToward(giver, receiver.x, receiver.y, world, 0.55);
+    this._aimHeadToward(receiver, giver.x, giver.y, world, 0.55);
+
+    const alignZ =
+      receiver.caste === CASTE.QUEEN
+        ? clamp(receiver.z ?? 0, -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT)
+        : clamp(((giver.z ?? 0) + (receiver.z ?? 0)) * 0.5, -3.2, 3.2);
+    giver.targetZ = alignZ;
+    if (receiver.caste !== CASTE.QUEEN) {
+      receiver.targetZ = alignZ;
+    }
+    if (receiver.caste === CASTE.QUEEN) {
+      giver.queenContactAgeSec = 0;
+    }
+
+    const dur = rng.range(2.5, 4.0);
+    giver.state = ANT_STATE.TROPHALLAXIS;
+    giver.stateTimer = dur;
+    giver.partnerId = receiver.id;
+    receiver.state = ANT_STATE.TROPHALLAXIS;
+    receiver.stateTimer = dur;
+    receiver.partnerId = giver.id;
+    this.stats.trophallaxisCount++;
+  }
+
+  _findBestFood(ant, world) {
+    let best = null;
+    let bestScore = -Infinity;
+    const onSurface = ant.y <= world.getSurfaceYMM(ant.x) + 3.0;
+    for (const f of this.food) {
+      if (f.stored || f.spoiled || f.carriedBy !== null || f.mass <= 0.05) continue;
+      if (f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) continue;
+      if (f.type === FOOD_TYPE.WATER && ant.hydration > 0.75) continue;
+      if (
+        world.waterDish &&
+        f.type !== FOOD_TYPE.WATER &&
+        Math.abs(f.x - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + 0.5 &&
+        f.y > world.getWaterDishRimYMM() + 1.5
+      ) {
+        continue;
+      }
+      const d = dist(ant.x, ant.y, f.x, f.y);
+      const baseOdor = FOOD_PRESETS[f.type]?.odorRangeMM ?? 18;
+      const nearEndOrMem =
+        (ant._trailSearchTimer || 0) > 0 ||
+        (ant.memoryFoodX !== null && Math.abs(ant.memoryFoodX - f.x) < 16);
+      const senseRange = onSurface ? baseOdor * (nearEndOrMem ? 1.25 : 1.0) : BIO.FOOD_SENSE_DIST_MM;
+      if (d > senseRange) continue;
+      const urgency = f.type === FOOD_TYPE.WATER ? (1 - ant.hydration) * 2.0 : 1.0;
+      const score = urgency * (40 - d);
+      if (score > bestScore) {
+        bestScore = score;
+        best = f;
+      }
+    }
+    if (ant.hydration < 0.78 && world.waterDish && world.waterDish.level > 0.02) {
+      const dish = world.waterDish;
+      const rimX = dish.x + (ant.x >= dish.x ? dish.widthMM * 0.5 - 0.35 : -(dish.widthMM * 0.5 - 0.35));
+      const rimY = world.getWaterDishRimYMM() - WORKER_FOOT_MM;
+      const d = dist(ant.x, ant.y, rimX, rimY);
+      const dishRange = onSurface ? BIO.WATER_DISH_SENSE_DIST_MM : 45;
+      if (d <= dishRange) {
+        const score = (1 - ant.hydration) * 2.2 * (45 - Math.min(40, d * 0.25));
+        if (score > bestScore) {
+          best = { type: FOOD_TYPE.WATER, x: rimX, y: rimY, isWaterDish: true };
+        }
+      }
+    }
+    return best;
+  }
+
+  _findNearestFoodNear(x, y, radius, wantWater) {
+    let best = null;
+    let bestD = radius;
+    for (const f of this.food) {
+      if (f.spoiled || f.carriedBy !== null || f.mass <= 0.05) continue;
+      if (wantWater ? f.type !== FOOD_TYPE.WATER : f.type === FOOD_TYPE.WATER) continue;
+      const d = dist(x, y, f.x, f.y);
+      if (d < bestD) {
+        bestD = d;
+        best = f;
+      }
+    }
+    return best;
+  }
+
+  _isSegmentClearOfHardRock(world, x0, y0, angle, distMM, isEntranceShaft = false) {
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const px = -sinA;
+    const py = cosA;
+    const ds = [0.8, 1.8, 2.8, 3.8, distMM].filter((d, i, arr) => d <= distMM + 0.01 && (i === 0 || d > arr[i - 1] + 0.1));
+    for (const d of ds) {
+      const cx = x0 + cosA * d;
+      const cy = y0 + sinA * d;
+      const skyRisk = !isEntranceShaft && sinA < 0 && cy < world.getNaturalSurfaceYMM(cx) + 16;
+      if (cx < 18 || cx > WORLD.WIDTH_MM - 18 || cy > WORLD.HEIGHT_MM - 20 || skyRisk) return false;
+      const s = world.getSoilMM(cx, cy);
+      if (s === SOIL.STONE || s === SOIL.GRAVEL) return false;
+      if (d >= 1.8) {
+        for (const side of [-1.2, 1.2]) {
+          const lx = cx + px * side;
+          const ly = cy + py * side;
+          const ls = world.getSoilMM(lx, ly);
+          if (ls === SOIL.STONE || ls === SOIL.GRAVEL) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  _spawnChamberBranch(world, ch, nodeId, rng) {
+    const firstRight = rng.chance(0.5);
+    const sides = firstRight ? [1, -1] : [-1, 1];
+    const yOffs = [1, -1];
+    for (const side of sides) {
+      for (const yOff of yOffs) {
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const sx = ch.x + side * (ch.rx - 1);
+          const sy = ch.y + yOff;
+          const ang =
+            side > 0
+              ? rng.range(0.18, 0.72)
+              : rng.range(Math.PI - 0.72, Math.PI - 0.18);
+          const startSoil = world.getSoilMM(sx, sy);
+          if (startSoil === SOIL.STONE || startSoil === SOIL.GRAVEL) continue;
+          const dx = (sx - ch.x) / Math.max(1, ch.rx);
+          const dy = (sy - ch.y) / Math.max(1, ch.ry);
+          const insideChamber = dx * dx + dy * dy <= 1.0;
+          if (!insideChamber && !world.hasClearLine(ch.x, ch.y, sx, sy)) continue;
+          if (!this._isSegmentClearOfHardRock(world, sx, sy, ang, 6.5, false)) continue;
+
+          const targetLenMM = rng.range(30, 48);
+          const estX = clamp(sx + Math.cos(ang) * targetLenMM, 18, WORLD.WIDTH_MM - 18);
+          const estY = clamp(sy + Math.sin(ang) * targetLenMM, 46, WORLD.HEIGHT_MM - 20);
+          this.digTips.push({
+            id: this._nextTipId++,
+            mode: 'tunnel',
+            isEntranceShaft: false,
+            x: sx,
+            y: sy,
+            angle: ang,
+            dugSteps: 0,
+            branchLenMM: 0,
+            targetLenMM,
+            chamberType: this._chooseChamberType(world, estX, estY, rng),
+            chamberRx: rng.range(12, 15.5),
+            chamberRy: rng.range(5.2, 6.4),
+            makeChamber: true,
+            chamberDone: false,
+            parentNodeId: nodeId,
+            lastNodeX: ch.x,
+            lastNodeY: ch.y,
+          });
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  _excavateAtTip(world, tip, rng, wallMs, biteX = null, biteY = null) {
+    // Grain-by-grain chamber excavation mode
+    if (tip.mode === 'chamber') {
+      const rx = tip.chamberRx || 14;
+      const ry = tip.chamberRy || 6;
+      const res = world.excavateChamberPellet(tip.x, tip.y, rx, ry, 11, biteX ?? tip.x, biteY ?? tip.y);
+      if (!res || res.remaining <= 8) {
+        const type = tip.chamberType || this._chooseChamberType(world, tip.x, tip.y, rng);
+        const id = `ch_${world.chambers.length + 1}`;
+        const ch = { id, type, x: tip.x, y: tip.y, rx, ry, floorY: tip.y + ry * 0.58 };
+        ch.floorY = world.getChamberFloorYMM(ch, ch.x);
+        world.chambers.push(ch);
+        this._reconcileChamberRoles(world);
+        world._paintFieldDisk(world.pheromoneHome, ch.x, ch.y, rx + 2, 0.55);
+        world.recountOpenCells();
+
+        const nodeId = `node_${ch.id}`;
+        let parentId = tip.parentNodeId;
+        const parentNode = world.shaftNodes.find((n) => n.id === parentId);
+        if (!parentNode || world.isSolidMM(parentNode.x, parentNode.y) || !world.hasClearLine(parentNode.x, parentNode.y, ch.x, ch.y + ch.ry * 0.2)) {
+          let bestParent = null;
+          let bestD = Infinity;
+          for (const cand of world.shaftNodes) {
+            if (world.isSolidMM(cand.x, cand.y)) continue;
+            if (!world.hasClearLine(cand.x, cand.y, ch.x, ch.y + ch.ry * 0.2)) continue;
+            const d = dist(cand.x, cand.y, ch.x, ch.y + ch.ry * 0.2);
+            if (d < bestD) { bestD = d; bestParent = cand; }
+          }
+          parentId = bestParent ? bestParent.id : tip.parentNodeId;
+        }
+        world.shaftNodes.push({
+          id: nodeId,
+          x: ch.x,
+          y: ch.y + ch.ry * 0.2,
+          parentId,
+        });
+        this.logEvent('excavation', `Workers finished excavating a new ${type} chamber.`, wallMs);
+        tip.chamberDone = true;
+
+        // Spawn a fresh angled exploratory branch from the completed chamber if clear of rock and under cap
+        if (world.chambers.length < 7) {
+          this._spawnChamberBranch(world, ch, nodeId, rng);
+        }
+        this.digTips = this.digTips.filter((t) => t.id !== tip.id);
+      }
+      return res;
+    }
+
+    // Tunnel excavation mode
+    if (tip.isEntranceShaft) {
+      const natSurf = world.getNaturalSurfaceYMM(tip.x);
+      tip.angle = clamp(tip.angle, Math.PI * 0.34, Math.PI * 0.66);
+      if (tip.y > natSurf + 24) {
+        tip.isEntranceShaft = false;
+      }
+    }
+
+    if (!this._isSegmentClearOfHardRock(world, tip.x, tip.y, tip.angle, 4.5, tip.isEntranceShaft)) {
+      const turned = this._steerTipAroundObstacle(world, tip, rng);
+      if (!turned) {
+        this.digTips = this.digTips.filter((t) => t.id !== tip.id);
+        return null;
+      }
+    }
+
+    const pelletX = tip.x + Math.cos(tip.angle) * 1.4;
+    const pelletY = tip.y + Math.sin(tip.angle) * 1.4;
+    const pellet = world.excavatePellet(pelletX, pelletY, 8.0, 11, biteX ?? pelletX, biteY ?? pelletY);
+    if (!pellet) {
+      const nextX = tip.x + Math.cos(tip.angle) * 1.1;
+      const nextY = tip.y + Math.sin(tip.angle) * 1.1;
+      if (world.getSoilMM(nextX, nextY) === SOIL.AIR) {
+        tip.x = nextX;
+        tip.y = nextY;
+        tip.dugSteps++;
+        if (tip.dugSteps > 6) {
+          this.digTips = this.digTips.filter((t) => t.id !== tip.id);
+        }
+      } else if (!this._steerTipAroundObstacle(world, tip, rng)) {
+        this.digTips = this.digTips.filter((t) => t.id !== tip.id);
+      }
+      return null;
+    }
+
+    // Only advance the tunnel face once the full 7.2 mm width cross-section is cleared
+    if (pellet.remaining <= 10) {
+      const stepMM = 0.95;
+      const nextX = tip.x + Math.cos(tip.angle) * stepMM;
+      const nextY = tip.y + Math.sin(tip.angle) * stepMM;
+      if (world.getSoilMM(nextX, nextY) !== SOIL.AIR) {
+        const turned = this._steerTipAroundObstacle(world, tip, rng);
+        if (!turned) {
+          this.digTips = this.digTips.filter((t) => t.id !== tip.id);
+        }
+        return pellet;
+      }
+      tip.x = nextX;
+      tip.y = nextY;
+      tip.branchLenMM += stepMM;
+      tip.angle += rng.range(-0.07, 0.07);
+      if (!tip.isEntranceShaft && Math.sin(tip.angle) < -0.35) {
+        tip.angle += 0.14;
+      }
+      tip.dugSteps = 0;
+
+      // Record navigation node every ~9 mm so workers & queen traverse newly carved tunnels cleanly
+      if (dist(tip.x, tip.y, tip.lastNodeX, tip.lastNodeY) >= 9 && !world.isSolidMM(tip.x, tip.y)) {
+        let anchorParent = world.shaftNodes.find((n) => n.id === tip.parentNodeId);
+        if (!anchorParent || world.isSolidMM(anchorParent.x, anchorParent.y) || !world.hasClearLine(anchorParent.x, anchorParent.y, tip.x, tip.y)) {
+          let bestParent = null;
+          let bestD = Infinity;
+          for (const cand of world.shaftNodes) {
+            if (world.isSolidMM(cand.x, cand.y)) continue;
+            if (!world.hasClearLine(cand.x, cand.y, tip.x, tip.y)) continue;
+            const d = dist(cand.x, cand.y, tip.x, tip.y);
+            if (d < bestD) { bestD = d; bestParent = cand; }
+          }
+          anchorParent = bestParent;
+        }
+        if (anchorParent) {
+          const nodeId = `dig_${tip.id}_${Math.round(tip.branchLenMM)}`;
+          world.shaftNodes.push({
+            id: nodeId,
+            x: tip.x,
+            y: tip.y,
+            parentId: anchorParent.id,
+          });
+          tip.parentNodeId = nodeId;
+          tip.lastNodeX = tip.x;
+          tip.lastNodeY = tip.y;
+
+          // Spawn an upper side-branch granary tunnel off the founding shaft
+          if (tip.branchLenMM >= 24 && !tip.sideGranarySpawned && world.chambers.length === 0) {
+            tip.sideGranarySpawned = true;
+            const goLeft = rng.chance(0.5);
+            const granAng = goLeft ? Math.PI - 0.12 : 0.12;
+            if (this._isSegmentClearOfHardRock(world, tip.x, tip.y, granAng, 6.5, false)) {
+              this.digTips.push({
+                id: this._nextTipId++,
+                mode: 'tunnel',
+                isEntranceShaft: false,
+                x: tip.x,
+                y: tip.y,
+                angle: granAng,
+                dugSteps: 0,
+                branchLenMM: 0,
+                targetLenMM: rng.range(24, 30),
+                chamberType: 'granary',
+                chamberRx: 13.5,
+                chamberRy: 5.4,
+                makeChamber: true,
+                chamberDone: false,
+                parentNodeId: nodeId,
+                lastNodeX: tip.x,
+                lastNodeY: tip.y,
+              });
+            }
+          }
+        }
+      }
+
+      // Transition into grain-by-grain chamber excavation when tunnel reaches target length
+      if (tip.makeChamber && !tip.chamberDone && tip.branchLenMM >= tip.targetLenMM) {
+        if (world.isAreaClearOfTunnels(tip.x, tip.y, 11.0, tip.lastNodeX, tip.lastNodeY)) {
+          tip.mode = 'chamber';
+          tip.chamberRx = tip.chamberRx || rng.range(12, 16);
+          tip.chamberRy = tip.chamberRy || rng.range(5.2, 6.6);
+          tip.chamberType = tip.chamberType || this._chooseChamberType(world, tip.x, tip.y, rng);
+        } else {
+          // Still grant a small founding chamber if none exists yet
+          if (world.chambers.length === 0) {
+            tip.mode = 'chamber';
+            tip.chamberRx = 13.5;
+            tip.chamberRy = 5.6;
+            tip.chamberType = 'royal';
+          } else {
+            tip.makeChamber = false;
+            this.digTips = this.digTips.filter((t) => t.id !== tip.id);
+          }
+        }
+      }
+    }
+
+    return pellet;
+  }
+
+  _steerTipAroundObstacle(world, tip, rng) {
+    const offsets = [0.45, -0.45, 0.85, -0.85, 1.25, -1.25, 1.65, -1.65];
+    for (const off of offsets) {
+      const a = tip.angle + off;
+      if (!this._isSegmentClearOfHardRock(world, tip.x, tip.y, a, 6.5, tip.isEntranceShaft)) continue;
+      let hasDiggable = false;
+      for (const d of [2.0, 3.5, 5.0, 6.5]) {
+        const nx = tip.x + Math.cos(a) * d;
+        const ny = tip.y + Math.sin(a) * d;
+        const s = world.getSoilMM(nx, ny);
+        if (s === SOIL.SAND || s === SOIL.LOAM || s === SOIL.CLAY || s === SOIL.SPOIL) {
+          hasDiggable = true;
+          break;
+        }
+      }
+      if (hasDiggable) {
+        tip.angle = a + rng.range(-0.08, 0.08);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _maintainDigTips(world, rng) {
+    const targetOpen = 2400 + this.ants.length * 165;
+    if (this.digTips.length === 0 && world.getSubterraneanOpenCells() < targetOpen && world.chambers.length < 7) {
+      if (world.chambers.length === 0) {
+        const deepest = this._deepestNode(world);
+        if (deepest) {
+          this.digTips.push({
+            id: this._nextTipId++,
+            mode: 'tunnel',
+            isEntranceShaft: deepest.y < world.getNaturalSurfaceYMM(deepest.x) + 22,
+            x: deepest.x,
+            y: deepest.y + 1.0,
+            angle: Math.PI * 0.5 + rng.range(-0.2, 0.2),
+            dugSteps: 0,
+            branchLenMM: 0,
+            targetLenMM: rng.range(36, 50),
+            chamberType: 'royal',
+            chamberRx: 14.5,
+            chamberRy: 6.0,
+            makeChamber: true,
+            chamberDone: false,
+            sideGranarySpawned: false,
+            parentNodeId: deepest.id,
+            lastNodeX: deepest.x,
+            lastNodeY: deepest.y,
+          });
+        }
+        return;
+      }
+      const ch = rng.pick(world.chambers);
+      if (ch) {
+        const nodeId = `node_${ch.id}`;
+        const parentId = world.shaftNodes.find((n) => n.id === nodeId)?.id || world.shaftNodes[0]?.id;
+        this._spawnChamberBranch(world, ch, parentId, rng);
+      }
+    }
+  }
+
+  _startPivotTurn(ant, toAngle, world, rng = null, opts = {}) {
+    const isQueen = ant.caste === CASTE.QUEEN;
+    const fromA = wrapAngle(ant.angle);
+    const toA = wrapAngle(toAngle);
+    const fromFacingLeft = Boolean(ant.facingLeft);
+    let toFacingLeft;
+    if (opts.toFacingLeft !== undefined) {
+      toFacingLeft = Boolean(opts.toFacingLeft);
+    } else if (Math.abs(Math.cos(toA)) > 0.25) {
+      toFacingLeft = Math.cos(toA) < 0;
+    } else {
+      toFacingLeft = !fromFacingLeft;
+    }
+    if (toFacingLeft === fromFacingLeft) {
+      return false;
+    }
+
+    // Choose turnDir (-1 swings head toward +Z viewer; +1 swings head toward -Z back wall)
+    const curZ = ant.z ?? 0;
+    let turnDir;
+    if (curZ > 0.6) {
+      turnDir = 1;
+    } else if (curZ < -0.6) {
+      turnDir = -1;
+    } else {
+      turnDir = rng
+        ? rng.chance(0.65)
+          ? -1
+          : 1
+        : Math.abs(Math.floor(ant.id * 7 + ant.x * 3 + ant.y * 5)) % 3 === 0
+        ? 1
+        : -1;
+    }
+
+    let duration;
+    if (isQueen) {
+      duration = rng ? rng.range(1.42, 1.68) : 1.55;
+    } else {
+      duration = rng ? rng.range(0.84, 1.04) : 0.92;
+      if ((ant.alarmTimer || 0) > 0.1) duration *= 0.78;
+      if (ant.carrying !== CARRY.NONE) duration *= 1.12;
+    }
+
+    const onSurface = world && ant.y <= world.getSurfaceYMM(ant.x) + 2.2;
+    const openAhead =
+      onSurface ||
+      !world ||
+      !world.isSolidMM(ant.x + Math.cos(fromA) * 2.2, ant.y + Math.sin(fromA) * 2.2);
+    const arcScale = openAhead ? 1.0 : 0.45;
+    const zLim = isQueen ? QUEEN_Z_LIMIT : 3.2;
+    const zShift = -turnDir * (isQueen ? 0.45 : 0.95) * arcScale;
+    const startZ = curZ;
+    const endZ = clamp(startZ + zShift, -zLim, zLim);
+
+    ant.turnProgress = 0;
+    ant.turnDuration = duration;
+    ant.turnFromAngle = fromA;
+    ant.turnToAngle = toA;
+    ant.turnFromFacingLeft = fromFacingLeft;
+    ant.turnToFacingLeft = toFacingLeft;
+    ant.turnFlipped = false;
+    ant.turnDir = turnDir;
+    ant.turnArcScale = arcScale;
+    ant.turnStartZ = startZ;
+    ant.turnEndZ = endZ;
+    ant.speed = 0;
+    const nowC = ant._loopClock || 0;
+    const recent = (ant._loopTurnTimes || []).filter((t) => nowC - t <= 12);
+    recent.push(nowC);
+    ant._loopTurnTimes = recent;
+    return true;
+  }
+
+  _stepPivotTurn(ant, moveDt) {
+    const isQueen = ant.caste === CASTE.QUEEN;
+    ant.turnProgress += moveDt / (ant.turnDuration || (isQueen ? 1.55 : 0.92));
+    const u = clamp(ant.turnProgress, 0, 1);
+    if (Number.isFinite(ant.turnStartZ) && Number.isFinite(ant.turnEndZ)) {
+      const s = u * u * (3 - 2 * u);
+      ant.z = ant.turnStartZ + (ant.turnEndZ - ant.turnStartZ) * s;
+    }
+    ant.speed = 0;
+    ant.legPhase += moveDt * (isQueen ? 6.5 : 11.5);
+    if (!ant.turnFlipped && ant.turnProgress >= 0.5) {
+      const toA = wrapAngle(ant.turnToAngle ?? ant.angle);
+      ant.angle = toA;
+      ant.headAngle = toA;
+      ant.gasterAngle = toA;
+      ant.facingLeft = typeof ant.turnToFacingLeft === 'boolean' ? ant.turnToFacingLeft : !ant.facingLeft;
+      ant.turnFlipped = true;
+    }
+    if (ant.turnProgress >= 1.0) {
+      ant.turnProgress = -1;
+      ant.turnFlipped = false;
+      ant.facingFlipCooldown = 0.6;
+      ant._uTurnCooldown = 1.2;
+    }
+  }
+
+  _moveAnt(ant, moveDt, world, rng, env = null, solidObjects = null) {
+    ant._uTurnCooldown = Math.max(0, (ant._uTurnCooldown || 0) - moveDt);
+    ant.greetCooldown = Math.max(0, (ant.greetCooldown || 0) - moveDt);
+    ant.groomCooldown = Math.max(0, (ant.groomCooldown || 0) - moveDt);
+    ant.surfaceHoldTimer = Math.max(0, (ant.surfaceHoldTimer || 0) - moveDt);
+    ant.facingFlipCooldown = Math.max(0, (ant.facingFlipCooldown || 0) - moveDt);
+    if (ant.state === ANT_STATE.DEAD) {
+      ant.speed = 0;
+      ant.turnProgress = -1;
+      ant.pauseTimer = 0;
+      ant.pauseKind = 0;
+      return;
+    }
+    if (ant.turnProgress >= 0) {
+      ant.pauseTimer = 0;
+      ant.pauseKind = 0;
+      this._stepPivotTurn(ant, moveDt);
+      this._stepLoopDetector(ant, moveDt, world, rng, dist(ant.x, ant.y, ant.targetX, ant.targetY));
+      return;
+    }
+    if (
+      ant.state === ANT_STATE.TROPHALLAXIS ||
+      ant.state === ANT_STATE.EXCAVATE_DIG
+    ) {
+      ant.speed = 0;
+      ant.pauseTimer = 0;
+      ant.pauseKind = 0;
+      return;
+    }
+
+    const isQueen = ant.caste === CASTE.QUEEN;
+    const setFacing = (nextLeft) => {
+      if (nextLeft === ant.facingLeft) return;
+      if ((ant.facingFlipCooldown || 0) <= 0) {
+        ant.facingLeft = nextLeft;
+        ant.facingFlipCooldown = 1.2;
+      }
+    };
+
+    // Active stop-and-go scan pause, brief nestmate greeting, or mid-patrol grooming
+    if ((ant.pauseTimer || 0) > 0) {
+      if ((ant.alarmTimer || 0) > 0.1) {
+        ant.pauseTimer = 0;
+        ant.pauseKind = 0;
+      } else {
+        ant.pauseTimer -= moveDt;
+        ant.speed = Math.max(0, ant.speed - (isQueen ? 10 : 28) * moveDt);
+        if (ant.pauseKind === 1) {
+          const scan = Math.sin(ant.pauseTimer * 7.5 + ant.id * 1.7) * 0.36;
+          const candHead = wrapAngle(ant.angle + clamp(scan, -0.55, 0.55));
+          const pts = this.getAntSegmentPoints(ant, ant.angle, candHead, ant.gasterAngle);
+          if (!world.isSolidMM(pts.headX, pts.headY)) {
+            ant.headAngle = candHead;
+          }
+        } else if (ant.pauseKind === 2 && ant._greetPartnerId != null) {
+          const partner = this.ants.find((o) => o.id === ant._greetPartnerId && o.state !== ANT_STATE.DEAD);
+          if (partner) {
+            this._aimHeadToward(ant, partner.x, partner.y, world, 0.52);
+            if (!isQueen) {
+              const cz = ant.z ?? 0;
+              ant.z = clamp(cz + clamp((ant.targetZ ?? (partner.z ?? cz)) - cz, -2.5 * moveDt, 2.5 * moveDt), -3.2, 3.2);
+            }
+          }
+        } else if (ant.pauseKind === 3) {
+          const dirSign = ant.facingLeft ? -1 : 1;
+          const candHead = wrapAngle(ant.angle + dirSign * 0.18);
+          const pts = this.getAntSegmentPoints(ant, ant.angle, candHead, ant.gasterAngle);
+          if (!world.isSolidMM(pts.headX, pts.headY)) {
+            ant.headAngle = candHead;
+          }
+        } else if (ant.pauseKind === 6) {
+          if (ant._greetPartnerId != null) {
+            const partner = this.ants.find((o) => o.id === ant._greetPartnerId && o.state !== ANT_STATE.DEAD);
+            if (partner) {
+              this._aimHeadToward(ant, partner.x, partner.y, world, 0.52);
+              const cz = ant.z ?? 0;
+              ant.z = clamp(cz + clamp((ant.targetZ ?? (partner.z ?? cz)) - cz, -2.5 * moveDt, 2.5 * moveDt), -3.2, 3.2);
+            }
+          } else if (ant._groomBroodId != null) {
+            const br = this.brood.find((b) => b.id === ant._groomBroodId);
+            if (br) {
+              this._aimHeadToward(ant, br.x, br.y, world, 0.52);
+            }
+          }
+        }
+        // pauseKind 4 (pickup grasp), 5 (deposit put-down), and 7 (calmly being groomed): hold body still.
+        if (ant.pauseTimer <= 0) {
+          const prevKind = ant.pauseKind;
+          ant.pauseTimer = 0;
+          ant.pauseKind = 0;
+          ant._greetPartnerId = null;
+          ant._groomBroodId = null;
+          if (!isQueen && prevKind !== 7) {
+            if (prevKind === 3) {
+              ant.groomCooldown = rng.range(20, 40);
+            }
+            ant.paceTarget = rng.range(0.55, 1.30);
+            ant.paceTimer = rng.range(1.2, 3.0);
+            ant.burstTimer =
+              ant.state === ANT_STATE.FORAGE
+                ? rng.range(1.6, 4.0)
+                : rng.range(3.2, 6.5);
+          }
+        }
+        return;
+      }
+    }
+
+    // Current immediate goal (detour points first, then shaft waypoint, else final target)
+    let gx = ant.targetX;
+    let gy = ant.targetY;
+    let usingDetour = false;
+    if (ant.detourPoints && ant.detourPoints.length > 0) {
+      const bodyClr = isQueen ? 1.3 : 1.0;
+      while (
+        ant.detourPoints.length > 1 &&
+        dist(ant.x, ant.y, ant.detourPoints[1].x, ant.detourPoints[1].y) < 12 &&
+        world.hasClearCorridor(ant.x, ant.y, ant.detourPoints[1].x, ant.detourPoints[1].y, bodyClr)
+      ) {
+        ant.detourPoints.shift();
+      }
+      const pt = ant.detourPoints[0];
+      const dPt = dist(ant.x, ant.y, pt.x, pt.y);
+      const canPopDetour =
+        dPt < (isQueen ? 0.95 : 1.1) ||
+        (dPt < 2.2 &&
+          (ant.detourPoints.length === 1 ||
+            world.hasClearCorridor(ant.x, ant.y, ant.detourPoints[1].x, ant.detourPoints[1].y, bodyClr)));
+      if (canPopDetour) {
+        ant.detourPoints.shift();
+      }
+      if (ant.detourPoints.length > 0) {
+        gx = ant.detourPoints[0].x;
+        gy = ant.detourPoints[0].y;
+        usingDetour = true;
+      }
+    }
+    if (!usingDetour && ant.waypointIds && ant.waypointIds.length > 0) {
+      const bodyClr = isQueen ? 1.3 : 1.0;
+      while (ant.waypointIds.length > 1) {
+        const second = world.shaftNodes.find((n) => n.id === ant.waypointIds[1]);
+        if (
+          second &&
+          (second.id === 'surface_entry' || !world.isSolidMM(second.x, second.y)) &&
+          dist(ant.x, ant.y, second.x, second.y) < 22 &&
+          world.hasClearCorridor(ant.x, ant.y, second.x, second.y, bodyClr)
+        ) {
+          ant.waypointIds.shift();
+        } else {
+          break;
+        }
+      }
+      const nextNode = world.shaftNodes.find((n) => n.id === ant.waypointIds[0]);
+      const popRadius = ant.waypointIds.length > 1 ? 4.5 : 3.6;
+      if (nextNode && (nextNode.id === 'surface_entry' || !world.isSolidMM(nextNode.x, nextNode.y))) {
+        const dNode = dist(ant.x, ant.y, nextNode.x, nextNode.y);
+        const followingNode =
+          ant.waypointIds.length > 1 ? world.shaftNodes.find((n) => n.id === ant.waypointIds[1]) : null;
+        const canPopNode =
+          dNode < popRadius &&
+          (ant.waypointIds.length === 1 ||
+            dNode < 1.6 ||
+            !followingNode ||
+            followingNode.id === 'surface_entry' ||
+            world.hasClearCorridor(ant.x, ant.y, followingNode.x, followingNode.y, bodyClr));
+        if (canPopNode) {
+          ant.waypointIds.shift();
+          if (ant.waypointIds.length > 0) {
+            const following = world.shaftNodes.find((n) => n.id === ant.waypointIds[0]);
+            if (following && (following.id === 'surface_entry' || !world.isSolidMM(following.x, following.y))) {
+              gx = following.x;
+              gy = following.y;
+            }
+          }
+        } else {
+          gx = nextNode.x;
+          gy = nextNode.y;
+        }
+      } else {
+        this._setDestination(ant, ant.targetX, ant.targetY, world);
+        if (ant.detourPoints && ant.detourPoints.length > 0) {
+          gx = ant.detourPoints[0].x;
+          gy = ant.detourPoints[0].y;
+          usingDetour = true;
+        } else if (ant.waypointIds && ant.waypointIds.length > 0) {
+          const refreshed = world.shaftNodes.find((n) => n.id === ant.waypointIds[0]);
+          if (refreshed) {
+            gx = refreshed.x;
+            gy = refreshed.y;
+          }
+        }
+      }
+    }
+
+    const s = isQueen ? 4.45 : 2.75;
+    const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
+    const legRate = isQueen ? 3.0 : 4.8;
+    const maxTurn = (isQueen ? 1.8 : 3.2) * moveDt;
+    const surfaceHere = world.getSurfaceYMM(ant.x);
+    const isSurfaceHere = ant.y <= surfaceHere + 2.0;
+    const reachingDigFaceStop =
+      ant.state === ANT_STATE.EXCAVATE_SEEK &&
+      ant.digTargetX !== null &&
+      dist(ant.x, ant.y, ant.digTargetX, ant.digTargetY) < 6.0;
+    const floorHere = !isSurfaceHere ? world.findFloorYMM(ant.x, ant.y, 9.0) : null;
+    const allowRestLevelingEarly = ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE || isQueen;
+    const settledOverFloorGoal =
+      !isSurfaceHere &&
+      !usingDetour &&
+      !reachingDigFaceStop &&
+      (!ant.waypointIds || ant.waypointIds.length === 0) &&
+      floorHere !== null &&
+      Math.abs(gx - ant.x) < 1.5 &&
+      ((Math.abs(gy - (floorHere - clearance)) < 2.0 &&
+        (allowRestLevelingEarly ? Math.abs(ant.y - gy) < 5.5 : Math.abs(ant.y - gy) < 2.2)) ||
+        (allowRestLevelingEarly &&
+          Math.abs(gy - (floorHere - clearance)) < 3.0 &&
+          Math.abs(ant.y - (floorHere - clearance)) < 1.2));
+
+    const hasIntermediateStep = usingDetour || (ant.waypointIds && ant.waypointIds.length > 0);
+    const dGoal = dist(ant.x, ant.y, gx, gy);
+    if ((!hasIntermediateStep && dGoal < 1.2) || settledOverFloorGoal) {
+      ant.speed *= 0.4;
+      if (!isQueen && (ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE)) {
+        ant._groomTimer = (ant._groomTimer ?? rng.range(10, 22)) - moveDt;
+        if (ant._groomTimer <= 0) {
+          if (ant.pauseKind === 3) {
+            ant.pauseKind = 0;
+            ant._groomTimer = rng.range(10, 22);
+          } else {
+            ant.pauseKind = 3;
+            ant._groomTimer = rng.range(2.6, 4.4);
+          }
+        }
+      } else if (ant.pauseKind === 3) {
+        ant.pauseKind = 0;
+      }
+
+      const onSurfStop = ant.y <= surfaceHere + 2.0;
+      if (onSurfStop) {
+        const onDishRimStop =
+          world.waterDish &&
+          Math.abs(ant.x - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + 0.25 &&
+          Math.abs(ant.y - (world.getWaterDishRimYMM() - clearance)) < 1.0;
+        if (onDishRimStop) {
+          const flatAngle = ant.facingLeft ? Math.PI : 0;
+          const targetY = world.getWaterDishRimYMM() - clearance;
+          const nextY = ant.y + clamp(targetY - ant.y, -5.5 * moveDt, 5.5 * moveDt);
+          if (!world.isSolidMM(ant.x, nextY)) ant.y = nextY;
+          ant.angle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, flatAngle), -maxTurn, maxTurn));
+          ant.headAngle = wrapAngle(ant.headAngle + clamp(angleDiff(ant.headAngle, ant.angle), -maxTurn, maxTurn));
+          ant.gasterAngle = wrapAngle(ant.gasterAngle + clamp(angleDiff(ant.gasterAngle, ant.angle), -maxTurn, maxTurn));
+        } else {
+          const dir = ant.facingLeft ? -1 : 1;
+          const fx = clamp(ant.x + dir * (0.52 * s), 2, WORLD.WIDTH_MM - 2);
+          const rx = clamp(ant.x - dir * (0.62 * s), 2, WORLD.WIDTH_MM - 2);
+          const sMid = world.getSmoothWalkSurfaceYMM(ant.x);
+          const sFront = world.getSmoothWalkSurfaceYMM(fx);
+          const sRear = world.getSmoothWalkSurfaceYMM(rx);
+          const slope = Math.atan2(sFront - sRear, fx - rx || dir * 0.01);
+          const effClearance = clearance / Math.max(0.74, Math.abs(Math.cos(slope)));
+          const groundRef = Math.max(sMid - 0.25, Math.min(sMid, (sFront + sRear) * 0.5));
+          const targetY = groundRef - effClearance;
+          const nextY = ant.y + clamp(targetY - ant.y, -5.5 * moveDt, 5.5 * moveDt);
+          if (!world.isSolidMM(ant.x, nextY)) ant.y = nextY;
+          ant.angle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, slope), -maxTurn, maxTurn));
+        }
+      } else {
+        const allowRestLeveling = ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE || isQueen;
+        const floorY = allowRestLeveling ? world.findFloorYMM(ant.x, ant.y, 9.0) : null;
+        let settledHorizontally = false;
+        if (floorY !== null) {
+          const dir = ant.facingLeft ? -1 : 1;
+          const fx = clamp(ant.x + dir * (0.55 * s), 2, WORLD.WIDTH_MM - 2);
+          const rx = clamp(ant.x - dir * (0.55 * s), 2, WORLD.WIDTH_MM - 2);
+          const fFront = world.findFloorYMM(fx, ant.y, 9.0);
+          const fRear = world.findFloorYMM(rx, ant.y, 9.0);
+          const validF = fFront !== null && Math.abs(fFront - floorY) <= 3.5 ? fFront : floorY;
+          const validR = fRear !== null && Math.abs(fRear - floorY) <= 3.5 ? fRear : floorY;
+          const rawSlope = Math.atan2(validF - validR, fx - rx || dir * 0.01);
+          const maxTilt = isQueen ? 0.24 : 0.40;
+          const baseHoriz = dir === 1 ? 0 : Math.PI;
+          const targetRestAngle = wrapAngle(baseHoriz + clamp(angleDiff(baseHoriz, rawSlope), -maxTilt, maxTilt));
+          const groundRef = Math.max(floorY - 0.35, Math.min(floorY, (validF + validR) * 0.5));
+          const effClearance = clearance / Math.max(0.65, Math.abs(Math.cos(targetRestAngle)));
+          let standY = groundRef - effClearance;
+          const ceilY = world.findCeilingYMM(ant.x, ant.y, 8.0);
+          if (ceilY !== null && standY < ceilY + clearance) {
+            standY = Math.max(ceilY + 0.5, (ceilY + groundRef) * 0.5);
+          }
+
+          const checkY = Math.min(ant.y, standY - 1.2);
+          const leftW = world.findSideWallXMM(ant.x, checkY, -1, 5.0);
+          const rightW = world.findSideWallXMM(ant.x, checkY, 1, 5.0);
+          const openWidth = (rightW ?? ant.x + 5.0) - (leftW ?? ant.x - 5.0);
+          const minRestWidth = isQueen ? 7.2 : 5.0;
+
+          if (openWidth >= minRestWidth) {
+            settledHorizontally = true;
+            const settleRate = (isQueen ? 3.5 : 5.5) * moveDt;
+            const nextY = ant.y + clamp(standY - ant.y, -settleRate, settleRate);
+            if (!world.isSolidMM(ant.x, nextY)) ant.y = nextY;
+
+            const nextAng = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, targetRestAngle), -maxTurn, maxTurn));
+            const testPts = this.getAntSegmentPoints(ant, nextAng, nextAng, nextAng);
+            const hBlk = world.isSolidMM(testPts.headX, testPts.headY);
+            const gBlk = world.isSolidMM(testPts.gasterX, testPts.gasterY);
+            if (!hBlk && !gBlk) {
+              ant.angle = nextAng;
+            } else {
+              const nudgeDir = hBlk && !gBlk ? -dir : gBlk && !hBlk ? dir : 0;
+              if (nudgeDir !== 0) {
+                const nx = clamp(ant.x + nudgeDir * Math.min(1.5, moveDt * 6.0), 3, WORLD.WIDTH_MM - 3);
+                if (!world.isSolidMM(nx, ant.y)) {
+                  ant.x = nx;
+                  const retryPts = this.getAntSegmentPoints(ant, nextAng, nextAng, nextAng);
+                  if (!world.isSolidMM(retryPts.headX, retryPts.headY) && !world.isSolidMM(retryPts.gasterX, retryPts.gasterY)) {
+                    ant.angle = nextAng;
+                  }
+                }
+              }
+            }
+            ant.headAngle = wrapAngle(ant.headAngle + clamp(angleDiff(ant.headAngle, ant.angle), -maxTurn, maxTurn));
+            ant.gasterAngle = wrapAngle(ant.gasterAngle + clamp(angleDiff(ant.gasterAngle, ant.angle), -maxTurn, maxTurn));
+          }
+        }
+        if (allowRestLeveling && !settledHorizontally) {
+          // Stopped mid-shaft or narrow vertical dead-end: gently hug nearest side wall
+          const prefSide = Math.sin(ant.angle) < 0 ? (ant.facingLeft ? -1 : 1) : ant.facingLeft ? 1 : -1;
+          let side = prefSide;
+          let wallX = world.findSideWallXMM(ant.x, ant.y, side, 5.5);
+          if (wallX === null) {
+            side = -prefSide;
+            wallX = world.findSideWallXMM(ant.x, ant.y, side, 5.5);
+            if (wallX !== null) {
+              setFacing(side < 0 ? Math.sin(ant.angle) < 0 : Math.sin(ant.angle) > 0);
+            }
+          }
+          if (wallX !== null) {
+            const targetX = wallX - side * clearance;
+            const nx = ant.x + clamp(targetX - ant.x, -3.5 * moveDt, 3.5 * moveDt);
+            if (!world.isSolidMM(nx, ant.y)) {
+              const p = this.getAntSegmentPoints({ ...ant, x: nx });
+              if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+                ant.x = nx;
+              }
+            }
+          }
+        }
+      }
+      if (isQueen && !onSurfStop && (ant.surfacePlane || 0) === 0) {
+        ant.targetZ = QUEEN_FORWARD_Z;
+        const curZ = ant.z ?? 0;
+        ant.z = clamp(curZ + clamp(QUEEN_FORWARD_Z - curZ, -1.8 * moveDt, 1.8 * moveDt), -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT);
+      }
+      if ((ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE || isQueen) && !usingDetour && (!ant.waypointIds || ant.waypointIds.length === 0)) {
+        const settleDone = onSurfStop || floorHere === null || Math.abs(ant.y - (floorHere - clearance)) < 1.2;
+        if (settleDone) {
+          ant.targetX = ant.x;
+          ant.targetY = ant.y;
+        }
+      }
+      return;
+    }
+
+    if (ant.pauseKind === 3) {
+      ant.pauseKind = 0;
+    }
+
+    // Tactile alarm propagation & antennal greeting encounters (workers & queen)
+    if (!isQueen && dGoal > 2.2) {
+      if (this._tryAntennationEncounter(ant, world, rng, this.getQueen())) {
+        return;
+      }
+    }
+
+    // Intermittent stop-and-go exploratory look-around & mid-patrol grooming stops
+    if (
+      !isQueen &&
+      (ant.alarmTimer || 0) <= 0.05 &&
+      Math.abs(Math.sin(ant.angle)) < 0.82 &&
+      dGoal > 2.8 &&
+      ant.speed > 1.2 &&
+      !world.isOpenShaftMouthAt(ant.x)
+    ) {
+      const burstRate = ant.state === ANT_STATE.FORAGE ? 1.0 : 0.55;
+      ant.burstTimer = (ant.burstTimer ?? rng.range(1.4, 3.2)) - moveDt * burstRate;
+      if (ant.burstTimer <= 0) {
+        if (
+          ant.carrying === CARRY.NONE &&
+          (ant.groomCooldown || 0) <= 0 &&
+          (ant.surfacePlane || 0) === 0 &&
+          Math.abs(Math.sin(ant.angle)) < 0.50 &&
+          rng.chance(ant.state === ANT_STATE.FORAGE ? 0.22 : 0.10)
+        ) {
+          ant.pauseTimer = rng.range(2.2, 4.0);
+          ant.pauseKind = 3;
+          ant.groomCooldown = rng.range(22, 42);
+        } else {
+          ant.pauseTimer = ant.state === ANT_STATE.FORAGE ? rng.range(0.55, 1.55) : rng.range(0.35, 0.85);
+          ant.pauseKind = 1;
+        }
+        ant.burstTimer = ant.state === ANT_STATE.FORAGE ? rng.range(1.6, 4.0) : rng.range(3.2, 6.5);
+        return;
+      }
+    }
+
+    // Organic variable speed: rolling per-ant pace waves + task/energy scaling
+    ant.paceTimer = (ant.paceTimer ?? 2.0) - moveDt;
+    if (ant.paceTimer <= 0) {
+      if (isQueen) {
+        ant.paceTarget = rng.range(0.72, 1.12);
+        ant.paceTimer = rng.range(2.5, 5.0);
+      } else if (ant.state === ANT_STATE.FORAGE) {
+        ant.paceTarget = rng.range(0.48, 1.28);
+        ant.paceTimer = rng.range(1.1, 3.0);
+      } else if (ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE) {
+        ant.paceTarget = rng.range(0.45, 0.88);
+        ant.paceTimer = rng.range(1.8, 3.6);
+      } else {
+        ant.paceTarget = rng.range(0.72, 1.26);
+        ant.paceTimer = rng.range(1.4, 3.4);
+      }
+    }
+    ant.paceFactor = (ant.paceFactor ?? 1.0) + ((ant.paceTarget ?? 1.0) - (ant.paceFactor ?? 1.0)) * Math.min(1, moveDt * 1.9);
+    ant.pacePhase = ((ant.pacePhase ?? 0) + moveDt * 2.1) % (Math.PI * 2);
+    const pacePulse = isQueen ? 1.0 : 1.0 + Math.sin(ant.pacePhase) * 0.08;
+
+    let maxSpeed = isQueen
+      ? BIO.QUEEN_SPEED_MM_S
+      : ant.carrying !== CARRY.NONE
+      ? BIO.WORKER_CARRY_SPEED_MM_S
+      : BIO.WORKER_SPEED_MM_S;
+    if (ant.energy < 0.35) maxSpeed *= 0.45 + (ant.energy / 0.35) * 0.55;
+    if (ant.state === ANT_STATE.REST) maxSpeed *= 0.45;
+    if (ant.state === ANT_STATE.NURSE) maxSpeed *= 0.65;
+    if ((ant.alarmTimer || 0) > 0) maxSpeed *= 1.35;
+    if (ant._pathUnreachable) maxSpeed = Math.min(maxSpeed, 1.4);
+    maxSpeed *= thermalScale(env?.tempC ?? BIO.REF_TEMP_C, BIO.LOCOMOTION_Q10);
+    maxSpeed *= (ant.speedJitter ?? 1.0) * clamp(ant.paceFactor * pacePulse, 0.45, 1.25);
+
+    const lips = world.getEntranceLipsMM();
+    const natEntY = lips.natEntY;
+    const hasCarvedMouth =
+      lips.leftLipX !== null && lips.rightLipX !== null && lips.rightLipX - lips.leftLipX >= 3.0;
+    const inEntranceFunnel = Math.abs(ant.x - world.entranceX) <= 2.2;
+    const antOnSurface = ant.y <= surfaceHere + 1.1 && (!inEntranceFunnel || ant.y <= natEntY + 0.5);
+    const goalOnSurface = gy <= world.getSurfaceYMM(gx) + 2.2;
+
+    // Clean entrance-lip wall transition so ants climb the real left/right soil lip instead of floating mid-air
+    if (!usingDetour) {
+      const clearLipX = (rawX) => {
+        let x = rawX;
+        const stepDir = world.entranceX >= x ? 0.5 : -0.5;
+        for (let k = 0; k < 6; k++) {
+          if (world.hasClearLine(x, natEntY + 2.5, x, natEntY - clearance)) return x;
+          if (Math.abs(x - world.entranceX) < 0.5) break;
+          x += stepDir;
+        }
+        return world.entranceX;
+      };
+      if (antOnSurface && !goalOnSurface) {
+        const rawEntryX = hasCarvedMouth
+          ? ant.x <= world.entranceX
+            ? clamp(lips.leftLipX + clearance + 0.35, lips.leftLipX + 0.5, world.entranceX)
+            : clamp(lips.rightLipX - clearance - 0.35, world.entranceX, lips.rightLipX - 0.5)
+          : world.entranceX;
+        const entryX = hasCarvedMouth ? clearLipX(rawEntryX) : world.entranceX;
+        if (Math.abs(ant.x - entryX) > 1.0) {
+          gx = entryX;
+          gy = world.getSurfaceYMM(entryX) - clearance;
+        }
+      } else if (!antOnSurface && goalOnSurface && ant.y > natEntY + 0.5) {
+        const rawExitX = hasCarvedMouth
+          ? ant.x <= world.entranceX
+            ? clamp(lips.leftLipX + clearance + 0.35, lips.leftLipX + 0.5, world.entranceX)
+            : clamp(lips.rightLipX - clearance - 0.35, world.entranceX, lips.rightLipX - 0.5)
+          : world.entranceX;
+        const exitX = hasCarvedMouth ? clearLipX(rawExitX) : world.entranceX;
+        gx = exitX;
+        gy = natEntY - clearance;
+      }
+    }
+
+    const onSurface = antOnSurface && goalOnSurface && ant.y <= surfaceHere + 1.4;
+    const accel = isQueen ? 3.8 : 9.5;
+    const decel = isQueen ? 6.5 : 15.0;
+
+    if (onSurface) {
+      // Smooth ground-hugging surface walk with smoothed 5-point contour sampling
+      const horizDist = Math.abs(gx - ant.x);
+      const dir = gx >= ant.x ? 1 : -1;
+      const dishProf = world.waterDish ? getWaterDishClimbProfile(world, isQueen) : null;
+      const inDishFootprint = dishProf && ant.x >= dishProf.minX - 0.15 && ant.x <= dishProf.maxX + 0.15;
+      const enteringDish =
+        dishProf &&
+        !inDishFootprint &&
+        ((ant.x > dishProf.maxX && dir < 0 && ant.x - maxSpeed * moveDt <= dishProf.maxX) ||
+          (ant.x < dishProf.minX && dir > 0 && ant.x + maxSpeed * moveDt >= dishProf.minX));
+      const leavingDishLeft = dishProf && ant.x <= dishProf.minX + 0.04 && dir < 0;
+      const leavingDishRight = dishProf && ant.x >= dishProf.maxX - 0.04 && dir > 0;
+      const onDishClimb = Boolean((inDishFootprint || enteringDish) && !leavingDishLeft && !leavingDishRight);
+      const dishProj = onDishClimb ? projectOntoWaterDishProfile(dishProf, ant.x, ant.y) : null;
+      const dishSample = onDishClimb ? sampleWaterDishProfile(dishProf, dishProj.s, dir) : null;
+
+      const frontProbeX = clamp(ant.x + dir * (0.52 * s), 2, WORLD.WIDTH_MM - 2);
+      const rearProbeX = clamp(ant.x - dir * (0.62 * s), 2, WORLD.WIDTH_MM - 2);
+      const probeBodySlope = onDishClimb
+        ? dishSample.ang
+        : Math.atan2(
+            world.getSmoothWalkSurfaceYMM(frontProbeX) - world.getSmoothWalkSurfaceYMM(rearProbeX),
+            (frontProbeX - rearProbeX) || dir * 0.01
+          );
+
+      const turn = angleDiff(ant.angle, probeBodySlope);
+      const targetFacingLeft = dir === -1;
+      const prevDir = ant.facingLeft ? -1 : 1;
+      const isReversal = Math.abs(turn) > 1.65 || ant.facingLeft !== targetFacingLeft;
+
+      if (isReversal) {
+        if (ant.speed > 0.7) {
+          // Phase 1: decelerate smoothly along current facing before pivoting
+          ant.speed = Math.max(0, ant.speed - decel * moveDt);
+          const brakeStep = ant.speed * moveDt;
+          if (onDishClimb) {
+            const nextS = clamp(dishProj.s + prevDir * brakeStep, 0, dishProf.total);
+            const brk = sampleWaterDishProfile(dishProf, nextS, prevDir);
+            if (!world.isSolidMM(brk.x, brk.y)) {
+              ant.x = brk.x;
+              ant.y = brk.y;
+            }
+            ant.angle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, brk.ang), -maxTurn, maxTurn));
+            ant.legPhase += brakeStep * legRate;
+            return;
+          }
+          const nextX = clamp(ant.x + prevDir * brakeStep, WORLD.WALL_MARGIN_MM, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM);
+          const frontX = clamp(nextX + prevDir * (0.52 * s), 2, WORLD.WIDTH_MM - 2);
+          const rearX = clamp(nextX - prevDir * (0.62 * s), 2, WORLD.WIDTH_MM - 2);
+          const surfMid = world.getSmoothWalkSurfaceYMM(nextX);
+          const surfFront = world.getSmoothWalkSurfaceYMM(frontX);
+          const surfRear = world.getSmoothWalkSurfaceYMM(rearX);
+          const bSlope = Math.atan2(surfFront - surfRear, (frontX - rearX) || prevDir * 0.01);
+          const effClearance = clearance / Math.max(0.74, Math.abs(Math.cos(bSlope)));
+          const groundRef = Math.max(surfMid - 0.25, Math.min(surfMid, (surfFront + surfRear) * 0.5));
+          const targetY = groundRef - effClearance;
+          let nextY = ant.y + clamp(targetY - ant.y, -6.2 * moveDt, 5.5 * moveDt);
+          if (world.isSolidMM(nextX, nextY)) {
+            const colIdx = clamp(world.mmToCellX(nextX), 0, world.surfaceY.length - 1);
+            nextY = Math.min(nextY, world.surfaceY[colIdx] - 0.15);
+          }
+          ant.x = nextX;
+          ant.y = nextY;
+          ant.legPhase += brakeStep * legRate;
+          return;
+        }
+        // Phase 2: initiate continuous 3D depth-axis curved U-turn (no instant snap)
+        if (this._startPivotTurn(ant, probeBodySlope, world, rng, { toFacingLeft: targetFacingLeft })) {
+          return;
+        }
+      }
+
+      if (onDishClimb) {
+        const goalS =
+          gx < dishProf.minX
+            ? 0
+            : gx > dishProf.maxX
+            ? dishProf.total
+            : projectOntoWaterDishProfile(dishProf, gx, gy).s;
+        const climbDir = Math.abs(goalS - dishProj.s) < 1e-4 ? dir : (goalS >= dishProj.s ? 1 : -1);
+        const rimStartS = dishProf.L1 + dishProf.L2 + dishProf.L3;
+        const rimEndS = rimStartS + dishProf.L4;
+        const approachingEdge =
+          (climbDir < 0 && dishProj.s <= rimStartS + 1.8) ||
+          (climbDir > 0 && dishProj.s >= rimEndS - 1.8);
+        const isRimFlat = dishSample.seg === 4 && !approachingEdge;
+        const isCorner = dishSample.seg === 3 || dishSample.seg === 5;
+        const climbFactor = isRimFlat ? 1.0 : isCorner ? 0.55 : 0.62;
+        const turnSlow = Math.max(0.45, 1 - Math.abs(turn) * 0.35);
+        const maxWallSpeed = isQueen ? 2.4 : 4.3;
+        const rawTargetSpeed = maxSpeed * turnSlow * climbFactor;
+        const targetSpeed = isRimFlat ? rawTargetSpeed : Math.min(rawTargetSpeed, maxWallSpeed);
+        ant.speed = clamp(targetSpeed, ant.speed - decel * moveDt, ant.speed + accel * moveDt);
+        if (!isRimFlat) ant.speed = Math.min(ant.speed, maxWallSpeed);
+        const rawStep =
+          !enteringDish && gx >= dishProf.minX && gx <= dishProf.maxX
+            ? Math.min(ant.speed * moveDt, Math.abs(goalS - dishProj.s))
+            : ant.speed * moveDt;
+
+        const prevX = ant.x;
+        const prevY = ant.y;
+        const prevZ = ant.z ?? 0;
+        const targetFoodObj =
+          ant.carrying === CARRY.NONE && (ant.state === ANT_STATE.HARVEST || ant.state === ANT_STATE.NECROPHORESIS)
+            ? this._findNearestFoodNear(ant.targetX, ant.targetY, 3.5, false)
+            : null;
+        const zLim =
+          (ant.surfacePlane || 0) !== 0 || Math.abs(ant.targetZ || 0) > 3.5
+            ? 4.4
+            : isQueen
+            ? QUEEN_Z_LIMIT
+            : 3.55;
+        const avoid = computeObstacleAvoidanceZ(
+          ant,
+          Math.cos(dishSample.ang),
+          Math.sin(dishSample.ang),
+          solidObjects,
+          this.ants,
+          world,
+          targetFoodObj
+        );
+        let zDriftRate = 4.2;
+        if (ant.state === ANT_STATE.DRINK) {
+          ant.targetZ = clamp(prevZ, -2.6, 2.6);
+          zDriftRate = 3.2;
+        } else if (avoid && Math.abs(avoid.avoidZ) >= 2.8) {
+          ant.targetZ = clamp(avoid.avoidZ, -zLim, zLim);
+          zDriftRate = 5.5;
+        } else {
+          ant.targetZ = prevZ >= 0 ? 3.42 : -3.42;
+          zDriftRate = 4.2;
+        }
+        const tgtZ = clamp(ant.targetZ ?? prevZ, -zLim, zLim);
+        const nextZ = clamp(prevZ + clamp(tgtZ - prevZ, -zDriftRate * moveDt, zDriftRate * moveDt), -zLim, zLim);
+        const headPosture = ant.state === ANT_STATE.DRINK ? climbDir * 0.14 : ant.carrying !== CARRY.NONE ? -climbDir * 0.09 : 0;
+
+        let curX = prevX;
+        let curY = prevY;
+        let curZ = prevZ;
+        let curS = dishProj.s;
+        let remStep = rawStep;
+        let blocked = false;
+        let edgeZ = prevZ;
+
+        if (enteringDish) {
+          const edgeX = dir > 0 ? dishProf.minX : dishProf.maxX;
+          const distToEdge = Math.max(0, dir > 0 ? dishProf.minX - prevX : prevX - dishProf.maxX);
+          if (rawStep <= distToEdge) {
+            const linX = clamp(prevX + dir * rawStep, WORLD.WALL_MARGIN_MM, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM);
+            const linY = world.getSmoothWalkSurfaceYMM(linX) - clearance;
+            if (!isStepPoseBlocked(ant, prevX, prevY, prevZ, linX, linY, nextZ, solidObjects, this.ants, world, targetFoodObj)) {
+              curX = linX;
+              curY = linY;
+              curZ = nextZ;
+            } else if (
+              Math.abs(nextZ - prevZ) > 1e-4 &&
+              !isStepPoseBlocked(ant, prevX, prevY, prevZ, linX, linY, prevZ, solidObjects, this.ants, world, targetFoodObj)
+            ) {
+              curX = linX;
+              curY = linY;
+              curZ = prevZ;
+            } else {
+              blocked = true;
+            }
+            remStep = 0;
+          } else {
+            const edgeY = world.getSmoothWalkSurfaceYMM(edgeX) - clearance;
+            const edgeFrac = rawStep > 1e-6 ? distToEdge / rawStep : 0;
+            edgeZ = prevZ + (nextZ - prevZ) * edgeFrac;
+            if (!isStepPoseBlocked(ant, prevX, prevY, prevZ, edgeX, edgeY, edgeZ, solidObjects, this.ants, world, targetFoodObj)) {
+              curX = edgeX;
+              curY = edgeY;
+              curZ = edgeZ;
+              curS = dir > 0 ? 0 : dishProf.total;
+              remStep = rawStep - distToEdge;
+            } else if (
+              Math.abs(edgeZ - prevZ) > 1e-4 &&
+              !isStepPoseBlocked(ant, prevX, prevY, prevZ, edgeX, edgeY, prevZ, solidObjects, this.ants, world, targetFoodObj)
+            ) {
+              curX = edgeX;
+              curY = edgeY;
+              curZ = prevZ;
+              edgeZ = prevZ;
+              curS = dir > 0 ? 0 : dishProf.total;
+              remStep = rawStep - distToEdge;
+            } else {
+              blocked = true;
+              remStep = 0;
+            }
+          }
+        }
+
+        if (!blocked && remStep > 1e-6) {
+          const subSteps = Math.max(1, Math.ceil(remStep / 0.45));
+          const subDs = remStep / subSteps;
+          const subDt = moveDt / subSteps;
+          const dishMaxTurn = (isQueen ? 4.0 : 6.8) * subDt;
+          let allowSubZ = true;
+          for (let k = 1; k <= subSteps; k++) {
+            const candS = curS + climbDir * subDs;
+            let stepZ = allowSubZ ? edgeZ + ((nextZ - edgeZ) * k) / subSteps : curZ;
+            let candX;
+            let candY;
+            let candAng;
+            let candHeadAng;
+            let candGasterAng;
+            if ((candS < 0 && gx < dishProf.minX) || (candS > dishProf.total && gx > dishProf.maxX)) {
+              const extra = candS < 0 ? -candS : candS - dishProf.total;
+              candX = clamp(
+                candS < 0 ? dishProf.minX - extra : dishProf.maxX + extra,
+                WORLD.WALL_MARGIN_MM,
+                WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM
+              );
+              candY = world.getSmoothWalkSurfaceYMM(candX) - clearance;
+              candAng = climbDir > 0 ? 0 : Math.PI;
+              candHeadAng = candAng;
+              candGasterAng = candAng;
+            } else {
+              const nxt = sampleWaterDishProfile(dishProf, candS, climbDir);
+              const headSmp = sampleWaterDishProfile(dishProf, candS + climbDir * (isQueen ? 1.15 : 0.70), climbDir);
+              const gasterSmp = sampleWaterDishProfile(dishProf, candS - climbDir * (isQueen ? 1.35 : 0.80), climbDir);
+              if (k === 1 && !enteringDish && dishProj.dist > 0.02) {
+                candX = curX + (nxt.x - dishProj.x) + clamp(dishProj.x - curX, -0.25, 0.25);
+                candY = curY + (nxt.y - dishProj.y) + clamp(dishProj.y - curY, -0.25, 0.25);
+              } else {
+                candX = nxt.x;
+                candY = nxt.y;
+              }
+              if (world.isSolidMM(candX, candY)) {
+                if (!world.isSolidMM(nxt.x, nxt.y)) {
+                  candX = nxt.x;
+                  candY = nxt.y;
+                } else {
+                  const colIdx = clamp(world.mmToCellX(candX), 0, world.surfaceY.length - 1);
+                  candY = Math.min(candY, world.surfaceY[colIdx] - 0.15);
+                }
+              }
+              candAng = nxt.ang;
+              candHeadAng = headSmp.ang;
+              candGasterAng = gasterSmp.ang;
+            }
+
+            const savedA = ant.angle;
+            const savedH = ant.headAngle;
+            const savedG = ant.gasterAngle;
+            ant.angle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, candAng), -dishMaxTurn, dishMaxTurn));
+            const rawHead = wrapAngle(ant.headAngle + clamp(angleDiff(ant.headAngle, candHeadAng + headPosture), -dishMaxTurn * 1.3, dishMaxTurn * 1.3));
+            ant.headAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, rawHead), -0.55, 0.55));
+            const rawGaster = wrapAngle(ant.gasterAngle + clamp(angleDiff(ant.gasterAngle, candGasterAng), -dishMaxTurn * 1.2, dishMaxTurn * 1.2));
+            ant.gasterAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, rawGaster), -0.45, 0.45));
+
+            const neckX = candX + Math.cos(ant.angle) * (0.34 * s);
+            const neckY = candY + Math.sin(ant.angle) * (0.34 * s);
+            const headTipX = neckX + Math.cos(ant.headAngle) * (0.36 * s);
+            const headTipY = neckY + Math.sin(ant.headAngle) * (0.36 * s);
+            if (world.isSolidMM(headTipX, headTipY)) {
+              const flatA = climbDir > 0 ? 0 : Math.PI;
+              const preA = ant.angle;
+              const preG = ant.gasterAngle;
+              ant.angle = wrapAngle(preA + clamp(angleDiff(preA, flatA), -0.65, 0.65));
+              ant.headAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, flatA), -0.55, 0.55));
+              ant.gasterAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, preG), -0.45, 0.45));
+              if (isStepPoseBlocked(ant, curX, curY, curZ, candX, candY, stepZ, solidObjects, this.ants, world, targetFoodObj)) {
+                ant.angle = preA;
+                ant.headAngle = wrapAngle(preA + clamp(angleDiff(preA, flatA), -0.55, 0.55));
+                ant.gasterAngle = preG;
+              }
+            }
+
+            if (isStepPoseBlocked(ant, curX, curY, curZ, candX, candY, stepZ, solidObjects, this.ants, world, targetFoodObj)) {
+              if (
+                allowSubZ &&
+                Math.abs(stepZ - curZ) > 1e-4 &&
+                !isStepPoseBlocked(ant, curX, curY, curZ, candX, candY, curZ, solidObjects, this.ants, world, targetFoodObj)
+              ) {
+                allowSubZ = false;
+                stepZ = curZ;
+              } else {
+                ant.angle = savedA;
+                ant.headAngle = savedH;
+                ant.gasterAngle = savedG;
+                blocked = true;
+                break;
+              }
+            }
+            curS = candS;
+            curX = candX;
+            curY = candY;
+            curZ = stepZ;
+          }
+        }
+
+        ant.x = curX;
+        ant.y = curY;
+        ant.z = curZ;
+        if (blocked) {
+          ant.speed *= 0.25;
+          if (avoid) ant.targetZ = clamp(avoid.avoidZ, -zLim, zLim);
+        }
+        const movedDist = Math.hypot(ant.x - prevX, ant.y - prevY);
+        ant.speed = movedDist / Math.max(moveDt, 0.001);
+        ant.legPhase += movedDist * legRate;
+        if ((ant.state === ANT_STATE.RETURN_FOOD || ant.state === ANT_STATE.PATROL) && moveDt >= 0.05) {
+          world.depositPheromone('home', ant.x, ant.y, 0.015);
+        }
+        return;
+      }
+
+      const slopeCos = Math.max(0.45, Math.abs(Math.cos(probeBodySlope)));
+      const slopeFactor = 1 - 0.28 * Math.abs(Math.sin(probeBodySlope));
+      const turnSlow = Math.max(0.35, 1 - Math.abs(turn) * 0.45);
+      const targetSpeed = maxSpeed * turnSlow * slopeFactor;
+      ant.speed = clamp(targetSpeed, ant.speed - decel * moveDt, ant.speed + accel * moveDt);
+      const step = Math.min(horizDist, ant.speed * moveDt * slopeCos);
+      const nextX = clamp(ant.x + dir * step, WORLD.WALL_MARGIN_MM, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM);
+      const frontX = clamp(nextX + dir * (0.52 * s), 2, WORLD.WIDTH_MM - 2);
+      const rearX = clamp(nextX - dir * (0.62 * s), 2, WORLD.WIDTH_MM - 2);
+      const antRadZ = getAntBodyRadiusZ(ant);
+      const activeZ = ant.z ?? 0;
+      const targetFoodObj =
+        ant.carrying === CARRY.NONE && (ant.state === ANT_STATE.HARVEST || ant.state === ANT_STATE.NECROPHORESIS)
+          ? this._findNearestFoodNear(ant.targetX, ant.targetY, 3.5, false)
+          : null;
+      const avoid = computeObstacleAvoidanceZ(ant, dir, 0, solidObjects, this.ants, world, targetFoodObj);
+      const surfMid = getClimbableSurfaceYAt(nextX, activeZ, world.getSmoothWalkSurfaceYMM(nextX), solidObjects, ant.id, antRadZ);
+      const surfFront = getClimbableSurfaceYAt(frontX, activeZ, world.getSmoothWalkSurfaceYMM(frontX), solidObjects, ant.id, antRadZ);
+      const surfRear = getClimbableSurfaceYAt(rearX, activeZ, world.getSmoothWalkSurfaceYMM(rearX), solidObjects, ant.id, antRadZ);
+
+      // Bounded slope clearance with asymmetric vertical glide (lift promptly uphill, gentle downhill)
+      const effClearance = clearance / Math.max(0.74, Math.abs(Math.cos(probeBodySlope)));
+      const groundRef = Math.max(surfMid - 0.25, Math.min(surfMid, (surfFront + surfRear) * 0.5));
+      const targetY = groundRef - effClearance;
+      let nextY = ant.y + clamp(targetY - ant.y, -6.2 * moveDt, 5.5 * moveDt);
+      if (world.isSolidMM(nextX, nextY)) {
+        const colIdx = clamp(world.mmToCellX(nextX), 0, world.surfaceY.length - 1);
+        nextY = Math.min(nextY, world.surfaceY[colIdx] - 0.15);
+      }
+      const headSlope = Math.atan2(surfFront - surfMid, (frontX - nextX) || dir * 0.01);
+      const gasterSlope = Math.atan2(surfMid - surfRear, (nextX - rearX) || dir * 0.01);
+
+      let headPosture = 0;
+      if (ant.state === ANT_STATE.EXCAVATE_DIG || ant.state === ANT_STATE.HARVEST || ant.state === ANT_STATE.DRINK || ant.state === ANT_STATE.TROPHALLAXIS) {
+        headPosture = dir * 0.14;
+      } else if (ant.carrying !== CARRY.NONE) {
+        headPosture = -dir * 0.09;
+      }
+
+      const prevX = ant.x;
+      const prevY = ant.y;
+      const prevZ = ant.z ?? 0;
+      // Gently wander across cavity depth; walk along front/back glass rims over the water dish
+      const onDishSpan = world.waterDish && Math.abs(nextX - world.waterDish.x) <= world.waterDish.widthMM * 0.54;
+      const nearEntrance = Math.abs(nextX - world.entranceX) < 6;
+      const zLim =
+        (ant.surfacePlane || 0) !== 0 || Math.abs(ant.targetZ || 0) > 3.5
+          ? 4.4
+          : isQueen
+          ? QUEEN_Z_LIMIT
+          : onDishSpan
+          ? 3.55
+          : 3.4;
+      let zDriftRate = 2.6;
+      if (onDishSpan) {
+        if (ant.state === ANT_STATE.DRINK) {
+          ant.targetZ = clamp(prevZ, -2.6, 2.6);
+        } else {
+          ant.targetZ = prevZ >= 0 ? 3.5 : -3.5;
+        }
+      } else if (avoid) {
+        ant.targetZ = clamp(avoid.avoidZ, -zLim, zLim);
+        zDriftRate = 6.2 * avoid.urgency;
+      } else if (
+        (ant.state === ANT_STATE.HARVEST || (ant.state === ANT_STATE.NECROPHORESIS && ant.carrying === CARRY.NONE)) &&
+        Number.isFinite(ant._approachFoodZ)
+      ) {
+        ant.targetZ = clamp(ant._approachFoodZ, -3.2, 3.2);
+      } else if (ant.state === ANT_STATE.RETURN_FOOD && Number.isFinite(ant._approachDepositZ)) {
+        ant.targetZ = clamp(ant._approachDepositZ, -2.8, 2.8);
+      } else if (nearEntrance) {
+        ant._approachFoodZ = null;
+        ant.targetZ = clamp((ant.targetZ ?? 0) * 0.85, -1.2, 1.2);
+      } else {
+        if (ant.state !== ANT_STATE.HARVEST && ant.state !== ANT_STATE.NECROPHORESIS) ant._approachFoodZ = null;
+        if (ant.state !== ANT_STATE.RETURN_FOOD) ant._approachDepositZ = null;
+        if (rng.chance(0.03)) {
+          ant.targetZ = isQueen ? clamp(rng.range(1.6, 2.8), -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT) : clamp(rng.range(-3.0, 3.0), -3.2, 3.2);
+        }
+      }
+      const tgtZ = clamp(ant.targetZ ?? prevZ, -zLim, zLim);
+      const nextZ = clamp(prevZ + clamp(tgtZ - prevZ, -zDriftRate * moveDt, zDriftRate * moveDt), -zLim, zLim);
+      const clamped = clampStepAgainstObstacles(
+        ant,
+        prevX,
+        prevY,
+        prevZ,
+        nextX,
+        nextY,
+        nextZ,
+        solidObjects,
+        this.ants,
+        world,
+        targetFoodObj
+      );
+      ant.x = clamped.x;
+      ant.y = clamped.y;
+      ant.z = clamped.z;
+      if (clamped.blocked) {
+        ant.speed *= 0.25;
+        if (avoid) ant.targetZ = clamp(avoid.avoidZ, -zLim, zLim);
+      }
+      ant.angle = wrapAngle(ant.angle + clamp(turn, -maxTurn, maxTurn));
+      // facingLeft is governed cleanly by isReversal -> _startPivotTurn; never snap mid-exit.
+      const prevHead = ant.headAngle ?? ant.angle;
+      const prevGaster = ant.gasterAngle ?? ant.angle;
+      ant.headAngle = wrapAngle(prevHead + clamp(angleDiff(prevHead, headSlope + headPosture), -maxTurn * 1.4, maxTurn * 1.4));
+      ant.gasterAngle = wrapAngle(prevGaster + clamp(angleDiff(prevGaster, gasterSlope), -maxTurn * 0.9, maxTurn * 0.9));
+      const movedDist = Math.hypot(ant.x - prevX, ant.y - prevY);
+      ant.speed = movedDist / Math.max(moveDt, 0.001);
+      ant.legPhase += movedDist * legRate;
+      if ((ant.state === ANT_STATE.RETURN_FOOD || ant.state === ANT_STATE.PATROL) && moveDt >= 0.05) {
+        world.depositPheromone('home', ant.x, ant.y, 0.015);
+      }
+    } else {
+      // Underground 360° smooth steering with floor/wall hugging, two-way lane passing & fine feelers
+      let steerTargetX = gx;
+      let steerTargetY = gy;
+      const gLen = Math.hypot(gx - ant.x, gy - ant.y) || 1;
+      const dirX = (gx - ant.x) / gLen;
+      const dirY = (gy - ant.y) / gLen;
+      const perpX = -dirY;
+      const perpY = dirX;
+      let needsYield = false;
+      let yieldPriorityBackoff = false;
+      let yieldOtherOnBackGlass = false;
+      let passTargetZ = null;
+      for (const other of this.ants) {
+        if (other.id === ant.id || other.state === ANT_STATE.DEAD) continue;
+        const dxO = other.x - ant.x;
+        const dyO = other.y - ant.y;
+        if (dxO * dxO + dyO * dyO > 6.5 * 6.5) continue;
+        const lateralDist = Math.abs(dxO * perpX + dyO * perpY);
+        const forwardDist = dxO * dirX + dyO * dirY;
+        if (lateralDist > 2.6 || forwardDist < -1.5) continue;
+        const oDirX = Math.cos(other.angle);
+        const oDirY = Math.sin(other.angle);
+        const oncoming = dirX * oDirX + dirY * oDirY < -0.25;
+        const slowOrQueen = other.speed < 0.5 || other.caste === CASTE.QUEEN;
+        if (oncoming || slowOrQueen) {
+          needsYield = true;
+          const oz = other.z ?? 0;
+          if (Math.abs(oz) > 0.6) {
+            passTargetZ = -Math.sign(oz) * 3.1;
+          } else if (ant.carrying === CARRY.SOIL || ant.carrying === CARRY.CORPSE) {
+            passTargetZ = -3.1;
+          } else if (other.carrying === CARRY.SOIL || other.carrying === CARRY.CORPSE) {
+            passTargetZ = 3.1;
+          } else {
+            passTargetZ = ant.id > other.id ? 3.1 : -3.1;
+          }
+          if (
+            oncoming &&
+            dxO * dxO + dyO * dyO < 3.2 * 3.2 &&
+            ant.caste !== CASTE.QUEEN &&
+            ant.carrying === CARRY.NONE &&
+            (other.caste === CASTE.QUEEN || other.carrying !== CARRY.NONE)
+          ) {
+            yieldPriorityBackoff = true;
+            yieldOtherOnBackGlass =
+              other.surfacePlane === 1 ||
+              oz < -2.5 ||
+              other.carrying === CARRY.SOIL ||
+              other.carrying === CARRY.CORPSE;
+          }
+          break;
+        }
+      }
+      const zLim =
+        (ant.surfacePlane || 0) !== 0 || Math.abs(ant.targetZ || 0) > 3.5
+          ? 4.4
+          : isQueen
+          ? QUEEN_Z_LIMIT
+          : 3.8;
+      const ugTargetFoodObj =
+        ant.carrying === CARRY.NONE && (ant.state === ANT_STATE.HARVEST || ant.state === ANT_STATE.NECROPHORESIS)
+          ? this._findNearestFoodNear(ant.targetX, ant.targetY, 3.5, false)
+          : null;
+      const ugAvoid = computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, this.ants, world, ugTargetFoodObj);
+      let ugZDriftRate = 3.2;
+      if (passTargetZ !== null) {
+        const yieldZ = yieldOtherOnBackGlass && passTargetZ > 0 ? 3.6 : -3.6;
+        ant.targetZ = clamp(yieldPriorityBackoff ? yieldZ : passTargetZ, -zLim, zLim);
+        ugZDriftRate = 5.8;
+      } else if (ugAvoid) {
+        ant.targetZ = clamp(ugAvoid.avoidZ, -zLim, zLim);
+        ugZDriftRate = 5.8 * ugAvoid.urgency;
+      } else if (
+        (ant.state === ANT_STATE.HARVEST || (ant.state === ANT_STATE.NECROPHORESIS && ant.carrying === CARRY.NONE)) &&
+        Number.isFinite(ant._approachFoodZ)
+      ) {
+        ant.targetZ = clamp(ant._approachFoodZ, -zLim, zLim);
+      } else if (ant.state === ANT_STATE.RETURN_FOOD && Number.isFinite(ant._approachDepositZ)) {
+        ant.targetZ = clamp(ant._approachDepositZ, -zLim, zLim);
+      } else if (isQueen) {
+        ant.targetZ = QUEEN_FORWARD_Z;
+      } else if (ant.state === ANT_STATE.REST) {
+        ant._approachFoodZ = null;
+        ant._approachDepositZ = null;
+        ant.targetZ = clamp(((ant.id * 17) % 13 - 6) * 0.5, -3.2, 3.2);
+      } else {
+        if (ant.state !== ANT_STATE.HARVEST && ant.state !== ANT_STATE.NECROPHORESIS) ant._approachFoodZ = null;
+        if (ant.state !== ANT_STATE.RETURN_FOOD) ant._approachDepositZ = null;
+        if (rng.chance(0.02)) {
+          ant.targetZ = rng.range(-3.0, 3.0);
+        }
+      }
+      if (needsYield) {
+        const off = 0.85;
+        const clearDist = 2.2;
+        const plusOpen =
+          !world.isSolidMM(ant.x + perpX * clearDist, ant.y + perpY * clearDist) &&
+          !world.isSolidMM(gx + perpX * clearDist, gy + perpY * clearDist);
+        const minusOpen =
+          !world.isSolidMM(ant.x - perpX * clearDist, ant.y - perpY * clearDist) &&
+          !world.isSolidMM(gx - perpX * clearDist, gy - perpY * clearDist);
+        if (plusOpen && (!minusOpen || ant.id % 2 === 0)) {
+          steerTargetX = gx + perpX * off;
+          steerTargetY = gy + perpY * off;
+        } else if (minusOpen) {
+          steerTargetX = gx - perpX * off;
+          steerTargetY = gy - perpY * off;
+        } else if (yieldPriorityBackoff) {
+          ant.targetZ = yieldOtherOnBackGlass && passTargetZ > 0 ? 3.6 : -3.6;
+          maxSpeed *= 0.45;
+        }
+      }
+
+      const baseDesired = Math.atan2(steerTargetY - ant.y, steerTargetX - ant.x);
+      const reachingDigFace =
+        ant.state === ANT_STATE.EXCAVATE_SEEK &&
+        ant.digTargetX !== null &&
+        dist(ant.x, ant.y, ant.digTargetX, ant.digTargetY) < 6.0;
+
+      let floorStandY = null;
+      let verticalWallTargetX = null;
+      if (!reachingDigFace) {
+        if (Math.abs(Math.sin(baseDesired)) < 0.55) {
+          // Horizontal / sloped tunnel & chamber floor-hugging
+          const climbingToGoal = steerTargetY < ant.y - 0.55 || (usingDetour && gy < ant.y - 0.35);
+          const floorY = world.findFloorYMM(ant.x, ant.y, 7.5);
+          if (floorY !== null) {
+            const hDir = steerTargetX >= ant.x ? 1 : -1;
+            const fx = clamp(ant.x + hDir * (0.52 * s), 2, WORLD.WIDTH_MM - 2);
+            const rx = clamp(ant.x - hDir * (0.52 * s), 2, WORLD.WIDTH_MM - 2);
+            const fFront = world.findFloorYMM(fx, ant.y, 7.5);
+            const fRear = world.findFloorYMM(rx, ant.y, 7.5);
+            const validF = fFront !== null && Math.abs(fFront - floorY) <= 3.5 ? fFront : floorY;
+            const validR = fRear !== null && Math.abs(fRear - floorY) <= 3.5 ? fRear : floorY;
+            const floorSlope = Math.atan2(validF - validR, fx - rx || hDir * 0.01);
+            const effClearance = clearance / Math.max(0.58, Math.abs(Math.cos(floorSlope)));
+            const groundRef = Math.max(floorY - 0.35, Math.min(floorY, (validF + validR) * 0.5));
+            const ceilY = world.findCeilingYMM(ant.x, ant.y, 7.5);
+            const climbGround = getClimbableSurfaceYAt(
+              ant.x,
+              ant.z ?? 0,
+              groundRef,
+              solidObjects,
+              ant.id,
+              getAntBodyRadiusZ(ant)
+            );
+            const effectiveGround =
+              climbGround < groundRef && (ceilY === null || climbGround - effClearance >= ceilY + clearance)
+                ? climbGround
+                : groundRef;
+            let standY = effectiveGround - effClearance;
+            if (ceilY !== null && standY < ceilY + clearance) {
+              standY = Math.max(ceilY + 0.5, (ceilY + effectiveGround) * 0.5);
+            }
+            const aheadFloorBlocked =
+              world.isSolidMM(ant.x + hDir * (0.45 * s), standY) ||
+              world.isSolidMM(ant.x + hDir * (0.78 * s), standY) ||
+              world.isSolidMM(ant.x + hDir * (0.78 * s), standY + 0.35);
+            if (
+              !climbingToGoal &&
+              !aheadFloorBlocked &&
+              !world.isSolidMM(ant.x, standY) &&
+              Math.abs(standY - gy) < 4.5
+            ) {
+              floorStandY = standY;
+              steerTargetY = steerTargetY * 0.5 + standY * 0.5;
+            }
+          }
+        } else if (
+          Math.abs(Math.sin(baseDesired)) >= 0.82 &&
+          !needsYield &&
+          ant.y >= natEntY + 3.5 &&
+          !(usingDetour && Math.abs(gx - ant.x) > 1.2)
+        ) {
+          // Vertical / steep shaft wall-hugging (aligned with current facingLeft)
+          const movingUp = Math.sin(baseDesired) < 0;
+          const prefSide = movingUp ? (ant.facingLeft ? -1 : 1) : ant.facingLeft ? 1 : -1;
+          let side = prefSide;
+          let wallX = world.findSideWallXMM(ant.x, ant.y, side, 5.5);
+          if (wallX === null && (ant.facingFlipCooldown || 0) <= 0 && Math.abs(Math.cos(ant.angle)) < 0.35) {
+            const oppWall = world.findSideWallXMM(ant.x, ant.y, -prefSide, 4.5);
+            if (oppWall !== null) {
+              side = -prefSide;
+              wallX = oppWall;
+              setFacing(side < 0 ? movingUp : !movingUp);
+            }
+          }
+          if (wallX !== null) {
+            const nearAheadY = clamp(ant.y + (movingUp ? -1.1 : 1.1), 2, WORLD.HEIGHT_MM - 2);
+            const aheadY = clamp(ant.y + (movingUp ? -2.4 : 2.4), 2, WORLD.HEIGHT_MM - 2);
+            const behindY = clamp(ant.y + (movingUp ? 1.6 : -1.6), 2, WORLD.HEIGHT_MM - 2);
+            const wallNearAhead = world.findSideWallXMM(ant.x, nearAheadY, side, 5.5);
+            const wallAhead = world.findSideWallXMM(ant.x, aheadY, side, 5.5);
+            const wallBehind = world.findSideWallXMM(ant.x, behindY, side, 5.5);
+            let wallRef = wallX;
+            if (wallNearAhead !== null && Math.abs(wallNearAhead - wallX) <= 2.5) {
+              wallRef = side < 0 ? Math.max(wallRef, wallNearAhead) : Math.min(wallRef, wallNearAhead);
+            }
+            if (wallAhead !== null && Math.abs(wallAhead - wallX) <= 2.5) {
+              wallRef = side < 0 ? Math.max(wallRef, wallAhead) : Math.min(wallRef, wallAhead);
+            }
+            if (wallBehind !== null && Math.abs(wallBehind - wallX) <= 2.5) {
+              wallRef = side < 0 ? Math.max(wallRef, wallBehind) : Math.min(wallRef, wallBehind);
+            }
+            const wallStandOff = Math.max(clearance + 0.25, isQueen ? 0.92 : 0.82);
+            const targetWallX = clamp(wallRef - side * wallStandOff, 3, WORLD.WIDTH_MM - 3);
+            verticalWallTargetX = targetWallX;
+            const maxWallBias = Math.min(0.6, Math.abs(steerTargetY - ant.y) * 0.14);
+            steerTargetX = ant.x + clamp(targetWallX - ant.x, -maxWallBias, maxWallBias);
+          }
+        }
+      }
+
+      // Ground ants crossing wide open cavities onto the recessed back soil wall
+      if (
+        floorStandY === null &&
+        passTargetZ === null &&
+        world.findSideWallXMM(ant.x, ant.y, -1, 2.5) === null &&
+        world.findSideWallXMM(ant.x, ant.y, 1, 2.5) === null
+      ) {
+        ant.targetZ = isQueen ? 1.2 : -3.4;
+      }
+      {
+        const curZ = ant.z ?? 0;
+        const tgtZ = clamp(ant.targetZ ?? curZ, -zLim, zLim);
+        ant.z = clamp(curZ + clamp(tgtZ - curZ, -ugZDriftRate * moveDt, ugZDriftRate * moveDt), -zLim, zLim);
+      }
+
+      const desired = Math.atan2(steerTargetY - ant.y, steerTargetX - ant.x);
+      let steer = desired;
+
+      // Test multi-point fine feeler rays against solid soil (prefer steering UP over floor obstacles)
+      const rayLen = isQueen ? 3.3 : 2.5;
+      const isRayBlocked = (testA) => {
+        const ca = Math.cos(testA);
+        const sa = Math.sin(testA);
+        return (
+          world.isSolidMM(ant.x + ca * rayLen * 0.45, ant.y + sa * rayLen * 0.45) ||
+          world.isSolidMM(ant.x + ca * rayLen * 0.72, ant.y + sa * rayLen * 0.72) ||
+          world.isSolidMM(ant.x + ca * rayLen, ant.y + sa * rayLen)
+        );
+      };
+      const prefSign =
+        Math.abs(Math.cos(desired)) > 0.25 && steerTargetY <= ant.y + 0.35
+          ? Math.cos(desired) >= 0
+            ? -1
+            : 1
+          : angleDiff(desired, ant.angle) >= 0
+          ? 1
+          : -1;
+      const rayOffsets = [];
+      for (const m of [0.20, 0.42, 0.72, 1.05, 1.38]) {
+        rayOffsets.push(m * prefSign, -m * prefSign);
+      }
+      const blockedAhead = isRayBlocked(desired);
+      if (blockedAhead) {
+        let foundOpen = false;
+        for (const off of rayOffsets) {
+          const testA = desired + off;
+          if (!isRayBlocked(testA)) {
+            steer = testA;
+            foundOpen = true;
+            break;
+          }
+        }
+        if (!foundOpen) {
+          steer = ant.angle;
+        }
+      }
+
+      // Realistic 3-segment lead/lag spine articulation with bounded turn rates
+      const turnNeeded = angleDiff(ant.angle, steer);
+
+      // In narrow vertical tunnels and underground reversals, perform brake -> continuous 3D curved U-turn -> accelerate
+      // instead of instant reversal or rotating rigidly sideways into both shaft walls.
+      const horizFlipNeeded =
+        Math.abs(Math.sin(baseDesired)) < 0.65 &&
+        Math.abs(Math.cos(steer)) > 0.35 &&
+        (Math.cos(steer) < 0) !== ant.facingLeft;
+      if ((Math.abs(turnNeeded) > 1.75 || horizFlipNeeded) && (ant._uTurnCooldown || 0) <= 0) {
+        const revA = wrapAngle(steer);
+        const revAheadOpen = !world.isSolidMM(ant.x + Math.cos(revA) * 2.4, ant.y + Math.sin(revA) * 2.4);
+        const revPts = this.getAntSegmentPoints(ant, revA, revA, revA);
+        const fitsBody =
+          !world.isSolidMM(ant.x, ant.y) &&
+          ((revAheadOpen && !world.isSolidMM(revPts.headX, revPts.headY) && !world.isSolidMM(revPts.gasterX, revPts.gasterY)) ||
+            Math.abs(turnNeeded) > 2.1);
+        if (fitsBody) {
+          if (ant.speed > 0.7) {
+            ant.speed = Math.max(0, ant.speed - decel * moveDt);
+            const brakeStep = ant.speed * moveDt;
+            const bx = ant.x + Math.cos(ant.angle) * brakeStep;
+            const by = ant.y + Math.sin(ant.angle) * brakeStep;
+            if (!world.isSolidMM(bx, by)) {
+              ant.x = clamp(bx, 3, WORLD.WIDTH_MM - 3);
+              ant.y = clamp(by, 4, WORLD.HEIGHT_MM - 4);
+              ant.legPhase += brakeStep * legRate;
+            }
+            this._stepLoopDetector(ant, moveDt, world, rng, dGoal);
+            return;
+          }
+          if (this._startPivotTurn(ant, revA, world, rng)) {
+            this._stepLoopDetector(ant, moveDt, world, rng, dGoal);
+            return;
+          }
+        }
+      }
+
+      const prevHead = ant.headAngle ?? ant.angle;
+      const prevGaster = ant.gasterAngle ?? ant.angle;
+      ant.headAngle = wrapAngle(prevHead + clamp(angleDiff(prevHead, steer), -maxTurn * 1.4, maxTurn * 1.4));
+      ant.angle = wrapAngle(ant.angle + clamp(turnNeeded, -maxTurn, maxTurn));
+      if (Math.abs(Math.sin(baseDesired)) < 0.65) {
+        const wantLeft = Math.cos(ant.angle) < -0.32 ? true : Math.cos(ant.angle) > 0.32 ? false : ant.facingLeft;
+        if (wantLeft !== ant.facingLeft && (ant._uTurnCooldown || 0) <= 0) {
+          if (ant.speed > 0.7) {
+            ant.speed = Math.max(0, ant.speed - decel * moveDt);
+            this._stepLoopDetector(ant, moveDt, world, rng, dGoal);
+            return;
+          }
+          if (this._startPivotTurn(ant, ant.angle, world, rng, { toFacingLeft: wantLeft })) {
+            this._stepLoopDetector(ant, moveDt, world, rng, dGoal);
+            return;
+          }
+        }
+      }
+      ant.gasterAngle = wrapAngle(prevGaster + clamp(angleDiff(prevGaster, ant.angle), -maxTurn * 0.8, maxTurn * 0.8));
+
+      // Slow down gracefully while cresting the entrance lip / tight bends and climbing vertical walls
+      const turnSlowdown = Math.max(0.32, 1 - Math.abs(turnNeeded) * 0.55);
+      const climbFactor = 1 - 0.45 * Math.abs(Math.sin(ant.angle));
+      const targetSpeed = maxSpeed * turnSlowdown * climbFactor;
+      ant.speed = clamp(targetSpeed, ant.speed - decel * moveDt, ant.speed + accel * moveDt);
+      const step = Math.min(dGoal, ant.speed * moveDt);
+      let nx = ant.x + Math.cos(ant.angle) * step;
+      let ny = ant.y + Math.sin(ant.angle) * step;
+      if (floorStandY !== null && !(floorStandY > ant.y && steerTargetY < ant.y - 0.25)) {
+        const glideY = ny + clamp(floorStandY - ny, -2.8 * moveDt, 2.8 * moveDt);
+        if (!world.isSolidMM(nx, glideY)) ny = glideY;
+      } else if (verticalWallTargetX !== null) {
+        const glideX = nx + clamp(verticalWallTargetX - nx, -2.4 * moveDt, 2.4 * moveDt);
+        if (!world.isSolidMM(glideX, ny)) nx = glideX;
+      }
+
+      if (!world.isSolidMM(nx, ny)) {
+        const clamped = clampStepAgainstObstacles(
+          ant,
+          ant.x,
+          ant.y,
+          ant.z ?? 0,
+          nx,
+          ny,
+          ant.z ?? 0,
+          solidObjects,
+          this.ants,
+          world,
+          ugTargetFoodObj
+        );
+        const moved = Math.hypot(clamped.x - ant.x, clamped.y - ant.y);
+        ant.x = clamped.x;
+        ant.y = clamped.y;
+        ant.z = clamped.z;
+        ant.speed = moved / Math.max(moveDt, 0.001);
+        ant.legPhase += moved * legRate;
+      } else {
+        // Wall slide along X or Y independently without sudden random spins
+        const prevX = ant.x;
+        const prevY = ant.y;
+        if (!world.isSolidMM(nx, ant.y)) {
+          ant.x = nx;
+          ant.speed = Math.abs(nx - prevX) / Math.max(moveDt, 0.001);
+        } else if (!world.isSolidMM(ant.x, ny)) {
+          ant.y = ny;
+          ant.speed = Math.abs(ny - prevY) / Math.max(moveDt, 0.001);
+        } else {
+          ant.angle = wrapAngle(ant.angle + rng.range(-0.32, 0.32));
+          ant.speed = 0;
+        }
+        ant.legPhase += step * (legRate * 0.5);
+      }
+
+      // Clamp to glass enclosure bounds
+      ant.x = clamp(ant.x, 3, WORLD.WIDTH_MM - 3);
+      ant.y = clamp(ant.y, 4, WORLD.HEIGHT_MM - 4);
+    }
+
+    // Multi-scale stuck watchdog & spatial oscillation / turn-thrash loop resolver
+    this._stepLoopDetector(ant, moveDt, world, rng, dGoal);
+  }
+
+  _nudgeToOpenCenter(ant, world) {
+    if (ant.y <= world.getSurfaceYMM(ant.x) + 1.5) return;
+    let bestX = ant.x;
+    let bestY = ant.y;
+    let bestScore = -1;
+    const scorePoint = (px, py) => {
+      if (world.isSolidMM(px, py)) return -1;
+      let open = 0;
+      for (let k = 0; k < 8; k++) {
+        const a = (k / 8) * Math.PI * 2;
+        if (!world.isSolidMM(px + Math.cos(a) * 1.1, py + Math.sin(a) * 1.1)) open++;
+      }
+      return open;
+    };
+    bestScore = scorePoint(ant.x, ant.y);
+    for (const r of [0.45, 0.85]) {
+      for (let k = 0; k < 8; k++) {
+        const a = (k / 8) * Math.PI * 2;
+        const tx = clamp(ant.x + Math.cos(a) * r, 3, WORLD.WIDTH_MM - 3);
+        const ty = clamp(ant.y + Math.sin(a) * r, 4, WORLD.HEIGHT_MM - 4);
+        const sc = scorePoint(tx, ty);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestX = tx;
+          bestY = ty;
+        }
+      }
+    }
+    ant.x = bestX;
+    ant.y = bestY;
+  }
+
+  _findEscapeNode(ant, world) {
+    const valid = (world.shaftNodes || []).filter((n) => n.id === 'surface_entry' || !world.isSolidMM(n.x, n.y));
+    if (valid.length === 0) return null;
+    const nearest = world.findNearestAirConnectedNode(ant.x, ant.y, valid);
+    if (nearest && dist(ant.x, ant.y, nearest.node.x, nearest.node.y) > 4.0) {
+      return nearest.node;
+    }
+    // Prefer an open chamber floor node away from current pinch
+    for (const ch of world.chambers || []) {
+      const fx = ch.x;
+      const fy = world.getChamberFloorYMM(ch, fx) - (ant.caste === CASTE.QUEEN ? QUEEN_FOOT_MM : WORKER_FOOT_MM);
+      if (!world.isSolidMM(fx, fy) && dist(ant.x, ant.y, fx, fy) > 6.0) {
+        return { x: fx, y: fy };
+      }
+    }
+    return nearest ? nearest.node : null;
+  }
+
+  _stepLoopDetector(ant, moveDt, world, rng, dGoal) {
+    if (
+      ant.state === ANT_STATE.DEAD ||
+      ant.state === ANT_STATE.TROPHALLAXIS ||
+      ant.state === ANT_STATE.EXCAVATE_DIG ||
+      (ant.pauseTimer || 0) > 0
+    ) {
+      return;
+    }
+    const isQueen = ant.caste === CASTE.QUEEN;
+    ant._loopClock = (ant._loopClock || 0) + moveDt;
+
+    if (dGoal < (isQueen ? 3.5 : 2.5)) {
+      ant._loopStage = 0;
+      ant._stuckCount = 0;
+      ant._escapeAttempted = false;
+      ant._progressTimer = 0;
+      ant._progressX = ant.x;
+      ant._progressY = ant.y;
+      ant._loopSamples = [];
+      ant._loopSampleAccum = 0;
+      return;
+    }
+
+    // 1. Short-term progress watchdog (scaled for slower queen & resting movement)
+    if (ant._progressX === undefined || ant._progressY === undefined) {
+      ant._progressX = ant.x;
+      ant._progressY = ant.y;
+      ant._progressTimer = 0;
+    }
+    let trigger = false;
+    if (dist(ant.x, ant.y, ant._progressX, ant._progressY) >= 2.5) {
+      ant._progressX = ant.x;
+      ant._progressY = ant.y;
+      ant._progressTimer = 0;
+    } else {
+      ant._progressTimer = (ant._progressTimer || 0) + moveDt;
+      const stallSec = ant._pathUnreachable
+        ? isQueen
+          ? 3.0
+          : 1.8
+        : isQueen
+        ? 6.5
+        : ant.state === ANT_STATE.REST
+        ? 5.0
+        : 3.5;
+      if (ant._progressTimer >= stallSec) {
+        trigger = true;
+      }
+    }
+
+    // 2. Medium-term spatial oscillation & turn-thrash detector (1.0 s sampling window)
+    ant._loopSampleAccum = (ant._loopSampleAccum || 0) + moveDt;
+    if (ant._loopSampleAccum >= 1.0) {
+      ant._loopSampleAccum = 0;
+      if (!Array.isArray(ant._loopSamples)) ant._loopSamples = [];
+      ant._loopSamples.push({ x: ant.x, y: ant.y });
+      if (ant._loopSamples.length > 12) ant._loopSamples.shift();
+
+      const samples = ant._loopSamples;
+      const nowC = ant._loopClock;
+      const recentTurns = (ant._loopTurnTimes || []).filter((t) => nowC - t <= 12);
+      ant._loopTurnTimes = recentTurns;
+
+      if (samples.length >= 6) {
+        const netDisp = dist(samples[0].x, samples[0].y, samples[samples.length - 1].x, samples[samples.length - 1].y);
+        let pathLen = 0;
+        for (let i = 1; i < samples.length; i++) {
+          pathLen += dist(samples[i - 1].x, samples[i - 1].y, samples[i].x, samples[i].y);
+        }
+        if (netDisp >= 8.0) {
+          ant._loopStage = 0;
+          ant._stuckCount = 0;
+          ant._escapeAttempted = false;
+        }
+        const isSpatialLoop = samples.length >= 9 && pathLen >= 11.0 && netDisp < 4.8;
+        const isTurnThrash = recentTurns.length >= 4 && netDisp < 6.0;
+        const isFreezeStall = samples.length >= 6 && netDisp < 1.8;
+        if (isSpatialLoop || isTurnThrash || isFreezeStall) {
+          trigger = true;
+        }
+      }
+    }
+
+    if (trigger) {
+      this._resolveMovementLoop(ant, world, rng);
+    }
+  }
+
+  _resolveMovementLoop(ant, world, rng) {
+    ant._loopSamples = [];
+    ant._loopSampleAccum = 0;
+    ant._progressTimer = 0;
+    ant._progressX = ant.x;
+    ant._progressY = ant.y;
+    ant._loopStage = (ant._loopStage || 0) + 1;
+    ant._stuckCount = ant._loopStage;
+    this._nudgeToNearestAir(ant, world);
+
+    const isQueen = ant.caste === CASTE.QUEEN;
+    const isUnderground = ant.y > world.getSurfaceYMM(ant.x) + 1.5;
+
+    // Stage 1: center-line nudge & clearance-weighted A* replan
+    if (ant._loopStage === 1) {
+      if (isUnderground) this._nudgeToOpenCenter(ant, world);
+      this._setDestination(ant, ant.targetX, ant.targetY, world, true);
+      if (ant.turnProgress < 0) {
+        ant.angle = wrapAngle(ant.angle + rng.range(-0.35, 0.35));
+      }
+      return;
+    }
+
+    // Stage 2: rate-limited graph repair + alternate valid target / escape node
+    if (ant._loopStage === 2) {
+      if (this._simClockSec - (this._lastNavRepairSimSec ?? -100) >= 10) {
+        this._lastNavRepairSimSec = this._simClockSec;
+        world.repairNavigationNodes();
+      }
+      if (isUnderground) this._nudgeToOpenCenter(ant, world);
+
+      if (ant.state === ANT_STATE.RETURN_FOOD && world.chambers.length > 1) {
+        const altCh = world.chambers.find((c) => dist(c.x, c.y, ant.targetX, ant.targetY) > c.rx + 4);
+        if (altCh) {
+          this._setDestination(
+            ant,
+            altCh.x,
+            world.getChamberFloorYMM(altCh, altCh.x) - WORKER_FOOT_MM,
+            world,
+            true
+          );
+          return;
+        }
+      } else if (ant.state === ANT_STATE.CARRY_SPOIL) {
+        const oppSide = ant.targetX >= world.entranceX ? -1 : 1;
+        let dumpX = clamp(world.entranceX + oppSide * rng.range(11, 28), 14, WORLD.WIDTH_MM - 14);
+        dumpX = this._keepClearOfWaterDishX(dumpX, world, 2.4);
+        this._setDestination(ant, dumpX, world.getSurfaceYMM(dumpX) - 0.8, world, true);
+        return;
+      } else if (ant.state === ANT_STATE.EXCAVATE_SEEK && this.digTips.length > 1) {
+        const oldTip = ant.digBranchId;
+        ant._avoidTipId = oldTip;
+        ant._avoidTipTimer = 22;
+        const altTip = this.digTips.find((t) => t.id !== oldTip);
+        if (altTip) {
+          ant.digBranchId = altTip.id;
+          ant.digTargetX = null;
+          ant.digTargetY = null;
+          this._setDestination(ant, altTip.x, altTip.y, world, true);
+          return;
+        }
+      }
+
+      this._setDestination(ant, ant.targetX, ant.targetY, world, true);
+      if (!ant._pathUnreachable) {
+        return;
+      }
+      // Target remains topologically unreachable even after graph repair + A*;
+      // fall through directly to Stage 3 (clean task yield, blacklisting & safe cargo release)
+      // instead of overwriting ant.targetX/targetY with a local node inside the same cavity.
+    }
+
+    // Stage 3: clean task yield, target blacklisting & safe cargo release (no stale target carryover)
+    if (ant.state === ANT_STATE.NURSE) {
+      if (ant.carryingId !== null) {
+        ant._avoidBroodId = ant.carryingId;
+        ant._avoidBroodTimer = 22;
+      } else {
+        const nearBrood = this.brood.find(
+          (b) => b.carriedBy === null && dist(b.x, b.y, ant.targetX, ant.targetY) < 6.0
+        );
+        if (nearBrood) {
+          ant._avoidBroodId = nearBrood.id;
+          ant._avoidBroodTimer = 22;
+        }
+      }
+      ant.broodTargetChamberId = null;
+    } else if (ant.state === ANT_STATE.EXCAVATE_SEEK) {
+      ant._avoidTipId = ant.digBranchId;
+      ant._avoidTipTimer = 22;
+      ant.digBranchId = null;
+      ant.digTargetX = null;
+      ant.digTargetY = null;
+    } else if (ant.state === ANT_STATE.NECROPHORESIS) {
+      if (ant.carrying === CARRY.CORPSE) {
+        ant._avoidCorpseId = ant.carryingId;
+        ant._avoidCorpseTimer = 22;
+      } else if (ant.carryingId !== null) {
+        ant._avoidFoodId = ant.carryingId;
+        ant._avoidFoodTimer = 22;
+      } else if (ant._refuseFoodId !== null && ant._refuseFoodId !== undefined) {
+        ant._avoidFoodId = ant._refuseFoodId;
+        ant._avoidFoodTimer = 22;
+      }
+    } else if (ant.state === ANT_STATE.HARVEST || ant.state === ANT_STATE.RETURN_FOOD) {
+      if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+        ant._avoidFoodId = ant.carryingId;
+        ant._avoidFoodTimer = 22;
+      }
+    }
+
+    if (ant.carrying === CARRY.SOIL) {
+      ant.carrying = CARRY.NONE;
+      ant.carryingMeta = 0;
+      ant.carryingId = null;
+    } else {
+      this._dropCarriedObject(ant, world);
+    }
+
+    const wasUnreachable = Boolean(ant._pathUnreachable);
+    ant.targetX = ant.x;
+    ant.targetY = ant.y;
+    ant.waypointIds = null;
+    ant.detourPoints = null;
+    ant._pathUnreachable = false;
+    ant.forageStimulus = 0;
+    ant._loopStage = 0;
+    ant._stuckCount = 0;
+    ant._escapeAttempted = false;
+    ant._loopTurnTimes = [];
+    ant.turnProgress = -1;
+    ant.turnFlipped = false;
+    ant.speed = 0;
+    if (!isQueen) {
+      ant.state = ANT_STATE.REST;
+    }
+    ant.stateTimer = wasUnreachable ? rng.range(20, 32) : rng.range(10, 16);
+  }
+
+  _constrainBodyInOpenAir(ant, world, moveDt = 0.1) {
+    if (ant.state === ANT_STATE.DEAD) {
+      if (world.isSolidMM(ant.x, ant.y)) {
+        this._nudgeToNearestAir(ant, world);
+      }
+      return;
+    }
+
+    if (ant.headAngle === undefined || !Number.isFinite(ant.headAngle)) ant.headAngle = ant.angle;
+    if (ant.gasterAngle === undefined || !Number.isFinite(ant.gasterAngle)) ant.gasterAngle = ant.angle;
+    ant.angle = wrapAngle(ant.angle);
+    ant.headAngle = wrapAngle(ant.headAngle);
+    ant.gasterAngle = wrapAngle(ant.gasterAngle);
+
+    // 1. Center guarantee: never inside solid soil
+    if (world.isSolidMM(ant.x, ant.y)) {
+      this._nudgeToNearestAir(ant, world);
+    }
+
+    const isQueen = ant.caste === CASTE.QUEEN;
+    const surfYHere = world.getSurfaceYMM(ant.x);
+    const natSurfYHere = world.getNaturalSurfaceYMM(ant.x);
+    const inShaftMouth = Math.abs(ant.x - world.entranceX) <= 2.6 && ant.y > natSurfYHere + 0.5;
+    const isUnderground = inShaftMouth || ant.y > Math.max(surfYHere, natSurfYHere) + 1.0;
+
+    // 2. Radial center wall repulsion when inside tunnels/chambers (kept below foot height)
+    if (isUnderground) {
+      const r = isQueen ? 0.80 : 0.65;
+      let pushX = 0;
+      let pushY = 0;
+      let hits = 0;
+      for (let k = 0; k < 8; k++) {
+        const a = (k / 8) * Math.PI * 2;
+        const sx = ant.x + Math.cos(a) * r;
+        const sy = ant.y + Math.sin(a) * r;
+        if (world.isSolidMM(sx, sy)) {
+          pushX -= Math.cos(a);
+          pushY -= Math.sin(a);
+          hits++;
+        }
+      }
+      if (hits > 0 && Math.hypot(pushX, pushY) > 0.05) {
+        const len = Math.hypot(pushX, pushY);
+        const nxDir = pushX / len;
+        const nyDir = pushY / len;
+        const step =
+          moveDt > 0
+            ? Math.min(0.22, r * 0.25, Math.max(0.04, 2.0 * moveDt))
+            : Math.min(0.22, r * 0.25);
+        let movedByLat = false;
+        if (ant.speed > 0.2) {
+          const fwdX = Math.cos(ant.angle);
+          const fwdY = Math.sin(ant.angle);
+          const dot = nxDir * fwdX + nyDir * fwdY;
+          if (dot < -0.15) {
+            const latX = nxDir - dot * fwdX;
+            const latY = nyDir - dot * fwdY;
+            const latLen = Math.hypot(latX, latY);
+            if (latLen > 0.35) {
+              const lnx = clamp(ant.x + (latX / latLen) * step, 3, WORLD.WIDTH_MM - 3);
+              const lny = clamp(ant.y + (latY / latLen) * step, 2, WORLD.HEIGHT_MM - 4);
+              if (!world.isSolidMM(lnx, lny)) {
+                ant.x = lnx;
+                ant.y = lny;
+                movedByLat = true;
+              }
+            }
+          }
+        }
+        if (!movedByLat) {
+          const nx = clamp(ant.x + nxDir * step, 3, WORLD.WIDTH_MM - 3);
+          const ny = clamp(ant.y + nyDir * step, 2, WORLD.HEIGHT_MM - 4);
+          if (!world.isSolidMM(nx, ny)) {
+            ant.x = nx;
+            ant.y = ny;
+          }
+        }
+      }
+    }
+
+    // Smoothly relax head/gaster slightly toward body axis when stationary (only into open air)
+    if (ant.speed < 0.25 && ant.state !== ANT_STATE.EXCAVATE_DIG && ant.state !== ANT_STATE.TROPHALLAXIS) {
+      const candHead = wrapAngle(ant.headAngle + angleDiff(ant.headAngle, ant.angle) * Math.min(1, moveDt * 2.5));
+      const pH = this.getAntSegmentPoints(ant, ant.angle, candHead, ant.gasterAngle);
+      if (!world.isSolidMM(pH.headX, pH.headY)) {
+        ant.headAngle = candHead;
+      }
+      const candGaster = wrapAngle(ant.gasterAngle + angleDiff(ant.gasterAngle, ant.angle) * Math.min(1, moveDt * 2.0));
+      const pG = this.getAntSegmentPoints(ant, ant.angle, ant.headAngle, candGaster);
+      if (!world.isSolidMM(pG.gasterX, pG.gasterY)) {
+        ant.gasterAngle = candGaster;
+      }
+    }
+
+    // Clamp initial anatomical joint limits
+    ant.headAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, ant.headAngle), -0.60, 0.60));
+    ant.gasterAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, ant.gasterAngle), -0.76, 0.76));
+
+    // 3. Multi-point neck, waist, head & gaster non-piercing WITHOUT ever flipping 180 degrees!
+    let pts = this.getAntSegmentPoints(ant);
+    const bodyBlocked =
+      world.isSolidMM(pts.headX, pts.headY) ||
+      world.isSolidMM(pts.gasterX, pts.gasterY) ||
+      world.isSolidMM(pts.neckX, pts.neckY) ||
+      world.isSolidMM(pts.waistX, pts.waistY);
+
+    if (bodyBlocked) {
+      // On the surface, step cleanly UP over steep spoil-mound edges instead of bouncing horizontally backward.
+      // Try small lifts paired with natural head/gaster flexing before larger vertical lifts.
+      if (!isUnderground) {
+        const prevY = ant.y;
+        const minAllowedY = ant._stepStart ? Math.max(2, ant._stepStart.y - 1.05) : 2;
+        const headFlexOffsets = [0.18, -0.18, 0.35, -0.35, 0.52, -0.52, 0.60, -0.60];
+        const gasterFlexOffsets = [0.20, -0.20, 0.38, -0.38, 0.56, -0.56, 0.76, -0.76];
+        let clearedByLift = false;
+
+        for (const lift of [0, 0.25, 0.5, 0.8]) {
+          const ly = clamp(prevY - lift, 2, WORLD.HEIGHT_MM - 4);
+          if (ly < minAllowedY - 1e-4) continue;
+          if (world.isSolidMM(ant.x, ly)) continue;
+          ant.y = ly;
+          let bestHa = ant.headAngle;
+          let bestGa = ant.gasterAngle;
+          let p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
+          if (world.isSolidMM(p.headX, p.headY)) {
+            for (const off of headFlexOffsets) {
+              const testHa = wrapAngle(ant.angle + off);
+              const tp = this.getAntSegmentPoints(ant, ant.angle, testHa, bestGa);
+              if (!world.isSolidMM(tp.headX, tp.headY)) {
+                bestHa = testHa;
+                break;
+              }
+            }
+          }
+          p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
+          if (world.isSolidMM(p.gasterX, p.gasterY)) {
+            for (const off of gasterFlexOffsets) {
+              const testGa = wrapAngle(ant.angle + off);
+              const tp = this.getAntSegmentPoints(ant, ant.angle, bestHa, testGa);
+              if (!world.isSolidMM(tp.gasterX, tp.gasterY)) {
+                bestGa = testGa;
+                break;
+              }
+            }
+          }
+          p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
+          if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+            ant.headAngle = bestHa;
+            ant.gasterAngle = bestGa;
+            clearedByLift = true;
+            break;
+          }
+        }
+
+        if (!clearedByLift) {
+          const origAngle = ant.angle;
+          const origCos = Math.cos(origAngle);
+          const pitchOffsets = [0.22, -0.22, 0.42, -0.42, 0.62, -0.62, 0.80, -0.80];
+          for (const lift of [0, 0.2, 0.4, 0.6, 0.8]) {
+            const ly = clamp(prevY - lift, 2, WORLD.HEIGHT_MM - 4);
+            if (ly < minAllowedY - 1e-4) continue;
+            if (world.isSolidMM(ant.x, ly)) continue;
+            ant.y = ly;
+            for (const aOff of pitchOffsets) {
+              const testA = wrapAngle(origAngle + aOff);
+              // Never flip horizontal facing direction while pitching over a surface slope
+              if (Math.abs(origCos) > 0.2 && Math.cos(testA) * origCos <= 0.15) continue;
+              let bestHa = testA;
+              let bestGa = testA;
+              let p = this.getAntSegmentPoints(ant, testA, bestHa, bestGa);
+              if (world.isSolidMM(p.headX, p.headY)) {
+                for (const off of headFlexOffsets) {
+                  const testHa = wrapAngle(testA + off);
+                  const tp = this.getAntSegmentPoints(ant, testA, testHa, bestGa);
+                  if (!world.isSolidMM(tp.headX, tp.headY)) {
+                    bestHa = testHa;
+                    break;
+                  }
+                }
+              }
+              p = this.getAntSegmentPoints(ant, testA, bestHa, bestGa);
+              if (world.isSolidMM(p.gasterX, p.gasterY)) {
+                for (const off of gasterFlexOffsets) {
+                  const testGa = wrapAngle(testA + off);
+                  const tp = this.getAntSegmentPoints(ant, testA, bestHa, testGa);
+                  if (!world.isSolidMM(tp.gasterX, tp.gasterY)) {
+                    bestGa = testGa;
+                    break;
+                  }
+                }
+              }
+              p = this.getAntSegmentPoints(ant, testA, bestHa, bestGa);
+              if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+                ant.angle = testA;
+                ant.headAngle = bestHa;
+                ant.gasterAngle = bestGa;
+                clearedByLift = true;
+                break;
+              }
+            }
+            if (clearedByLift) break;
+          }
+        }
+
+        if (!clearedByLift && ant._stepStart && Math.abs(ant.x - ant._stepStart.x) > 0.05) {
+          const origX = ant.x;
+          for (const frac of [0.5, 0.25, 0.0]) {
+            ant.x = ant._stepStart.x + (origX - ant._stepStart.x) * frac;
+            for (const lift of [0, 0.25, 0.5, 0.8]) {
+              const ly = Math.max(minAllowedY, prevY - lift);
+              if (world.isSolidMM(ant.x, ly)) continue;
+              ant.y = ly;
+              let bestHa = ant.headAngle;
+              let bestGa = ant.gasterAngle;
+              let p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
+              if (world.isSolidMM(p.headX, p.headY)) {
+                for (const off of headFlexOffsets) {
+                  const testHa = wrapAngle(ant.angle + off);
+                  const tp = this.getAntSegmentPoints(ant, ant.angle, testHa, bestGa);
+                  if (!world.isSolidMM(tp.headX, tp.headY)) {
+                    bestHa = testHa;
+                    break;
+                  }
+                }
+              }
+              p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
+              if (world.isSolidMM(p.gasterX, p.gasterY)) {
+                for (const off of gasterFlexOffsets) {
+                  const testGa = wrapAngle(ant.angle + off);
+                  const tp = this.getAntSegmentPoints(ant, ant.angle, bestHa, testGa);
+                  if (!world.isSolidMM(tp.gasterX, tp.gasterY)) {
+                    bestGa = testGa;
+                    break;
+                  }
+                }
+              }
+              p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
+              if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+                ant.headAngle = bestHa;
+                ant.gasterAngle = bestGa;
+                clearedByLift = true;
+                break;
+              }
+            }
+            if (clearedByLift) break;
+          }
+          if (!clearedByLift) {
+            ant.x = origX;
+          }
+        }
+
+        if (!clearedByLift) {
+          for (const lift of [1.2, 1.6, 2.2, 2.8]) {
+            const ly = clamp(prevY - lift, 2, WORLD.HEIGHT_MM - 4);
+            if (world.isSolidMM(ant.x, ly)) continue;
+            ant.y = ly;
+            const p = this.getAntSegmentPoints(ant);
+            if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+              clearedByLift = true;
+              break;
+            }
+          }
+        }
+
+        if (!clearedByLift) {
+          ant.y = prevY;
+        }
+      }
+
+      // First try gently nudging backward along -angle if head hits a dead-end or digging face.
+      // On the surface, flex headAngle before backstepping horizontally so ants don't jerk backward on spoil mounds.
+      pts = this.getAntSegmentPoints(ant);
+      if (world.isSolidMM(pts.headX, pts.headY)) {
+        const headFlexOffsets =
+          isUnderground && Math.abs(Math.cos(ant.angle)) > 0.25
+            ? (() => {
+                const upSign = Math.cos(ant.angle) >= 0 ? -1 : 1;
+                return [
+                  0.18 * upSign,
+                  -0.18 * upSign,
+                  0.35 * upSign,
+                  -0.35 * upSign,
+                  0.50 * upSign,
+                  -0.50 * upSign,
+                ];
+              })()
+            : [0.18, -0.18, 0.35, -0.35, 0.52, -0.52, 0.60, -0.60];
+        let clearedByHeadFlex = false;
+        for (const off of headFlexOffsets) {
+          const testHa = wrapAngle(ant.angle + off);
+          const p = this.getAntSegmentPoints(ant, ant.angle, testHa, ant.gasterAngle);
+          if (!world.isSolidMM(p.headX, p.headY)) {
+            ant.headAngle = testHa;
+            clearedByHeadFlex = true;
+            break;
+          }
+        }
+        if (!clearedByHeadFlex) {
+          let clearedByBackstep = false;
+          for (const back of [0.5, 0.9, 1.4, 2.0, 2.6]) {
+            const bx = clamp(ant.x - Math.cos(ant.angle) * back, 3, WORLD.WIDTH_MM - 3);
+            const by = clamp(ant.y - Math.sin(ant.angle) * back, 2, WORLD.HEIGHT_MM - 4);
+            if (world.isSolidMM(bx, by)) continue;
+            const prevX = ant.x;
+            const prevY = ant.y;
+            ant.x = bx;
+            ant.y = by;
+            const p = this.getAntSegmentPoints(ant);
+            if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+              clearedByBackstep = true;
+              break;
+            }
+            ant.x = prevX;
+            ant.y = prevY;
+          }
+          if (!clearedByBackstep) {
+            for (const off of headFlexOffsets) {
+              const testHa = wrapAngle(ant.angle + off);
+              const p = this.getAntSegmentPoints(ant, ant.angle, testHa, ant.gasterAngle);
+              if (!world.isSolidMM(p.headX, p.headY)) {
+                ant.headAngle = testHa;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      // Same gentle forward nudge + waist flex if gaster touches wall behind
+      pts = this.getAntSegmentPoints(ant);
+      if (world.isSolidMM(pts.gasterX, pts.gasterY)) {
+        let clearedByForward = false;
+        for (const fwd of [0.5, 0.9, 1.4, 2.0]) {
+          const fx = clamp(ant.x + Math.cos(ant.angle) * fwd, 3, WORLD.WIDTH_MM - 3);
+          const fy = clamp(ant.y + Math.sin(ant.angle) * fwd, 2, WORLD.HEIGHT_MM - 4);
+          if (world.isSolidMM(fx, fy)) continue;
+          const prevX = ant.x;
+          const prevY = ant.y;
+          ant.x = fx;
+          ant.y = fy;
+          const p = this.getAntSegmentPoints(ant);
+          if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+            clearedByForward = true;
+            break;
+          }
+          ant.x = prevX;
+          ant.y = prevY;
+        }
+        if (!clearedByForward) {
+          const offsets = [0.20, -0.20, 0.38, -0.38, 0.56, -0.56, 0.76, -0.76];
+          for (const off of offsets) {
+            const testGa = wrapAngle(ant.angle + off);
+            const p = this.getAntSegmentPoints(ant, ant.angle, ant.headAngle, testGa);
+            if (!world.isSolidMM(p.gasterX, p.gasterY)) {
+              ant.gasterAngle = testGa;
+              break;
+            }
+          }
+        }
+      }
+
+      // Only adjust thorax axis within +-0.48*PI (never reversing 180°!) if still clipped sideways
+      pts = this.getAntSegmentPoints(ant);
+      if (world.isSolidMM(pts.headX, pts.headY) || world.isSolidMM(pts.gasterX, pts.gasterY)) {
+        let clearedByOffset = false;
+        if (isUnderground) {
+          const prevX = ant.x;
+          const prevY = ant.y;
+          for (const lift of [0.25, 0.5, 0.8, 1.2]) {
+            const ly = clamp(prevY - lift, 2, WORLD.HEIGHT_MM - 4);
+            if (world.isSolidMM(prevX, ly)) continue;
+            ant.y = ly;
+            const p = this.getAntSegmentPoints(ant);
+            if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+              clearedByOffset = true;
+              break;
+            }
+          }
+          if (!clearedByOffset) {
+            ant.y = prevY;
+            for (const lat of [0.4, -0.4, 0.8, -0.8]) {
+              const lx = clamp(prevX + lat, 3, WORLD.WIDTH_MM - 3);
+              if (world.isSolidMM(lx, prevY)) continue;
+              ant.x = lx;
+              const p = this.getAntSegmentPoints(ant);
+              if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+                clearedByOffset = true;
+                break;
+              }
+            }
+            if (!clearedByOffset) {
+              ant.x = prevX;
+            }
+          }
+        }
+        if (!clearedByOffset) {
+          const axisOffsets = [];
+          for (let d = 0.12; d <= Math.PI * 0.48; d += 0.12) {
+            axisOffsets.push(d, -d);
+          }
+          for (const off of axisOffsets) {
+            const testA = wrapAngle(ant.angle + off);
+            const p = this.getAntSegmentPoints(ant, testA, testA, testA);
+            if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+              // Smooth partial alignment or immediate clearance if needed
+              const blend = wrapAngle(ant.angle + angleDiff(ant.angle, testA) * 0.45);
+              const pb = this.getAntSegmentPoints(ant, blend, blend, blend);
+              if (!world.isSolidMM(pb.headX, pb.headY) && !world.isSolidMM(pb.gasterX, pb.gasterY)) {
+                ant.angle = blend;
+                ant.headAngle = blend;
+                ant.gasterAngle = blend;
+              } else {
+                ant.angle = testA;
+                ant.headAngle = testA;
+                ant.gasterAngle = testA;
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // Final safety wrap and clamp on joint limits
+    ant.angle = wrapAngle(ant.angle);
+    ant.headAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, ant.headAngle), -0.60, 0.60));
+    ant.gasterAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, ant.gasterAngle), -0.76, 0.76));
+  }
+
+  _updateSurfaceAttachment(ant, world, moveDt, solidObjects = null) {
+    if (ant.state === ANT_STATE.DEAD) {
+      ant.surfacePlane = 0;
+      return;
+    }
+    const isQueen = ant.caste === CASTE.QUEEN;
+    const s = isQueen ? 4.45 : 2.75;
+    const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
+    const hasSoilSupport = world.hasSoilFootSupport(
+      ant.x,
+      ant.y,
+      ant.angle,
+      ant.facingLeft,
+      clearance,
+      s
+    );
+    const hasSoil = hasSoilSupport || hasSolidObjectFootSupport(ant, solidObjects, clearance);
+    ant._needsGlassZLock = !hasSoilSupport;
+    const surfHere = world.getSurfaceYMM(ant.x);
+    const goalSurf = world.getSurfaceYMM(ant.targetX ?? ant.x);
+    const crossingMouthHoriz =
+      ant.y <= surfHere + 1.5 &&
+      Math.abs(Math.sin(ant.angle)) < 0.55 &&
+      (ant.targetY ?? ant.y) <= goalSurf + 2.2 &&
+      (world.isOpenShaftMouthAt(ant.x) || world.isOpenShaftMouthAt(ant.x + Math.cos(ant.angle) * 3.5));
+
+    const curZ = ant.z ?? 0;
+    if (!hasSoil || crossingMouthHoriz) {
+      let nextPlane = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
+      if (nextPlane === 0) {
+        if (isQueen) {
+          nextPlane = 1;
+        } else if (crossingMouthHoriz || ant.y <= surfHere + 1.5) {
+          let backNear = 0;
+          let frontNear = 0;
+          for (const o of this.ants) {
+            if (o.id === ant.id || o.state === ANT_STATE.DEAD) continue;
+            if (Math.abs(o.x - ant.x) < 5.5 && Math.abs(o.y - ant.y) < 3.0) {
+              if (o.surfacePlane === 1) backNear++;
+              else if (o.surfacePlane === -1) frontNear++;
+            }
+          }
+          if (backNear > frontNear) nextPlane = -1;
+          else if (frontNear > backNear) nextPlane = 1;
+          else nextPlane = curZ > 0.5 ? -1 : 1;
+        } else if (
+          ant.carrying !== CARRY.SOIL &&
+          ant.carrying !== CARRY.CORPSE &&
+          (curZ > 1.2 ||
+            (ant.carrying === CARRY.NONE &&
+              Math.sin(ant.angle) > 0.65 &&
+              (ant.targetY ?? ant.y) - ant.y > 4.0))
+        ) {
+          nextPlane = -1;
+        } else {
+          nextPlane = 1;
+        }
+      }
+      ant.surfacePlane = nextPlane;
+      ant.surfaceHoldTimer = Math.max(ant.surfaceHoldTimer || 0, 0.45);
+      ant.targetZ = nextPlane === 1 ? -4.4 : 4.4;
+      let nextZ = curZ + clamp(ant.targetZ - curZ, -9.0 * moveDt, 9.0 * moveDt);
+      if (!hasSoil && Math.abs(nextZ) < 3.4) {
+        nextZ = nextPlane === 1 ? -3.8 : 3.8;
+      }
+      ant.z = clamp(nextZ, -4.4, 4.4);
+    } else if ((ant.surfacePlane || 0) !== 0) {
+      if ((ant.surfaceHoldTimer || 0) <= 0) {
+        ant.surfacePlane = 0;
+        ant.targetZ = isQueen ? QUEEN_FORWARD_Z : clamp(curZ * 0.65, -3.0, 3.0);
+      }
+      ant.z = clamp(curZ, -4.4, 4.4);
+    } else {
+      ant.z = clamp(curZ, -4.4, 4.4);
+    }
+  }
+
+  _nudgeToNearestAir(ant, world) {
+    if (!world.isSolidMM(ant.x, ant.y)) return;
+    const angles = [
+      -Math.PI / 2,
+      -Math.PI / 4,
+      (-Math.PI * 3) / 4,
+      0,
+      Math.PI,
+      Math.PI / 4,
+      (Math.PI * 3) / 4,
+      Math.PI / 2,
+    ];
+    for (const r of [0.35, 0.7, 1, 2, 3, 4, 5, 6]) {
+      for (const a of angles) {
+        const tx = ant.x + Math.cos(a) * r;
+        const ty = ant.y + Math.sin(a) * r;
+        if (!world.isSolidMM(tx, ty)) {
+          ant.x = tx;
+          ant.y = ty;
+          return;
+        }
+      }
+    }
+    // Fallback to nearest shaft node
+    const n = this._nearestNode(world, ant.x, ant.y);
+    if (n) {
+      ant.x = n.x;
+      ant.y = n.y;
+    }
+  }
+
+  serialize() {
+    return {
+      ants: this.ants,
+      brood: this.brood,
+      food: this.food,
+      corpses: this.corpses,
+      digTips: this.digTips,
+      events: this.events,
+      stats: this.stats,
+      _nextAntId: this._nextAntId,
+      _nextBroodId: this._nextBroodId,
+      _nextFoodId: this._nextFoodId,
+      _nextCorpseId: this._nextCorpseId,
+      _nextTipId: this._nextTipId,
+      _nextEventId: this._nextEventId,
+      _queenEggTimer: this._queenEggTimer,
+      _colonyCheckAccum: this._colonyCheckAccum,
+      _starveLogCooldown: this._starveLogCooldown,
+      _lastPatrolReturnAgeSec: this._lastPatrolReturnAgeSec,
+      _lastLightExposeAgeSec: this._lastLightExposeAgeSec,
+    };
+  }
+
+  deserialize(data) {
+    this.ants = (data.ants || []).map((a) => {
+      const ang = wrapAngle(a.angle ?? 0);
+      return {
+        ...a,
+        angle: ang,
+        headAngle: wrapAngle(a.headAngle ?? ang),
+        gasterAngle: wrapAngle(a.gasterAngle ?? ang),
+        turnProgress: typeof a.turnProgress === 'number' ? a.turnProgress : -1,
+        turnDuration:
+          typeof a.turnDuration === 'number' && a.turnDuration > 0
+            ? Math.min(a.turnDuration, a.caste === CASTE.QUEEN ? 1.8 : 1.2)
+            : a.caste === CASTE.QUEEN
+            ? 1.55
+            : 0.92,
+        turnFromAngle: wrapAngle(a.turnFromAngle ?? ang),
+        turnToAngle: wrapAngle(a.turnToAngle ?? ang),
+        turnFromFacingLeft:
+          typeof a.turnFromFacingLeft === 'boolean'
+            ? a.turnFromFacingLeft
+            : Math.cos(wrapAngle(a.turnFromAngle ?? ang)) < 0,
+        turnToFacingLeft:
+          typeof a.turnToFacingLeft === 'boolean'
+            ? a.turnToFacingLeft
+            : Math.cos(wrapAngle(a.turnToAngle ?? ang)) < 0,
+        turnArcScale:
+          typeof a.turnArcScale === 'number' && Number.isFinite(a.turnArcScale)
+            ? clamp(a.turnArcScale, 0.35, 1.0)
+            : 1.0,
+        turnStartZ: typeof a.turnStartZ === 'number' && Number.isFinite(a.turnStartZ) ? clamp(a.turnStartZ, -4.4, 4.4) : 0,
+        turnEndZ: typeof a.turnEndZ === 'number' && Number.isFinite(a.turnEndZ) ? clamp(a.turnEndZ, -4.4, 4.4) : 0,
+        turnFlipped: Boolean(a.turnFlipped),
+        turnDir: a.turnDir === 1 ? 1 : -1,
+        speedJitter:
+          typeof a.speedJitter === 'number' && Number.isFinite(a.speedJitter)
+            ? clamp(a.speedJitter, 0.85, 1.2)
+            : a.caste === CASTE.QUEEN
+            ? 1.0
+            : 0.92 + ((a.id * 37) % 21) * 0.01,
+        paceFactor:
+          typeof a.paceFactor === 'number' && Number.isFinite(a.paceFactor)
+            ? clamp(a.paceFactor, 0.45, 1.4)
+            : 1.0,
+        paceTarget:
+          typeof a.paceTarget === 'number' && Number.isFinite(a.paceTarget)
+            ? clamp(a.paceTarget, 0.45, 1.4)
+            : a.caste === CASTE.QUEEN
+            ? 1.0
+            : 0.65 + ((a.id * 29) % 60) * 0.01,
+        paceTimer: typeof a.paceTimer === 'number' && Number.isFinite(a.paceTimer) ? Math.max(0, a.paceTimer) : 1.8,
+        pacePhase:
+          typeof a.pacePhase === 'number' && Number.isFinite(a.pacePhase)
+            ? a.pacePhase
+            : (a.id * 1.3) % (Math.PI * 2),
+        burstTimer: typeof a.burstTimer === 'number' && Number.isFinite(a.burstTimer) ? a.burstTimer : 1.8,
+        pauseTimer: typeof a.pauseTimer === 'number' && Number.isFinite(a.pauseTimer) ? Math.max(0, a.pauseTimer) : 0,
+        pauseKind: typeof a.pauseKind === 'number' ? a.pauseKind : 0,
+        groomCooldown:
+          typeof a.groomCooldown === 'number' && Number.isFinite(a.groomCooldown)
+            ? Math.max(0, a.groomCooldown)
+            : 12,
+        greetCooldown: typeof a.greetCooldown === 'number' && Number.isFinite(a.greetCooldown) ? Math.max(0, a.greetCooldown) : 0,
+        facingFlipCooldown:
+          typeof a.facingFlipCooldown === 'number' && Number.isFinite(a.facingFlipCooldown)
+            ? Math.max(0, a.facingFlipCooldown)
+            : 0,
+        surfacePlane: a.surfacePlane === 1 || a.surfacePlane === -1 ? a.surfacePlane : 0,
+        surfaceHoldTimer:
+          typeof a.surfaceHoldTimer === 'number' && Number.isFinite(a.surfaceHoldTimer)
+            ? Math.max(0, a.surfaceHoldTimer)
+            : 0,
+        preferredWall: a.preferredWall === -1 || a.preferredWall === 1 ? a.preferredWall : a.id % 3 === 0 ? -1 : 1,
+        facingLeft: typeof a.facingLeft === 'boolean' ? a.facingLeft : Math.cos(ang) < 0,
+        detourPoints: null,
+        z:
+          typeof a.z === 'number' && Number.isFinite(a.z)
+            ? clamp(a.z, -4.4, 4.4)
+            : a.caste === CASTE.QUEEN
+            ? QUEEN_FORWARD_Z
+            : clamp((((a.id * 13) % 11) - 5) * 0.45, -3.4, 3.4),
+        targetZ:
+          typeof a.targetZ === 'number' && Number.isFinite(a.targetZ)
+            ? clamp(a.targetZ, -4.4, 4.4)
+            : 0,
+        alarmTimer: typeof a.alarmTimer === 'number' && Number.isFinite(a.alarmTimer) ? Math.max(0, a.alarmTimer) : 0,
+        digTargetX: typeof a.digTargetX === 'number' ? a.digTargetX : null,
+        digTargetY: typeof a.digTargetY === 'number' ? a.digTargetY : null,
+        digAffinity:
+          typeof a.digAffinity === 'number' && Number.isFinite(a.digAffinity)
+            ? clamp(a.digAffinity, 0, 1)
+            : a.caste === CASTE.QUEEN
+            ? 0
+            : Math.pow(((a.id * 37) % 100) / 100, 2.2),
+        forageAffinity:
+          typeof a.forageAffinity === 'number' && Number.isFinite(a.forageAffinity)
+            ? clamp(a.forageAffinity, 0, 1)
+            : a.caste === CASTE.QUEEN
+            ? 0
+            : 0.25 + ((a.id * 53) % 75) * 0.01,
+        forageStimulus:
+          typeof a.forageStimulus === 'number' && Number.isFinite(a.forageStimulus)
+            ? Math.max(0, a.forageStimulus)
+            : 0,
+        memoryFoodX: typeof a.memoryFoodX === 'number' && Number.isFinite(a.memoryFoodX) ? a.memoryFoodX : null,
+        memoryFoodStrength:
+          typeof a.memoryFoodStrength === 'number' && Number.isFinite(a.memoryFoodStrength)
+            ? clamp(a.memoryFoodStrength, 0, 1)
+            : 0,
+        broodTargetChamberId: typeof a.broodTargetChamberId === 'string' ? a.broodTargetChamberId : null,
+        patrolPhase: typeof a.patrolPhase === 'number' && Number.isFinite(a.patrolPhase) ? a.patrolPhase : 0,
+        queenContactAgeSec:
+          typeof a.queenContactAgeSec === 'number' && Number.isFinite(a.queenContactAgeSec)
+            ? Math.max(0, a.queenContactAgeSec)
+            : a.caste === CASTE.QUEEN
+            ? 0
+            : 180,
+        allogroomCooldown:
+          typeof a.allogroomCooldown === 'number' && Number.isFinite(a.allogroomCooldown)
+            ? Math.max(0, a.allogroomCooldown)
+            : 16,
+        queenTendCooldown:
+          typeof a.queenTendCooldown === 'number' && Number.isFinite(a.queenTendCooldown)
+            ? Math.max(0, a.queenTendCooldown)
+            : 8,
+        _trailFollowDir:
+          a._trailFollowDir === -1 || a._trailFollowDir === 1 ? a._trailFollowDir : 0,
+        _trailSearchTimer:
+          typeof a._trailSearchTimer === 'number' && Number.isFinite(a._trailSearchTimer)
+            ? Math.max(0, a._trailSearchTimer)
+            : 0,
+        _trailEndSearchX:
+          typeof a._trailEndSearchX === 'number' && Number.isFinite(a._trailEndSearchX)
+            ? a._trailEndSearchX
+            : null,
+        _layFoodTrail: Boolean(a._layFoodTrail),
+      };
+    });
+    this.brood = data.brood || [];
+    this.food = (data.food || []).map((f) => {
+      const normalized = { ...f, onMidden: Boolean(f.onMidden) };
+      if (normalized.type === FOOD_TYPE.WATER && (normalized.evapSec ?? 0) > 60) {
+        return { ...normalized, evapSec: 28, ageSec: 0, maxMass: 1.0, mass: Math.min(normalized.mass ?? 1.0, 1.0) };
+      }
+      return normalized;
+    });
+    this.corpses = data.corpses || [];
+    this.digTips = data.digTips || [];
+    this.events = data.events || [];
+    this.stats = {
+      ...this.stats,
+      ...(data.stats || {}),
+      refuseCleared: data.stats?.refuseCleared ?? 0,
+      broodRelocated: data.stats?.broodRelocated ?? 0,
+      antennationCount: data.stats?.antennationCount ?? 0,
+      allogroomCount: data.stats?.allogroomCount ?? 0,
+      queenTendCount: data.stats?.queenTendCount ?? 0,
+      broodGroomCount: data.stats?.broodGroomCount ?? 0,
+      trailRecruits: data.stats?.trailRecruits ?? 0,
+    };
+    this._nextAntId = data._nextAntId ?? 1;
+    this._nextBroodId = data._nextBroodId ?? 1;
+    this._nextFoodId = data._nextFoodId ?? 1;
+    this._nextCorpseId = data._nextCorpseId ?? 1;
+    this._nextTipId = data._nextTipId ?? 1;
+    this._nextEventId = data._nextEventId ?? 1;
+    this._queenEggTimer = data._queenEggTimer ?? 0;
+    this._colonyCheckAccum = data._colonyCheckAccum ?? 0;
+    this._starveLogCooldown = data._starveLogCooldown ?? 0;
+    this._lastPatrolReturnAgeSec =
+      typeof data._lastPatrolReturnAgeSec === 'number' && Number.isFinite(data._lastPatrolReturnAgeSec)
+        ? Math.max(0, data._lastPatrolReturnAgeSec)
+        : 0;
+    this._lastLightExposeAgeSec =
+      typeof data._lastLightExposeAgeSec === 'number' && Number.isFinite(data._lastLightExposeAgeSec)
+        ? Math.max(0, data._lastLightExposeAgeSec)
+        : 9999;
+  }
+
+  applyStimulus(world, stimulus, rng, env = null, wallMs = Date.now()) {
+    if (!stimulus || typeof stimulus !== 'object') return 0;
+    let affected = 0;
+    if (stimulus.type === 'tap') {
+      const tx = Number(stimulus.x);
+      const ty = Number(stimulus.y);
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) return 0;
+      const queen = this.getQueen();
+      for (const ant of this.ants) {
+        if (ant.state === ANT_STATE.DEAD) continue;
+        const d = dist(ant.x, ant.y, tx, ty);
+        if (d > 48) continue;
+        ant.alarmTimer = Math.max(ant.alarmTimer || 0, rng.range(2.5, 4.5));
+        world._paintFieldDisk(world.pheromoneAlarm, ant.x, ant.y, 3.5, 0.36);
+        const guardingQueen =
+          queen && ant.caste === CASTE.WORKER && ant.state === ANT_STATE.NURSE && dist(ant.x, ant.y, queen.x, queen.y) <= 18;
+        if (guardingQueen) {
+          // Protective retinue stays alert beside the queen or closes in to guard her instead of fleeing
+          if (dist(ant.x, ant.y, queen.x, queen.y) > 4.2) {
+            const offsets = [-3.6, -2.6, 2.6, 3.6];
+            const qCh = world.chambers.find((c) => dist(queen.x, queen.y, c.x, c.y) <= c.rx + 2) || null;
+            const gx = qCh
+              ? clamp(queen.x + offsets[ant.id % 4], qCh.x - qCh.rx * 0.65, qCh.x + qCh.rx * 0.65)
+              : this._keepClearOfWaterDishX(queen.x + offsets[ant.id % 4], world, 2.2);
+            const gy = qCh
+              ? world.getChamberFloorYMM(qCh, gx) - WORKER_FOOT_MM
+              : queen.y > world.getNaturalSurfaceYMM(queen.x) + 10
+              ? queen.y
+              : world.getSurfaceYMM(gx) - WORKER_FOOT_MM;
+            if (world.hasClearLine(ant.x, ant.y, gx, gy)) {
+              this._setDestination(ant, gx, gy, world);
+            }
+          }
+          ant.stateTimer = Math.min(ant.stateTimer, rng.range(4, 8));
+        } else if (ant.caste === CASTE.WORKER && (ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE)) {
+          const awayA = Math.atan2(ant.y - ty, ant.x - tx) + rng.range(-0.35, 0.35);
+          const hop = rng.range(6, 14);
+          const onSurf = ant.y <= world.getSurfaceYMM(ant.x) + 2.2;
+          const nx = clamp(ant.x + Math.cos(awayA) * hop, WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+          const ny = onSurf ? world.getSurfaceYMM(nx) - 0.8 : clamp(ant.y + Math.sin(awayA) * hop, world.getNaturalSurfaceYMM(nx) + 6, WORLD.HEIGHT_MM - 18);
+          if (onSurf || !world.isSolidMM(nx, ny)) {
+            this._setDestination(ant, nx, ny, world);
+          }
+          ant.stateTimer = Math.min(ant.stateTimer, rng.range(2, 6));
+        }
+        affected++;
+      }
+      if (affected > 0) {
+        this.logEvent('stimulus', `Gentle glass tap startled ${affected} nearby ant(s).`, wallMs);
+      }
+      return affected;
+    }
+    if (stimulus.type === 'light') {
+      const prev = this._lastLightMode || 'auto';
+      const next = String(stimulus.mode || 'auto');
+      this._lastLightMode = next;
+      const wasDark = prev === 'off' || prev === 'red' || (prev === 'auto' && (env?.light ?? 0.8) < 0.45);
+      if (next === 'on' && wasDark) {
+        this._lastLightExposeAgeSec = 0;
+        for (const ant of this.ants) {
+          if (ant.state === ANT_STATE.DEAD) continue;
+          if (ant.y > world.getSurfaceYMM(ant.x) + 4) {
+            ant.alarmTimer = Math.max(ant.alarmTimer || 0, rng.range(2.0, 4.0));
+            affected++;
+          }
+        }
+      }
+      return affected;
+    }
+    return 0;
+  }
+
+  sanitizeLoadedState(world) {
+    world.repairNavigationNodes();
+    this._reconcileChamberRoles(world);
+
+    const validNodeIds = new Set(world.shaftNodes.map((n) => n.id));
+    const repairedTips = [];
+    for (const tip of this.digTips) {
+      let sx = tip.x;
+      let sy = tip.y;
+      const s = world.getSoilMM(sx, sy);
+      if (s === SOIL.STONE || s === SOIL.GRAVEL) {
+        let escaped = false;
+        for (let back = 1; back <= 8; back += 0.5) {
+          const bx = tip.x - Math.cos(tip.angle) * back;
+          const by = tip.y - Math.sin(tip.angle) * back;
+          if (!world.isSolidMM(bx, by)) {
+            sx = bx;
+            sy = by;
+            escaped = true;
+            break;
+          }
+        }
+        if (!escaped) {
+          continue;
+        }
+        tip.x = sx;
+        tip.y = sy;
+      }
+      if (!tip.parentNodeId || !validNodeIds.has(tip.parentNodeId)) {
+        const nearest = world.findNearestAirConnectedNode(tip.x, tip.y, world.shaftNodes);
+        if (nearest) {
+          tip.parentNodeId = nearest.node.id;
+        } else if (world.shaftNodes.length > 0) {
+          tip.parentNodeId = world.shaftNodes[0].id;
+        }
+      }
+      repairedTips.push(tip);
+    }
+    this.digTips = repairedTips;
+
+    const foodById = new Map(this.food.map((f) => [f.id, f]));
+    const broodById = new Map(this.brood.map((b) => [b.id, b]));
+    const corpseById = new Map(this.corpses.map((c) => [c.id, c]));
+    const foodCarrierById = new Map();
+    const broodCarrierById = new Map();
+    const corpseCarrierById = new Map();
+
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD || ant.carrying === CARRY.NONE) continue;
+      if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+        if (ant.carryingId !== null && foodById.has(ant.carryingId)) {
+          foodCarrierById.set(ant.carryingId, ant.id);
+        } else {
+          ant.carrying = CARRY.NONE;
+          ant.carryingId = null;
+          ant.carryingMeta = 0;
+        }
+      } else if (
+        ant.carrying === CARRY.EGG ||
+        ant.carrying === CARRY.LARVA ||
+        ant.carrying === CARRY.PUPA
+      ) {
+        if (ant.carryingId !== null && broodById.has(ant.carryingId)) {
+          broodCarrierById.set(ant.carryingId, ant.id);
+        } else {
+          ant.carrying = CARRY.NONE;
+          ant.carryingId = null;
+          ant.carryingMeta = 0;
+        }
+      } else if (ant.carrying === CARRY.CORPSE) {
+        if (ant.carryingId !== null && corpseById.has(ant.carryingId)) {
+          corpseCarrierById.set(ant.carryingId, ant.id);
+        } else {
+          ant.carrying = CARRY.NONE;
+          ant.carryingId = null;
+          ant.carryingMeta = 0;
+        }
+      }
+    }
+
+    for (const f of this.food) {
+      if (f.carriedBy !== null && f.carriedBy !== undefined && foodCarrierById.get(f.id) !== f.carriedBy) {
+        f.carriedBy = null;
+      }
+      if (
+        !f.stored &&
+        !f.spoiled &&
+        f.type !== FOOD_TYPE.WATER &&
+        (f.carriedBy === null || f.carriedBy === undefined) &&
+        f.y > world.getNaturalSurfaceYMM(f.x) + 10 &&
+        world.chambers.some((c) => c.type !== 'royal' && dist(f.x, f.y, c.x, c.y) <= c.rx + 2)
+      ) {
+        f.stored = true;
+      }
+      if (
+        world.waterDish &&
+        !f.stored &&
+        f.type !== FOOD_TYPE.WATER &&
+        (f.carriedBy === null || f.carriedBy === undefined) &&
+        f.y <= world.getSurfaceYMM(f.x) + 3.0 &&
+        Math.abs(f.x - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + 1.8
+      ) {
+        const side = f.x < world.waterDish.x ? -1 : 1;
+        const baseX = this._keepClearOfWaterDishX(f.x, world, 2.2);
+        f.x = clamp(
+          baseX + ((f.id % 5) * 0.6) * side,
+          WORLD.WALL_MARGIN_MM + 2,
+          WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2
+        );
+        f.y = world.getSurfaceYMM(f.x) - this._foodRestOffsetMM(f.type);
+      }
+    }
+    for (const b of this.brood) {
+      if (b.carriedBy !== null && b.carriedBy !== undefined && broodCarrierById.get(b.id) !== b.carriedBy) {
+        b.carriedBy = null;
+      }
+    }
+    for (const c of this.corpses) {
+      if (c.carriedBy !== null && c.carriedBy !== undefined && corpseCarrierById.get(c.id) !== c.carriedBy) {
+        c.carriedBy = null;
+      }
+      if (
+        world.waterDish &&
+        (c.carriedBy === null || c.carriedBy === undefined) &&
+        c.y <= world.getSurfaceYMM(c.x) + 3.0 &&
+        Math.abs(c.x - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + 1.8
+      ) {
+        const side = c.x < world.waterDish.x ? -1 : 1;
+        const baseX = this._keepClearOfWaterDishX(c.x, world, 2.2);
+        c.x = clamp(
+          baseX + ((c.id % 5) * 0.6) * side,
+          WORLD.WALL_MARGIN_MM + 2,
+          WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2
+        );
+        c.y = world.getSurfaceYMM(c.x) - 0.6;
+      }
+    }
+
+    const royal = world.chambers.find((c) => c.type === 'royal') || world.chambers[0] || null;
+    const granary = world.chambers.find((c) => c.type === 'granary') || royal;
+    const queen = this.getQueen();
+    const byId = new Map(world.shaftNodes.map((n) => [n.id, n]));
+    const placedSurfaceWorkers = [];
+
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD) continue;
+      if (ant.digTargetX !== null && ant.digTargetY !== null && !world.isSolidMM(ant.digTargetX, ant.digTargetY)) {
+        ant.digTargetX = null;
+        ant.digTargetY = null;
+      }
+      if (
+        ant.caste === CASTE.WORKER &&
+        ant.state === ANT_STATE.HARVEST &&
+        world.waterDish &&
+        Math.abs(ant.targetX - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + 1.8
+      ) {
+        ant.state = ANT_STATE.FORAGE;
+        ant.waypointIds = null;
+        const fx = this._keepClearOfWaterDishX(ant.x, world, 2.4);
+        this._setDestination(ant, fx, world.getSurfaceYMM(fx) - WORKER_FOOT_MM, world);
+        ant.stateTimer = 18;
+      }
+      if (ant.caste === CASTE.WORKER && ant.y <= world.getSurfaceYMM(ant.x) + 2.5) {
+        const stacked = placedSurfaceWorkers.some((pos) => dist(ant.x, ant.y, pos.x, pos.y) < 0.5);
+        if (stacked) {
+          const origX = ant.x;
+          for (let k = 1; k <= 20; k++) {
+            const off = (k % 2 === 1 ? 1 : -1) * Math.ceil(k / 2) * 1.5;
+            const cx = clamp(origX + off, WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+            const cy = world.getSmoothWalkSurfaceYMM(cx) - WORKER_FOOT_MM;
+            if (!world.isSolidMM(cx, cy) && !placedSurfaceWorkers.some((pos) => dist(cx, cy, pos.x, pos.y) < 0.8)) {
+              ant.x = cx;
+              ant.y = cy;
+              break;
+            }
+          }
+          this._constrainBodyInOpenAir(ant, world, 0);
+        }
+        placedSurfaceWorkers.push({ x: ant.x, y: ant.y });
+      }
+      if (
+        (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) &&
+        ant.state !== ANT_STATE.RETURN_FOOD &&
+        ant.state !== ANT_STATE.NECROPHORESIS
+      ) {
+        const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
+        this._routeReturnFoodToChamber(ant, world, destChamber, null, queen);
+        continue;
+      }
+
+      let needsReplan = false;
+      if (ant.waypointIds && ant.waypointIds.length > 0) {
+        for (let i = 0; i < ant.waypointIds.length; i++) {
+          const n = byId.get(ant.waypointIds[i]);
+          if (!n || (n.id !== 'surface_entry' && world.isSolidMM(n.x, n.y))) {
+            needsReplan = true;
+            break;
+          }
+          if (i === 0 && !world.hasClearLine(ant.x, ant.y, n.x, n.y)) {
+            needsReplan = true;
+            break;
+          }
+          if (i > 0) {
+            const prev = byId.get(ant.waypointIds[i - 1]);
+            if (!prev || !world.hasClearLine(prev.x, prev.y, n.x, n.y)) {
+              needsReplan = true;
+              break;
+            }
+          }
+        }
+      } else if (
+        ant.y > world.getSurfaceYMM(ant.x) + 2.0 &&
+        dist(ant.x, ant.y, ant.targetX, ant.targetY) > 10
+      ) {
+        needsReplan = true;
+      }
+
+      if (needsReplan) {
+        this._setDestination(ant, ant.targetX, ant.targetY, world);
+      }
+    }
+
+    // Settle any non-carried food or brood items that are embedded in solid soil or floating far above floor
+    const settleItem = (item, footOff) => {
+      if (item.carriedBy !== null && item.carriedBy !== undefined) return;
+      if (world.isSolidMM(item.x, item.y)) {
+        // Nudge to nearest open air cell
+        for (let r = 0.5; r <= 6; r += 0.5) {
+          let found = false;
+          for (let k = 0; k < 8; k++) {
+            const a = (k / 8) * Math.PI * 2;
+            const tx = item.x + Math.cos(a) * r;
+            const ty = item.y + Math.sin(a) * r;
+            if (!world.isSolidMM(tx, ty)) {
+              item.x = tx;
+              item.y = ty;
+              found = true;
+              break;
+            }
+          }
+          if (found) break;
+        }
+      }
+      const floorY = world.findFloorYMM(item.x, item.y, WORLD.HEIGHT_MM);
+      if (floorY !== null && floorY - item.y > 2.5) {
+        item.y = floorY - footOff;
+      }
+    };
+    for (const f of this.food) {
+      if (f.type === FOOD_TYPE.HONEY) {
+        f.z = Number.isFinite(f.z) ? clamp(f.z, -1.2, 1.2) : clamp((((f.id * 17) % 11) - 5) * 0.16, -0.8, 0.8);
+      }
+      if (f.type === FOOD_TYPE.WATER) continue;
+      if (f.carriedBy !== null && f.carriedBy !== undefined) continue;
+      const restOff = this._foodRestOffsetMM(f.type);
+      settleItem(f, restOff);
+      const isSurface = !f.stored && f.y <= world.getSurfaceYMM(f.x) + 3.0;
+      if (isSurface && (f.type === FOOD_TYPE.SEEDS || f.type === FOOD_TYPE.PROTEIN)) {
+        f.y = world.getSurfaceYMM(f.x) - restOff;
+      } else if (f.type === FOOD_TYPE.SEEDS || f.type === FOOD_TYPE.PROTEIN) {
+        const floorY = world.findFloorYMM(f.x, f.y, WORLD.HEIGHT_MM);
+        if (floorY !== null && floorY - f.y > restOff + 0.15) {
+          const hasSupportBelow = this.food.some(
+            (o) =>
+              o.id !== f.id &&
+              o.stored &&
+              o.carriedBy === null &&
+              o.type !== FOOD_TYPE.WATER &&
+              Math.abs(o.x - f.x) < 1.3 &&
+              o.y > f.y &&
+              o.y <= f.y + 1.0
+          );
+          if (!hasSupportBelow || floorY - f.y > 3.5) {
+            f.y = floorY - restOff;
+          }
+        }
+      }
+    }
+    // Repair legacy crevice-trapped stored food caches onto open chamber floors
+    if (world.chambers && world.chambers.length > 0) {
+      for (const f of this.food) {
+        if (!f.stored || (f.carriedBy !== null && f.carriedBy !== undefined)) continue;
+        if (f.type !== FOOD_TYPE.SEEDS && f.type !== FOOD_TYPE.PROTEIN) continue;
+        const ch = world.chambers.find((c) => dist(f.x, f.y, c.x, c.y) <= c.rx + 4);
+        if (!ch) continue;
+        if (!this._isClearChamberFloorSpot(world, f.x, f.y)) {
+          const spot = this._findChamberStorageSpot(world, ch, f.type, null, f.id);
+          f.x = spot.x;
+          f.y = spot.y;
+        }
+      }
+    }
+    for (const b of this.brood) {
+      settleItem(b, 0.55);
+    }
+    for (let i = 0; i < 15; i++) {
+      if (!this._stepEntityGravity(world, 0.5)) break;
+    }
+    resolvePhysicalCollisions(this, world, 0.1, { iterations: 6 });
+  }
+}

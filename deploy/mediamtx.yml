@@ -1,0 +1,23 @@
+# MediaMTX configuration for serving antfarm as an RTSP camera on Raspberry Pi 5.
+# Ports 8556/8557 are used for RTP/RTCP instead of the default 8000/8001 so MediaMTX
+# does not collide with ArgoNVR's web server on port 8000.
+
+logLevel: info
+logDestinations: [stdout]
+
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+
+rtsp: yes
+rtspTransports: [tcp, udp]
+rtspAddress: :8554
+rtpAddress: :8556
+rtcpAddress: :8557
+
+paths:
+  antfarm:
+    source: publisher
+  antfarm_sub:
+    source: publisher

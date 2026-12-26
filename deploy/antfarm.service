@@ -1,0 +1,28 @@
+[Unit]
+Description=Pogonomyrmex barbatus Real-Time Antfarm Formicarium Daemon
+Documentation=https://github.com/local/antfarm
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+WorkingDirectory=/opt/antfarm
+Environment=ANTFARM_HOST=0.0.0.0
+Environment=ANTFARM_PORT=3000
+Environment=ANTFARM_DATA_DIR=/var/lib/antfarm
+Environment=ANTFARM_SAVE_INTERVAL=30
+Environment=ANTFARM_TIME_SCALE=1.0
+ExecStart=/usr/bin/node /opt/antfarm/src/server.mjs
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Nice=5
+StateDirectory=antfarm
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

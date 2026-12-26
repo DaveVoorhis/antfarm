@@ -1,0 +1,291 @@
+import { SIM_DEFAULTS, CASTE, WORLD } from '../config.mjs';
+import { Mulberry32 } from './prng.mjs';
+import { World } from './world.mjs';
+import { Colony } from './colony.mjs';
+import { computeEnvironment } from './biology.mjs';
+
+export class SimulationEngine {
+  constructor(options = {}) {
+    this.timeScale = options.timeScale ?? 1.0;
+    this.rng = new Mulberry32(options.seed ?? (Date.now() & 0xffffffff));
+    this.world = new World();
+    this.colony = new Colony();
+
+    this.tickCount = 0;
+    this.simTimeSec = 0;
+    this.startWallMs = Date.now();
+    this.lastSavedWallMs = null;
+    this.saveGeneration = 0;
+
+    // Monotonic versioned ring buffer so multiple SSE viewers never steal each other's terrain diffs
+    this.terrainVersion = 0;
+    this._diffLog = [];
+    this._dirtySinceSave = false;
+  }
+
+  initNewColony(seed = null) {
+    if (seed !== null) {
+      this.rng = new Mulberry32(seed);
+    }
+    const now = Date.now();
+    this.world.generateInitialTerrain(this.rng);
+    this.colony.initStarterColony(this.world, this.rng, now);
+    this.tickCount = 0;
+    this.simTimeSec = 0;
+    this.startWallMs = now;
+    this.terrainVersion++;
+    this._diffLog = [];
+    this._dirtySinceSave = true;
+  }
+
+  step(dtSec, wallDate = new Date()) {
+    if (!Number.isFinite(dtSec) || dtSec <= 0) return;
+
+    const env = computeEnvironment(wallDate);
+    this.world.stepEnvironment(dtSec, env.tempC);
+    this.colony.step(this.world, dtSec, this.rng, env, wallDate.getTime());
+
+    this.simTimeSec += dtSec;
+    this.tickCount++;
+    this._dirtySinceSave = true;
+
+    const dirty = this.world.flushDirtyCells();
+    if (dirty && dirty.length > 0) {
+      this.terrainVersion++;
+      this._diffLog.push({ v: this.terrainVersion, cells: dirty });
+      if (this._diffLog.length > SIM_DEFAULTS.DIFF_LOG_MAX) {
+        this._diffLog.shift();
+      }
+    }
+  }
+
+  feed(type, xMM, wallMs = Date.now()) {
+    const items = this.colony.addFood(this.world, type, xMM, this.rng, wallMs);
+    this._dirtySinceSave = true;
+    return items;
+  }
+
+  applyStimulus(stimulus, wallDate = new Date()) {
+    const env = computeEnvironment(wallDate);
+    return this.colony.applyStimulus(this.world, stimulus, this.rng, env, wallDate.getTime());
+  }
+
+  getEnvironment(wallDate = new Date()) {
+    return computeEnvironment(wallDate);
+  }
+
+  getTerrainDiffsSince(clientVersion) {
+    if (clientVersion >= this.terrainVersion) {
+      return { resync: false, diffs: [], latestVersion: this.terrainVersion };
+    }
+    if (this._diffLog.length === 0) {
+      // A full reset/load happened which bumped terrainVersion without populating diffs
+      return { resync: true, diffs: [], latestVersion: this.terrainVersion };
+    }
+    const oldestV = this._diffLog[0].v;
+    if (clientVersion < oldestV - 1) {
+      return { resync: true, diffs: [], latestVersion: this.terrainVersion };
+    }
+    const cells = [];
+    for (const entry of this._diffLog) {
+      if (entry.v > clientVersion) {
+        for (let i = 0; i < entry.cells.length; i++) {
+          cells.push(entry.cells[i]);
+        }
+      }
+    }
+    return { resync: false, diffs: cells, latestVersion: this.terrainVersion };
+  }
+
+  getStateSnapshot(viewerCount = 0) {
+    const now = new Date();
+    return {
+      version: 1,
+      world: {
+        widthMM: WORLD.WIDTH_MM,
+        heightMM: WORLD.HEIGHT_MM,
+        surfaceYMM: WORLD.SURFACE_Y_MM,
+        gridW: WORLD.GRID_W,
+        gridH: WORLD.GRID_H,
+        fieldW: WORLD.FIELD_W,
+        fieldH: WORLD.FIELD_H,
+        entranceX: this.world.entranceX,
+        middenX: this.world.middenX,
+        waterDish: this.world.waterDish ? { ...this.world.waterDish } : null,
+        chambers: this.world.chambers,
+      },
+      simTimeSec: this.simTimeSec,
+      tickCount: this.tickCount,
+      timeScale: this.timeScale,
+      startWallMs: this.startWallMs,
+      lastSavedWallMs: this.lastSavedWallMs,
+      saveGeneration: this.saveGeneration,
+      terrainVersion: this.terrainVersion,
+      viewerCount,
+      env: computeEnvironment(now),
+      summary: this.colony.getSummary(this.world),
+      ants: this.colony.ants.map((a) => this._packAnt(a)),
+      brood: this.colony.brood.map((b) => this._packBrood(b)),
+      food: this.colony.food.map((f) => this._packFood(f)),
+      corpses: this.colony.corpses.map((c) => this._packCorpse(c)),
+      events: this.colony.events,
+    };
+  }
+
+  getClientTickPayload(clientTerrainVersion = this.terrainVersion, viewerCount = 0, includeOverlays = false) {
+    const now = new Date();
+    const diffInfo = this.getTerrainDiffsSince(clientTerrainVersion);
+    const payload = {
+      t: now.getTime(),
+      simTimeSec: this.simTimeSec,
+      tickCount: this.tickCount,
+      terrainVersion: diffInfo.latestVersion,
+      resyncTerrain: diffInfo.resync,
+      diffs: diffInfo.diffs.length > 0 ? diffInfo.diffs : undefined,
+      viewerCount,
+      env: computeEnvironment(now),
+      lastSavedWallMs: this.lastSavedWallMs,
+      saveGeneration: this.saveGeneration,
+      summary: this.colony.getSummary(this.world),
+      ants: this.colony.ants.map((a) => this._packAnt(a)),
+      brood: this.colony.brood.map((b) => this._packBrood(b)),
+      food: this.colony.food.map((f) => this._packFood(f)),
+      corpses: this.colony.corpses.map((c) => this._packCorpse(c)),
+      chambers: this.world.chambers,
+      waterDish: this.world.waterDish ? { ...this.world.waterDish } : null,
+    };
+    if (includeOverlays) {
+      payload.overlays = this.world.getQuantizedOverlays();
+    }
+    return payload;
+  }
+
+  _packAnt(a) {
+    const packed = {
+      id: a.id,
+      c: a.caste,
+      x: Math.round(a.x * 100) / 100,
+      y: Math.round(a.y * 100) / 100,
+      z: Math.round((a.z ?? 0) * 100) / 100,
+      a: Math.round(a.angle * 1000) / 1000,
+      fl: a.facingLeft ? 1 : 0,
+      ha: Math.round((a.headAngle ?? a.angle) * 1000) / 1000,
+      ga: Math.round((a.gasterAngle ?? a.angle) * 1000) / 1000,
+      sp: Math.round(a.speed * 100) / 100,
+      lp: Math.round(a.legPhase * 100) / 100,
+      tp: a.turnProgress >= 0 ? Math.round(a.turnProgress * 1000) / 1000 : -1,
+      age: Math.round(a.ageSec),
+      e: Math.round(a.energy * 1000) / 1000,
+      cc: Math.round(a.cropCarbs * 1000) / 1000,
+      cp: Math.round(a.cropProtein * 1000) / 1000,
+      h: Math.round(a.hydration * 1000) / 1000,
+      st: a.state,
+      ca: a.carrying,
+      cm: a.carryingMeta,
+      pid: a.partnerId,
+      isCallow: a.caste === CASTE.WORKER && a.ageSec < 36 * 3600,
+    };
+    if (a.turnProgress >= 0) {
+      packed.td = a.turnDir === 1 ? 1 : -1;
+      packed.tf = Math.round((a.turnFromAngle ?? a.angle) * 1000) / 1000;
+      packed.tt = Math.round((a.turnToAngle ?? a.angle) * 1000) / 1000;
+      packed.tfl = a.turnFromFacingLeft ? 1 : 0;
+      packed.ta = Math.round((a.turnArcScale ?? 1.0) * 100) / 100;
+    }
+    if ((a.alarmTimer || 0) > 0.05) {
+      packed.al = 1;
+    }
+    if ((a.pauseKind || 0) > 0) {
+      packed.pa = a.pauseKind;
+    }
+    if (a.surfacePlane === 1 || a.surfacePlane === -1) {
+      packed.sf = a.surfacePlane;
+    }
+    return packed;
+  }
+
+  _packBrood(b) {
+    const out = {
+      id: b.id,
+      s: b.stage,
+      x: Math.round(b.x * 100) / 100,
+      y: Math.round(b.y * 100) / 100,
+      p: Math.round(b.progress * 100) / 100,
+      n: Math.round(b.nutrition * 100) / 100,
+      cb: b.carriedBy,
+    };
+    if (Number.isFinite(b.z)) {
+      out.z = Math.round(b.z * 100) / 100;
+    }
+    return out;
+  }
+
+  _packFood(f) {
+    const out = {
+      id: f.id,
+      t: f.type,
+      x: Math.round(f.x * 100) / 100,
+      y: Math.round(f.y * 100) / 100,
+      m: Math.round(f.mass * 100) / 100,
+      mm: f.maxMass,
+      sp: f.spoiled,
+      sr: f.stored,
+      cb: f.carriedBy,
+    };
+    if (Number.isFinite(f.z)) {
+      out.z = Math.round(f.z * 100) / 100;
+    }
+    return out;
+  }
+
+  _packCorpse(c) {
+    const out = {
+      id: c.id,
+      c: c.caste,
+      x: Math.round(c.x * 100) / 100,
+      y: Math.round(c.y * 100) / 100,
+      a: Math.round(c.angle * 100) / 100,
+      om: c.onMidden,
+      cb: c.carriedBy,
+    };
+    if (Number.isFinite(c.z)) {
+      out.z = Math.round(c.z * 100) / 100;
+    }
+    return out;
+  }
+
+  exportSnapshot() {
+    return {
+      meta: {
+        format: 'antfarm-v1',
+        savedAtWallMs: Date.now(),
+        startWallMs: this.startWallMs,
+        simTimeSec: this.simTimeSec,
+        tickCount: this.tickCount,
+        rngState: this.rng.getState(),
+        worldMeta: this.world.getMetadata(),
+        colony: this.colony.serialize(),
+      },
+      worldBinary: this.world.serializeBinary(),
+    };
+  }
+
+  importSnapshot(snapshot, saveGeneration = 0) {
+    const { meta, worldBinary } = snapshot;
+    this.world.setMetadata(meta.worldMeta || {});
+    this.world.deserializeBinary(worldBinary);
+    this.world.purgeUndergroundSpoil(false);
+    this.world.settleDetachedSoilGrains(false);
+    this.colony.deserialize(meta.colony || {});
+    this.colony.sanitizeLoadedState(this.world);
+    this.rng.setState(meta.rngState ?? 0x51a7f00d);
+    this.simTimeSec = meta.simTimeSec ?? 0;
+    this.tickCount = meta.tickCount ?? 0;
+    this.startWallMs = meta.startWallMs ?? Date.now();
+    this.lastSavedWallMs = meta.savedAtWallMs ?? Date.now();
+    this.saveGeneration = saveGeneration;
+    this.terrainVersion++;
+    this._diffLog = [];
+    this._dirtySinceSave = false;
+  }
+}

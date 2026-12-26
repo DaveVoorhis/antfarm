@@ -1,0 +1,13 @@
+# Ignore runtime state and checkpoints
+/data/
+node_modules/
+
+# Ignore environment files and logs
+.env
+*.log
+
+# Ignore local OS and IDE cruft
+.DS_Store
+*~
+/.idea/
+*.iml
