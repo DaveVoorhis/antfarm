@@ -316,14 +316,11 @@ export class World {
         }
       }
     }
-    if (
+    return (
       !this.isOpenShaftMouthAt(xMM) &&
       Math.abs(yMM - (this.getSurfaceYMM(xMM) - clearance)) < 1.15 &&
       Math.abs(Math.sin(angle)) < 0.7
-    ) {
-      return true;
-    }
-    return false;
+    );
   }
 
   hasClearLine(x0, y0, x1, y1, stepMM = 0.4) {
@@ -1003,8 +1000,9 @@ export class World {
         if (this.soilType[gy * GRID_W + gx] === SOIL.AIR) {
           this.soilType[gy * GRID_W + gx] = SOIL.SPOIL;
           // Mix sand & deeper loam flecks for realistic excavated mound
-          const deeper = rng.chance(0.32) ? rng.int(68, 118) : clamp(baseVariant + rng.int(-14, 24), 4, 63);
-          this.soilVariant[gy * GRID_W + gx] = deeper;
+          this.soilVariant[gy * GRID_W + gx] = rng.chance(0.32)
+            ? rng.int(68, 118)
+            : clamp(baseVariant + rng.int(-14, 24), 4, 63);
         }
       }
     }
@@ -1447,30 +1445,76 @@ export class World {
 
   /**
    * Check whether a candidate point has enough solid soil clearance from existing tunnels & stones.
+   * When approachAngle is provided, ignores the incoming tunnel's own face and corridor behind (xMM, yMM).
    */
-  isAreaClearOfTunnels(xMM, yMM, checkRadiusMM = 7.0, ignoreX = null, ignoreY = null) {
+  isAreaClearOfTunnels(xMM, yMM, checkRadiusMM = 7.0, ignoreX = null, ignoreY = null, approachAngle = null) {
     if (xMM < 18 || xMM > WIDTH_MM - 18) return false;
     const surf = this.getNaturalSurfaceYMM(xMM);
     if (yMM < surf + 16 || yMM > HEIGHT_MM - 20) return false;
+
+    if (checkRadiusMM >= 9.0) {
+      for (const ch of this.chambers) {
+        if (
+          Math.abs(xMM - ch.x) < ch.rx + Math.max(8.0, checkRadiusMM * 0.85) &&
+          Math.abs(yMM - ch.y) < ch.ry + 6.5
+        ) {
+          return false;
+        }
+      }
+    }
+
+    const hasApproach = typeof approachAngle === 'number' && Number.isFinite(approachAngle);
+    const ux = hasApproach ? Math.cos(approachAngle) : 0;
+    const uy = hasApproach ? Math.sin(approachAngle) : 0;
+    const hasIgnore = ignoreX !== null && ignoreY !== null;
+    const segDx = hasIgnore ? xMM - ignoreX : 0;
+    const segDy = hasIgnore ? yMM - ignoreY : 0;
+    const segLen2 = segDx * segDx + segDy * segDy;
 
     const minGx = Math.max(4, this.mmToCellX(xMM - checkRadiusMM));
     const maxGx = Math.min(GRID_W - 5, this.mmToCellX(xMM + checkRadiusMM));
     const minGy = Math.max(4, this.mmToCellY(yMM - checkRadiusMM));
     const maxGy = Math.min(GRID_H - 5, this.mmToCellY(yMM + checkRadiusMM));
     let stoneHits = 0;
+    let coreStoneHits = 0;
 
     for (let gy = minGy; gy <= maxGy; gy += 2) {
       for (let gx = minGx; gx <= maxGx; gx += 2) {
         const px = gx / CELLS_PER_MM;
         const py = gy / CELLS_PER_MM;
-        if (Math.hypot(px - xMM, py - yMM) > checkRadiusMM) continue;
-        if (ignoreX !== null && Math.hypot(px - ignoreX, py - ignoreY) < 4.5) continue;
+        const relX = px - xMM;
+        const relY = py - yMM;
+        const dCenter = Math.hypot(relX, relY);
+        if (dCenter > checkRadiusMM) continue;
+
+        let ignored = false;
+        if (hasApproach) {
+          const along = relX * ux + relY * uy;
+          const perp = Math.abs(-relX * uy + relY * ux);
+          if (dCenter <= 5.8 || (along <= 5.8 && along >= -checkRadiusMM - 2 && perp <= 6.2)) {
+            ignored = true;
+          } else if (hasIgnore) {
+            const tProj =
+              segLen2 > 1e-6
+                ? clamp(((px - ignoreX) * segDx + (py - ignoreY) * segDy) / segLen2, 0, 1)
+                : 0;
+            const sx = ignoreX + segDx * tProj;
+            const sy = ignoreY + segDy * tProj;
+            if (Math.hypot(px - sx, py - sy) <= 5.5) ignored = true;
+          }
+        } else if (hasIgnore && Math.hypot(px - ignoreX, py - ignoreY) < 4.5) {
+          ignored = true;
+        }
+
         const t = this.soilType[gy * GRID_W + gx];
-        if (t === SOIL.AIR) return false;
-        if (t === SOIL.STONE) stoneHits++;
+        if (!ignored && t === SOIL.AIR) return false;
+        if (t === SOIL.STONE || t === SOIL.GRAVEL) {
+          stoneHits++;
+          if (dCenter <= 5.0) coreStoneHits++;
+        }
       }
     }
-    return stoneHits < 6;
+    return stoneHits < 14 && coreStoneHits < 4;
   }
 
   /**
@@ -1500,12 +1544,15 @@ export class World {
    */
   getCraterSideBias() {
     const dish = this.waterDish;
+    const extra = clamp((this._subterraneanOpenCells - 6000) / 29000, 0, 1) * 24;
+    const outer = 24 + extra;
     const meanRelHeight = (xStart, xEnd) => {
       let sum = 0;
       let count = 0;
       for (let x = xStart; x <= xEnd; x += 1.0) {
         if (x < 8 || x > WIDTH_MM - 8) continue;
         if (dish && Math.abs(x - dish.x) < dish.widthMM * 0.65) continue;
+        if (Math.abs(x - this.middenX) < 16) continue;
         const gx = clamp(this.mmToCellX(x), 0, GRID_W - 1);
         sum += this.getNaturalSurfaceYMM(x) - this.surfaceY[gx];
         count++;
@@ -1513,8 +1560,8 @@ export class World {
       return count > 0 ? sum / count : null;
     };
 
-    const leftH = meanRelHeight(this.entranceX - 24, this.entranceX - 12);
-    const rightH = meanRelHeight(this.entranceX + 12, this.entranceX + 24);
+    const leftH = meanRelHeight(this.entranceX - outer, this.entranceX - 12);
+    const rightH = meanRelHeight(this.entranceX + 12, this.entranceX + outer);
     if (leftH === null && rightH === null) return 0;
     if (leftH === null) return 1;
     if (rightH === null) return -1;

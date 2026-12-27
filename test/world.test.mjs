@@ -400,3 +400,92 @@ test('settleDetachedSoilGrains drops tiny crumbs, preserves cohesive soil sectio
   assert.equal(world.soilType[(natGy - 6) * WORLD.GRID_W + spGx], SOIL.AIR, 'overhanging spoil top should drop');
   assert.equal(world.soilType[(natGy - 1) * WORLD.GRID_W + spGx], SOIL.SPOIL, 'overhanging spoil should land on surface');
 });
+
+test('isAreaClearOfTunnels ignores incoming tunnel corridor with approachAngle and enforces chamber separation', () => {
+  const rng = new Mulberry32(909);
+  const world = new World();
+  world.generateInitialTerrain(rng);
+
+  // Normalize test region to clean loam so random stones do not skew assertions
+  for (let gy = world.mmToCellY(85); gy <= world.mmToCellY(140); gy++) {
+    for (let gx = world.mmToCellX(150); gx <= world.mmToCellX(245); gx++) {
+      world._setCell(gx, gy, SOIL.LOAM, 80, false);
+    }
+  }
+  world._carveTunnelSegment(160, 110, 200, 110, 4.0, rng, false);
+
+  assert.equal(world.isAreaClearOfTunnels(200, 110, 11.0, 191, 110), false, 'without approachAngle, own tunnel air rejects area');
+  assert.equal(world.isAreaClearOfTunnels(200, 110, 11.0, 191, 110, 0), true, 'with approachAngle, own incoming shaft should be ignored');
+
+  // Air pocket ahead of the tip (> 5.8 mm) must reject
+  for (let gy = world.mmToCellY(108.5); gy <= world.mmToCellY(111.5); gy++) {
+    for (let gx = world.mmToCellX(207.5); gx <= world.mmToCellX(210.5); gx++) {
+      world._setCell(gx, gy, SOIL.AIR, 0, false);
+    }
+  }
+  assert.equal(world.isAreaClearOfTunnels(200, 110, 11.0, 191, 110, 0), false, 'air pocket ahead of tip must be rejected');
+
+  // Restore ahead pocket, place side pocket (> 6.2 mm perpendicular)
+  for (let gy = world.mmToCellY(108.5); gy <= world.mmToCellY(111.5); gy++) {
+    for (let gx = world.mmToCellX(207.5); gx <= world.mmToCellX(210.5); gx++) {
+      world._setCell(gx, gy, SOIL.LOAM, 80, false);
+    }
+  }
+  for (let gy = world.mmToCellY(117.5); gy <= world.mmToCellY(120.5); gy++) {
+    for (let gx = world.mmToCellX(198.5); gx <= world.mmToCellX(201.5); gx++) {
+      world._setCell(gx, gy, SOIL.AIR, 0, false);
+    }
+  }
+  assert.equal(world.isAreaClearOfTunnels(200, 110, 11.0, 191, 110, 0), false, 'side air pocket must be rejected');
+
+  // Restore side pocket and verify existing chamber separation check
+  for (let gy = world.mmToCellY(117.5); gy <= world.mmToCellY(120.5); gy++) {
+    for (let gx = world.mmToCellX(198.5); gx <= world.mmToCellX(201.5); gx++) {
+      world._setCell(gx, gy, SOIL.LOAM, 80, false);
+    }
+  }
+  world.chambers.push({ id: 'ch_1', type: 'royal', x: 222, y: 110, rx: 14, ry: 6, floorY: 113.5 });
+  assert.equal(world.isAreaClearOfTunnels(200, 110, 11.0, 191, 110, 0), false, 'too-close existing chamber must be rejected');
+});
+
+test('getCraterSideBias widens sampled apron with excavated volume and ignores midden', () => {
+  const rng = new Mulberry32(919);
+  const world = new World();
+  world.generateInitialTerrain(rng);
+  const entX = world.entranceX;
+
+  // Place a spoil ridge at entranceX + 34..39 (outside the default 24 mm apron)
+  for (let x = entX + 34; x <= entX + 39; x += 0.5) {
+    const gx = world.mmToCellX(x);
+    const natGy = Math.floor(world.getNaturalSurfaceYMM(x) * WORLD.CELLS_PER_MM);
+    for (let gy = natGy - 10; gy < natGy; gy++) {
+      world._setCell(gx, gy, SOIL.SPOIL, 24, false);
+    }
+    world.recomputeSurfaceColumn(gx);
+  }
+  world._subterraneanOpenCells = 0;
+  assert.equal(world.getCraterSideBias(), 0, 'outer ridge should be outside small-nest 24 mm apron');
+
+  world._subterraneanOpenCells = 30000;
+  assert.equal(world.getCraterSideBias(), -1, 'expanded apron should detect right outer ridge and bias left');
+
+  // Clear ridge, place huge spoil mound right at middenX; bias should remain balanced (0)
+  for (let x = entX + 34; x <= entX + 39; x += 0.5) {
+    const gx = world.mmToCellX(x);
+    const natGy = Math.floor(world.getNaturalSurfaceYMM(x) * WORLD.CELLS_PER_MM);
+    for (let gy = natGy - 10; gy < natGy; gy++) {
+      world._setCell(gx, gy, SOIL.AIR, 0, false);
+    }
+    world.recomputeSurfaceColumn(gx);
+  }
+  for (let x = world.middenX - 6; x <= world.middenX + 6; x += 0.5) {
+    const gx = world.mmToCellX(x);
+    const natGy = Math.floor(world.getNaturalSurfaceYMM(x) * WORLD.CELLS_PER_MM);
+    for (let gy = natGy - 12; gy < natGy; gy++) {
+      world._setCell(gx, gy, SOIL.SPOIL, 24, false);
+    }
+    world.recomputeSurfaceColumn(gx);
+  }
+  world._subterraneanOpenCells = 35000;
+  assert.equal(world.getCraterSideBias(), 0, 'midden mound must be ignored by crater side bias');
+});

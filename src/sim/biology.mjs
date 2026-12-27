@@ -5,6 +5,15 @@ export const DAY_SEC = 86400;
 export const BIO = Object.freeze({
   CARRYING_CAPACITY: 200, // max ants + brood
 
+  // Nest architecture & expansion bounds (calibrated to 320x210x12 mm formicarium)
+  MAX_CHAMBERS: 14,
+  NEST_BASE_OPEN_CELLS: 2400,
+  NEST_OPEN_CELLS_PER_ANT: 165,
+  NEST_OPEN_CELLS_PER_BROOD: 40,
+  MAX_EXCAVATED_CELLS: 35000, // ~24% of diggable soil cross-section
+  MAX_CHAMBER_RX: 19.5,
+  MAX_CHAMBER_RY: 7.6,
+
   // Thermal reference & exponential Q10 coefficients (Lighton 1993, 1994)
   REF_TEMP_C: 21.5,
   METABOLIC_Q10: 2.1,
@@ -175,8 +184,8 @@ export function computeEnvironment(wallDate = new Date()) {
     wallDate.getSeconds() / 3600;
 
   // Daylight curve: dim at night (~0.08), dawn around 6-8, peak midday 12-16, dusk 18-20
-  let light = 0.08;
-  let phase = 'night';
+  let light;
+  let phase;
   if (hour >= 5.5 && hour < 7.8) {
     const t = (hour - 5.5) / 2.3;
     light = 0.08 + smooth01(t) * 0.62;

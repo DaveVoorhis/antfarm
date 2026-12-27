@@ -3051,3 +3051,210 @@ test('Queen tending: royal retinue grooms/antennates, feeds proactively, places 
   assert.equal(legacy.ants[0]._trailFollowDir, 0);
   assert.equal(legacy.ants[0]._layFoodTrail, false);
 });
+
+test('Realistic nest expansion scales target space, unlocks >7 chambers across both wings, respects MAX_CHAMBERS, and keeps nodes out of rock', () => {
+  const { rng, world, colony } = makeStarter(4242);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+
+  // Target open cells scale with living ants + brood and cap at MAX_EXCAVATED_CELLS
+  const tStarter = colony._getTargetOpenCells();
+  colony.brood.push({ id: 900, stage: BROOD_STAGE.EGG, x: entX, y: entY, progress: 0, nutrition: 1, drySec: 0, carriedBy: null });
+  assert.equal(colony._getTargetOpenCells(), tStarter + BIO.NEST_OPEN_CELLS_PER_BROOD);
+  colony.ants[1].state = ANT_STATE.DEAD;
+  assert.equal(colony._getTargetOpenCells(), tStarter + BIO.NEST_OPEN_CELLS_PER_BROOD - BIO.NEST_OPEN_CELLS_PER_ANT);
+  colony.ants[1].state = ANT_STATE.REST;
+  assert.equal(colony._getDesiredActiveDigTips(), 1);
+
+  // Grow to a mature colony (~140 workers) and confirm parallel tips & MAX_EXCAVATED_CELLS cap
+  for (let i = 0; i < 40; i++) {
+    colony.ants.push(colony._createAnt(CASTE.WORKER, entX, entY - 0.8, 0, 35 * DAY_SEC, rng));
+  }
+  assert.equal(colony._getDesiredActiveDigTips(), 2);
+  for (let i = 0; i < 90; i++) {
+    colony.ants.push(colony._createAnt(CASTE.WORKER, entX, entY - 0.8, 0, 35 * DAY_SEC, rng));
+  }
+  assert.equal(colony._getDesiredActiveDigTips(), 3);
+  assert.ok(colony._getTargetOpenCells() <= BIO.MAX_EXCAVATED_CELLS, 'target open cells should cap at MAX_EXCAVATED_CELLS');
+
+  // Carve a founding shaft + royal chamber so expansion proceeds directly through _maintainDigTips + _excavateAtTip
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 38, 4.0, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 38, 14.5, 6.0, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'shaft_mid', x: entX, y: entY + 19, parentId: 'surface_entry' },
+    { id: 'node_ch_1', x: royal.x, y: royal.y + royal.ry * 0.2, parentId: 'shaft_mid' },
+  ];
+  world.recomputeSurfaceProfile();
+  world.recountOpenCells();
+  colony.digTips = [];
+
+  let maxParallelTips = 0;
+  for (let step = 0; step < 3000; step++) {
+    if (step % 15 === 0) {
+      colony._maintainDigTips(world, rng);
+    }
+    if (colony.digTips.length > maxParallelTips) maxParallelTips = colony.digTips.length;
+    if (colony.digTips.length === 0) {
+      colony._maintainDigTips(world, rng);
+      if (colony.digTips.length === 0) break;
+    }
+    const active = [...colony.digTips];
+    for (const tip of active) {
+      if (colony.digTips.includes(tip)) {
+        colony._excavateAtTip(world, tip, rng, 1_700_000_000_000 + step * 1000);
+      }
+    }
+    if (world.getSubterraneanOpenCells() >= colony._getTargetOpenCells() && world.chambers.length >= 10) {
+      break;
+    }
+  }
+
+  assert.ok(maxParallelTips >= 2, `expected parallel dig tips for mature colony, got max=${maxParallelTips}`);
+  assert.ok(world.chambers.length > 7, `expected expansion past old 7-chamber cap, got ${world.chambers.length}`);
+  assert.ok(world.chambers.length <= BIO.MAX_CHAMBERS, `expected chambers <= ${BIO.MAX_CHAMBERS}, got ${world.chambers.length}`);
+
+  const leftCh = world.chambers.filter((c) => c.x < entX - 10).length;
+  const rightCh = world.chambers.filter((c) => c.x > entX + 10).length;
+  assert.ok(leftCh >= 1 && rightCh >= 1, `expected chambers on both wings of entranceX=${entX}, got left=${leftCh}, right=${rightCh}`);
+  for (const n of world.shaftNodes) {
+    const s = world.getSoilMM(n.x, n.y);
+    assert.ok(s !== SOIL.STONE && s !== SOIL.GRAVEL, `node ${n.id} placed inside rock (soil=${s})`);
+  }
+});
+
+test('Chamber enlargement grows existing chamber, connecting tunnel shortens graph path, and sanitizeLoadedState cleans invalid tips', () => {
+  const { rng, world, colony } = makeStarter(5151);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+
+  // Clean loam canvas so enlargement and connector geometry are deterministic
+  for (let gy = world.mmToCellY(entY + 12); gy <= world.mmToCellY(190); gy++) {
+    for (let gx = world.mmToCellX(25); gx <= world.mmToCellX(295); gx++) {
+      world._setCell(gx, gy, SOIL.LOAM, 80, false);
+    }
+  }
+  world.recomputeSurfaceProfile();
+
+  // 1. Chamber enlargement grows rx/ry without adding a chamber
+  const ch1 = world.carveChamber('royal', entX, entY + 42, 13.0, 5.5, false);
+  const ch2 = world.carveChamber('granary', entX - 65, entY + 42, 13.0, 5.5, false);
+  const ch3 = world.carveChamber('nursery', entX + 65, entY + 42, 13.0, 5.5, false);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, ch1.y, 4.0, rng, false);
+  world._carveTunnelSegment(ch1.x, ch1.y, ch2.x, ch2.y, 4.0, rng, false);
+  world._carveTunnelSegment(ch1.x, ch1.y, ch3.x, ch3.y, 4.0, rng, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: ch1.x, y: ch1.y, parentId: 'surface_entry' },
+    { id: 'node_ch_2', x: ch2.x, y: ch2.y, parentId: 'node_ch_1' },
+    { id: 'node_ch_3', x: ch3.x, y: ch3.y, parentId: 'node_ch_1' },
+  ];
+  world.recountOpenCells();
+  colony.digTips = [];
+
+  const origRx = ch1.rx;
+  const origRy = ch1.ry;
+  const spawnedEnlarge = colony._spawnChamberEnlargement(world, rng);
+  assert.equal(spawnedEnlarge, true, 'expected _spawnChamberEnlargement to succeed with 3 clear chambers');
+  const enlargeTip = colony.digTips[0];
+  assert.ok(enlargeTip.enlargeChamberId, 'enlargement tip should set enlargeChamberId');
+  const targetCh = world.chambers.find((c) => c.id === enlargeTip.enlargeChamberId);
+  const targetOrigRx = targetCh.rx;
+  const targetOrigRy = targetCh.ry;
+  for (let i = 0; i < 400 && colony.digTips.length > 0; i++) {
+    colony._excavateAtTip(world, enlargeTip, rng, 1_700_000_000_000 + i * 500);
+  }
+  assert.equal(world.chambers.length, 3, 'enlargement must not add a duplicate chamber');
+  assert.ok(targetCh.rx > targetOrigRx && targetCh.rx <= BIO.MAX_CHAMBER_RX, `expected enlarged rx (${targetOrigRx} -> ${targetCh.rx})`);
+  assert.ok(targetCh.ry > targetOrigRy && targetCh.ry <= BIO.MAX_CHAMBER_RY, `expected enlarged ry (${targetOrigRy} -> ${targetCh.ry})`);
+  assert.equal(origRx, 13.0);
+  assert.equal(origRy, 5.5);
+
+  // 2. Connecting tunnel links spatially close, graph-distant chambers in a U-shape
+  const ch4 = world.carveChamber('living', entX - 24, entY + 86, 12.5, 5.5, false);
+  const ch5 = world.carveChamber('living', entX + 24, entY + 86, 12.5, 5.5, false);
+  world._carveTunnelSegment(ch2.x, ch2.y, ch4.x, ch4.y, 4.0, rng, false);
+  world._carveTunnelSegment(ch3.x, ch3.y, ch5.x, ch5.y, 4.0, rng, false);
+  world.shaftNodes.push(
+    { id: 'node_ch_4', x: ch4.x, y: ch4.y, parentId: 'node_ch_2' },
+    { id: 'node_ch_5', x: ch5.x, y: ch5.y, parentId: 'node_ch_3' }
+  );
+  world.recountOpenCells();
+
+  const pathDistOf = () => {
+    const { byId } = colony._buildNodeGraph(world);
+    const p = colony._findNodePath(world, 'node_ch_4', 'node_ch_5');
+    if (!p) return Infinity;
+    let sum = 0;
+    for (let k = 0; k < p.length - 1; k++) {
+      const a = byId.get(p[k]);
+      const b = byId.get(p[k + 1]);
+      sum += Math.hypot(b.x - a.x, b.y - a.y);
+    }
+    return sum;
+  };
+  const beforePathDist = pathDistOf();
+  const spawnedConn = colony._spawnConnectingTunnel(world, rng);
+  assert.equal(spawnedConn, true, 'expected _spawnConnectingTunnel to link ch_4 and ch_5');
+  const connTip = colony.digTips[0];
+  assert.equal(connTip.isConnector, true);
+  for (let i = 0; i < 400 && colony.digTips.length > 0; i++) {
+    colony._excavateAtTip(world, connTip, rng, 1_700_000_000_000 + i * 500);
+  }
+  const afterPathDist = pathDistOf();
+  assert.ok(afterPathDist < beforePathDist * 0.65, `expected connecting tunnel to shorten path (${beforePathDist.toFixed(1)} -> ${afterPathDist.toFixed(1)})`);
+
+  // 3. sanitizeLoadedState removes invalid enlargeChamberId / goalChamberId tips
+  colony.digTips = [
+    { id: 901, mode: 'chamber', enlargeChamberId: 'ch_nonexistent', x: ch1.x, y: ch1.y, angle: 0, parentNodeId: 'node_ch_1' },
+    { id: 902, mode: 'tunnel', isConnector: true, goalChamberId: 'ch_gone', x: ch1.x, y: ch1.y, angle: 0, parentNodeId: 'node_ch_1' },
+  ];
+  colony.sanitizeLoadedState(world);
+  assert.equal(colony.digTips.length, 0, 'invalid enlargeChamberId/goalChamberId tips should be removed on load');
+});
+
+test('Spoil apron widens with excavated volume while avoiding dish and midden, and _selectRestChamber distributes workers', () => {
+  const { rng, world, colony } = makeStarter(6262);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+
+  world._subterraneanOpenCells = 3000;
+  let smallSum = 0;
+  for (let i = 0; i < 120; i++) {
+    const dx = colony._chooseSpoilDumpX(world, rng);
+    assert.ok(Math.abs(dx - world.waterDish.x) >= world.waterDish.widthMM * 0.5 + 2.0, `dumpX ${dx} too close to water dish`);
+    assert.ok(Math.abs(dx - world.middenX) >= 16, `dumpX ${dx} too close to midden`);
+    smallSum += Math.abs(dx - entX);
+  }
+
+  world._subterraneanOpenCells = 32000;
+  let largeSum = 0;
+  for (let i = 0; i < 120; i++) {
+    const dx = colony._chooseSpoilDumpX(world, rng);
+    assert.ok(Math.abs(dx - world.waterDish.x) >= world.waterDish.widthMM * 0.5 + 2.0, `dumpX ${dx} too close to water dish`);
+    assert.ok(Math.abs(dx - world.middenX) >= 16, `dumpX ${dx} too close to midden`);
+    largeSum += Math.abs(dx - entX);
+  }
+  assert.ok(largeSum / 120 > smallSum / 120 + 8, `expected wider crater apron for large burrow: small=${(smallSum / 120).toFixed(1)}, large=${(largeSum / 120).toFixed(1)}`);
+
+  // Distribute 40 workers (mix of nurses and older workers) across living, nursery, and royal chambers, avoiding granary
+  world.chambers = [
+    { id: 'ch_1', type: 'royal', x: entX, y: entY + 60, rx: 14, ry: 6, floorY: entY + 63.5 },
+    { id: 'ch_2', type: 'granary', x: entX - 45, y: entY + 35, rx: 14, ry: 5.5, floorY: entY + 38.2 },
+    { id: 'ch_3', type: 'nursery', x: entX + 45, y: entY + 70, rx: 14, ry: 6, floorY: entY + 73.5 },
+    { id: 'ch_4', type: 'living', x: entX - 50, y: entY + 80, rx: 14, ry: 6, floorY: entY + 83.5 },
+  ];
+  colony.ants = [];
+  const distCounts = new Map();
+  for (let i = 0; i < 40; i++) {
+    const age = i < 16 ? 10 * DAY_SEC : 45 * DAY_SEC;
+    const w = colony._createAnt(CASTE.WORKER, entX, entY + 60, 0, age, rng);
+    colony.ants.push(w);
+    const chosen = colony._selectRestChamber(w, world, rng);
+    assert.notEqual(chosen.type, 'granary', 'workers should avoid resting in granary when other chambers exist');
+    distCounts.set(chosen.id, (distCounts.get(chosen.id) || 0) + 1);
+  }
+  assert.ok((distCounts.get('ch_3') || 0) >= 5, `expected workers in nursery, got ${distCounts.get('ch_3') || 0}`);
+  assert.ok((distCounts.get('ch_4') || 0) >= 5, `expected workers in living chamber, got ${distCounts.get('ch_4') || 0}`);
+  assert.ok((distCounts.get('ch_1') || 0) < 28, `expected resting workers distributed out of royal chamber, got ${distCounts.get('ch_1') || 0}`);
+});

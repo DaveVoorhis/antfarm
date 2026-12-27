@@ -1893,7 +1893,8 @@ export class Colony {
       else if (ch.type === 'nursery') nurseries++;
     }
     if (depth < 58 || m < 0.46) {
-      return granaries < 2 ? 'granary' : 'living';
+      const maxGranaries = Math.max(2, Math.ceil((world.chambers.length + 1) * 0.34));
+      return granaries < maxGranaries ? 'granary' : 'living';
     }
     if (nurseries <= granaries) return 'nursery';
     return rng && rng.chance(0.6) ? 'nursery' : 'living';
@@ -1945,6 +1946,67 @@ export class Colony {
         curRoyal.type = 'granary';
       }
     }
+  }
+
+  _selectRestChamber(ant, world, rng = null, excludeChamberId = null) {
+    const chambers = world?.chambers || [];
+    if (chambers.length === 0) return null;
+    const nonGranary = chambers.filter((c) => c.type !== 'granary' && c.id !== excludeChamberId);
+    const nonExcluded = chambers.filter((c) => c.id !== excludeChamberId);
+    const pool = nonGranary.length > 0 ? nonGranary : nonExcluded.length > 0 ? nonExcluded : chambers;
+    if (pool.length === 1) {
+      if (excludeChamberId === null || ant.homeChamberId === null) {
+        ant.homeChamberId = pool[0].id;
+      }
+      return pool[0];
+    }
+
+    const counts = new Map();
+    for (const o of this.ants) {
+      if (o.state === ANT_STATE.DEAD || o.caste !== CASTE.WORKER || o.id === ant.id) continue;
+      if (o.homeChamberId) {
+        counts.set(o.homeChamberId, (counts.get(o.homeChamberId) || 0) + 1);
+      } else if (o.state === ANT_STATE.REST) {
+        const inside = chambers.find((c) => dist(o.x, o.y, c.x, c.y) <= c.rx + 2);
+        if (inside) counts.set(inside.id, (counts.get(inside.id) || 0) + 1);
+      }
+    }
+    const density = (ch) => (counts.get(ch.id) || 0) / Math.max(8, ch.rx);
+
+    const homeCh = ant.homeChamberId ? pool.find((c) => c.id === ant.homeChamberId) : null;
+    if (homeCh) {
+      const overcrowdedRoyal =
+        homeCh.type === 'royal' &&
+        pool.some(
+          (o) =>
+            (o.type === 'living' || o.type === 'nursery') &&
+            density(homeCh) > density(o) + 0.55
+        );
+      if (!overcrowdedRoyal) return homeCh;
+    }
+
+    const isNurse = ant.ageSec < BIO.NURSE_MAX_AGE_SEC;
+    let chosen = pool[0];
+    let bestScore = Infinity;
+    for (const ch of pool) {
+      let roleBias = 0;
+      if (isNurse) {
+        if (ch.type === 'nursery') roleBias = -0.25;
+        else if (ch.type === 'royal') roleBias = -0.12;
+      } else {
+        if (ch.type === 'living') roleBias = -0.22;
+        else if (ch.type === 'royal') roleBias = 0.15;
+      }
+      const score = density(ch) + roleBias + (rng ? rng.range(0, 0.15) : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        chosen = ch;
+      }
+    }
+    if (excludeChamberId === null || ant.homeChamberId === null) {
+      ant.homeChamberId = chosen.id;
+    }
+    return chosen;
   }
 
   getAntSegmentPoints(ant, testAngle = ant.angle, testHeadAngle = ant.headAngle, testGasterAngle = ant.gasterAngle) {
@@ -2373,7 +2435,7 @@ export class Colony {
             ant.state = this._defaultRoleState(ant, rng, world, env, avgEnergy);
             ant.stateTimer = rng.range(14, 38);
           } else {
-            const ch = world.chambers.find((c) => c.id === ant.homeChamberId) || royal;
+            const ch = this._selectRestChamber(ant, world, rng) || royal;
             if (ch) {
               // Social aggregation (thigmotaxis) near queen or fellow resting ants
               const restMate =
@@ -2961,7 +3023,7 @@ export class Colony {
           if (ant.y <= world.getSurfaceYMM(ant.x) + 2.5 && moveDt >= 0.05) {
             world.depositPheromone('home', ant.x, ant.y, 0.015);
           }
-          const home = world.chambers.find((c) => c.id === ant.homeChamberId) || royal;
+          const home = this._selectRestChamber(ant, world, rng) || royal;
           if (home) {
             this._setDestination(
               ant,
@@ -3223,7 +3285,7 @@ export class Colony {
             food.mass -= sip;
             ant.cropCarbs = Math.min(1.0, ant.cropCarbs + sip * food.carbs * 1.2);
             ant.cropProtein = Math.min(1.0, ant.cropProtein + sip * food.protein * 1.2);
-            ant.hydration = Math.min(1.0, ant.hydration + sip * food.water * 1.0);
+            ant.hydration = Math.min(1.0, ant.hydration + sip * food.water);
             if (food.mass <= 0.05) {
               this.food = this.food.filter((f) => f.id !== food.id);
             }
@@ -3582,8 +3644,7 @@ export class Colony {
           } else {
             ant.state = ANT_STATE.REST;
             const restCh =
-              (royal && (!destChamber || royal.id !== destChamber.id) ? royal : null) ||
-              world.chambers.find((c) => c.id === ant.homeChamberId) ||
+              this._selectRestChamber(ant, world, rng, destChamber ? destChamber.id : null) ||
               royal ||
               destChamber;
             if (restCh) {
@@ -3622,12 +3683,7 @@ export class Colony {
           break;
         }
         if (ant.carrying === CARRY.SOIL) {
-          const bias = world.getCraterSideBias();
-          const side = bias !== 0 && rng.chance(0.72) ? bias : rng.chance(0.5) ? -1 : 1;
-          let dumpX = clamp(world.entranceX + side * rng.range(11, 28), 14, WORLD.WIDTH_MM - 14);
-          if (world.waterDish && Math.abs(dumpX - world.waterDish.x) < world.waterDish.widthMM * 0.75) {
-            dumpX = clamp(world.entranceX + -side * rng.range(11, 28), 14, WORLD.WIDTH_MM - 14);
-          }
+          const dumpX = this._chooseSpoilDumpX(world, rng);
           ant.state = ANT_STATE.CARRY_SPOIL;
           this._setDestination(ant, dumpX, world.getSurfaceYMM(dumpX) - 0.8, world);
           ant.stateTimer = 95;
@@ -3638,7 +3694,7 @@ export class Colony {
         }
 
         // Pause expansion once excavated space comfortably fits colony population
-        const targetOpen = 2400 + this.ants.length * 165;
+        const targetOpen = this._getTargetOpenCells();
         if (this.digTips.length === 0 || world.getSubterraneanOpenCells() > targetOpen) {
           ant.digTargetX = null;
           ant.digTargetY = null;
@@ -3681,7 +3737,7 @@ export class Colony {
             (blockingCarrier || (activeOnTipPre >= 2 && (ant.digAffinity ?? 0.5) < 0.45)) &&
             rng.chance(0.55)
           ) {
-            const otherTip = this.digTips.find((t) => t.id !== tip.id);
+            const otherTip = this._pickLeastBusyTip(tip.id);
             if (otherTip) {
               ant.digBranchId = otherTip.id;
               ant.digTargetX = null;
@@ -3755,7 +3811,7 @@ export class Colony {
             ant.speed = 0;
             ant.stateTimer = rng.range(4, 10);
             if (this.digTips.length > 1) {
-              const otherTip = this.digTips.find((t) => t.id !== tip.id);
+              const otherTip = this._pickLeastBusyTip(tip.id);
               if (otherTip) {
                 ant.digBranchId = otherTip.id;
                 ant.digTargetX = null;
@@ -3804,13 +3860,8 @@ export class Colony {
             ant.carryingMeta = res.variant;
             ant.carryingId = null;
 
-            // Climb up to surface crater rim (11-28 mm, preferring lower rim & avoiding water dish)
-            const bias = world.getCraterSideBias();
-            const side = bias !== 0 && rng.chance(0.72) ? bias : rng.chance(0.5) ? -1 : 1;
-            let dumpX = clamp(world.entranceX + side * rng.range(11, 28), 14, WORLD.WIDTH_MM - 14);
-            if (world.waterDish && Math.abs(dumpX - world.waterDish.x) < world.waterDish.widthMM * 0.75) {
-              dumpX = clamp(world.entranceX + -side * rng.range(11, 28), 14, WORLD.WIDTH_MM - 14);
-            }
+            // Climb up to surface crater rim (dynamically widening as excavated volume grows)
+            const dumpX = this._chooseSpoilDumpX(world, rng);
             ant.state = ANT_STATE.CARRY_SPOIL;
             this._setDestination(ant, dumpX, world.getSurfaceYMM(dumpX) - 0.8, world);
             ant.stateTimer = 95;
@@ -4045,7 +4096,7 @@ export class Colony {
       world.getAverageNestMoisture() < 0.30 &&
       (!world.waterDish || world.waterDish.level < 0.05) &&
       avgEnergy > 0.45;
-    const targetOpen = 2400 + this.ants.length * 165;
+    const targetOpen = this._getTargetOpenCells();
     const needsExcavation =
       world && this.digTips.length > 0 && world.getSubterraneanOpenCells() < targetOpen;
     const hasActivePatroller = this.ants.some(
@@ -4249,6 +4300,148 @@ export class Colony {
     return best;
   }
 
+  _countLivingAnts() {
+    let n = 0;
+    for (const a of this.ants) {
+      if (a.state !== ANT_STATE.DEAD) n++;
+    }
+    return n;
+  }
+
+  _getTargetOpenCells() {
+    const living = this._countLivingAnts();
+    return Math.min(
+      BIO.MAX_EXCAVATED_CELLS,
+      BIO.NEST_BASE_OPEN_CELLS +
+        living * BIO.NEST_OPEN_CELLS_PER_ANT +
+        this.brood.length * BIO.NEST_OPEN_CELLS_PER_BROOD
+    );
+  }
+
+  _getDesiredActiveDigTips() {
+    const living = this._countLivingAnts();
+    if (living >= 90) return 3;
+    if (living >= 35) return 2;
+    return 1;
+  }
+
+  _countPendingNewChamberTips() {
+    let n = 0;
+    for (const t of this.digTips) {
+      if (t.makeChamber && !t.chamberDone && !t.enlargeChamberId) n++;
+    }
+    return n;
+  }
+
+  _pickLeastBusyTip(excludeTipId) {
+    let best = null;
+    let bestDig = Infinity;
+    let bestSeek = Infinity;
+    for (const t of this.digTips) {
+      if (t.id === excludeTipId) continue;
+      let digCount = 0;
+      let seekCount = 0;
+      for (const other of this.ants) {
+        if (other.state === ANT_STATE.DEAD || other.digBranchId !== t.id) continue;
+        if (other.state === ANT_STATE.EXCAVATE_DIG) digCount++;
+        else if (other.state === ANT_STATE.EXCAVATE_SEEK) seekCount++;
+      }
+      if (digCount < bestDig || (digCount === bestDig && seekCount < bestSeek)) {
+        best = t;
+        bestDig = digCount;
+        bestSeek = seekCount;
+      }
+    }
+    return best;
+  }
+
+  _chooseSpoilDumpX(world, rng, forcedSide = 0) {
+    let side = forcedSide;
+    if (side !== -1 && side !== 1) {
+      const bias = world.getCraterSideBias();
+      side = bias !== 0 && rng.chance(0.72) ? bias : rng.chance(0.5) ? -1 : 1;
+    }
+    const open = world.getSubterraneanOpenCells();
+    const progress = clamp((open - 6000) / Math.max(1, BIO.MAX_EXCAVATED_CELLS - 6000), 0, 1);
+    const minDist = 11 + progress * 4;
+    const maxDist = 28 + progress * 30;
+    let distMM = rng.range(minDist, maxDist);
+    let dumpX = clamp(world.entranceX + side * distMM, 14, WORLD.WIDTH_MM - 14);
+
+    if (world.getNaturalSurfaceYMM(dumpX) - world.getSurfaceYMM(dumpX) > 14) {
+      let bestX = dumpX;
+      let bestH = world.getNaturalSurfaceYMM(dumpX) - world.getSurfaceYMM(dumpX);
+      for (let step = distMM + 4; step <= 68; step += 4) {
+        const cx = clamp(world.entranceX + side * step, 14, WORLD.WIDTH_MM - 14);
+        if (world.waterDish && Math.abs(cx - world.waterDish.x) < world.waterDish.widthMM * 0.75) continue;
+        if (Math.abs(cx - world.middenX) < 16) continue;
+        const h = world.getNaturalSurfaceYMM(cx) - world.getSurfaceYMM(cx);
+        if (h < bestH) {
+          bestH = h;
+          bestX = cx;
+        }
+      }
+      dumpX = bestX;
+    }
+
+    if (world.waterDish && Math.abs(dumpX - world.waterDish.x) < world.waterDish.widthMM * 0.75) {
+      side = -side;
+      dumpX = clamp(world.entranceX + side * distMM, 14, WORLD.WIDTH_MM - 14);
+    }
+    if (Math.abs(dumpX - world.middenX) < 16) {
+      const altX = clamp(world.entranceX - side * distMM, 14, WORLD.WIDTH_MM - 14);
+      if (
+        Math.abs(altX - world.middenX) >= 16 &&
+        (!world.waterDish || Math.abs(altX - world.waterDish.x) >= world.waterDish.widthMM * 0.75)
+      ) {
+        dumpX = altX;
+      } else {
+        dumpX = clamp(world.middenX - 18, 14, WORLD.WIDTH_MM - 18);
+      }
+    }
+    return this._keepClearOfWaterDishX(dumpX, world, 2.4);
+  }
+
+  _projectedTipDestination(tip) {
+    if (tip.mode === 'chamber') {
+      return { x: tip.x, y: tip.y };
+    }
+    const rem = Math.max(0, (tip.targetLenMM || 0) - (tip.branchLenMM || 0));
+    return {
+      x: tip.x + Math.cos(tip.angle) * rem,
+      y: tip.y + Math.sin(tip.angle) * rem,
+    };
+  }
+
+  _isBranchPlanClear(world, sx, sy, ang, targetLenMM) {
+    if (!this._isSegmentClearOfHardRock(world, sx, sy, ang, 6.5, false)) return null;
+    const estX = sx + Math.cos(ang) * targetLenMM;
+    const estY = sy + Math.sin(ang) * targetLenMM;
+    if (estX < 22 || estX > WORLD.WIDTH_MM - 22) return null;
+    if (estY < world.getNaturalSurfaceYMM(estX) + 18 || estY > WORLD.HEIGHT_MM - 22) return null;
+
+    for (const t of [0.35, 0.65]) {
+      const mx = sx + (estX - sx) * t;
+      const my = sy + (estY - sy) * t;
+      if (my < world.getNaturalSurfaceYMM(mx) + 15 || my > WORLD.HEIGHT_MM - 20) return null;
+      const s = world.getSoilMM(mx, my);
+      if (s === SOIL.STONE || s === SOIL.GRAVEL || s === SOIL.AIR) return null;
+    }
+
+    if (!world.isAreaClearOfTunnels(estX, estY, 10.5)) return null;
+
+    for (const o of world.chambers) {
+      if (Math.abs(estX - o.x) < o.rx + 14.5 && Math.abs(estY - o.y) < o.ry + 10.5) {
+        return null;
+      }
+    }
+    for (const tip of this.digTips) {
+      const dest = this._projectedTipDestination(tip);
+      if (dist(estX, estY, dest.x, dest.y) < 22) return null;
+    }
+    return { estX, estY };
+  }
+
   _isSegmentClearOfHardRock(world, x0, y0, angle, distMM, isEntranceShaft = false) {
     const cosA = Math.cos(angle);
     const sinA = Math.sin(angle);
@@ -4258,7 +4451,9 @@ export class Colony {
     for (const d of ds) {
       const cx = x0 + cosA * d;
       const cy = y0 + sinA * d;
-      const skyRisk = !isEntranceShaft && sinA < 0 && cy < world.getNaturalSurfaceYMM(cx) + 16;
+      const natSurf = world.getNaturalSurfaceYMM(cx);
+      const skyRisk =
+        !isEntranceShaft && (cy < natSurf + 14 || (sinA < 0 && cy < natSurf + 18));
       if (cx < 18 || cx > WORLD.WIDTH_MM - 18 || cy > WORLD.HEIGHT_MM - 20 || skyRisk) return false;
       const s = world.getSoilMM(cx, cy);
       if (s === SOIL.STONE || s === SOIL.GRAVEL) return false;
@@ -4275,53 +4470,344 @@ export class Colony {
   }
 
   _spawnChamberBranch(world, ch, nodeId, rng) {
-    const firstRight = rng.chance(0.5);
-    const sides = firstRight ? [1, -1] : [-1, 1];
-    const yOffs = [1, -1];
+    let leftCount = 0;
+    let rightCount = 0;
+    for (const o of world.chambers) {
+      if (o.x < world.entranceX) leftCount++;
+      else if (o.x > world.entranceX) rightCount++;
+    }
+    let preferSide = leftCount < rightCount ? -1 : rightCount < leftCount ? 1 : rng.chance(0.5) ? 1 : -1;
+    if (ch.x < 68) preferSide = 1;
+    else if (ch.x > WORLD.WIDTH_MM - 68) preferSide = -1;
+    const sides = [preferSide, -preferSide];
+    const yOffs = [0, 1, -1];
+    const isDeep = ch.y > WORLD.HEIGHT_MM - 58;
+    const isShallow = ch.y - world.getNaturalSurfaceYMM(ch.x) < 42;
+
+    let best = null;
+    let bestScore = -Infinity;
     for (const side of sides) {
       for (const yOff of yOffs) {
         for (let attempt = 0; attempt < 4; attempt++) {
           const sx = ch.x + side * (ch.rx - 1);
           const sy = ch.y + yOff;
-          const ang =
-            side > 0
-              ? rng.range(0.18, 0.72)
-              : rng.range(Math.PI - 0.72, Math.PI - 0.18);
+          let rightAng;
+          if (isDeep) {
+            rightAng = rng.range(-0.32, 0.16);
+          } else if (isShallow) {
+            rightAng = rng.range(0.18, 0.72);
+          } else {
+            rightAng = rng.chance(0.5) ? rng.range(-0.12, 0.24) : rng.range(0.22, 0.68);
+          }
+          const ang = side > 0 ? rightAng : Math.PI - rightAng;
           const startSoil = world.getSoilMM(sx, sy);
           if (startSoil === SOIL.STONE || startSoil === SOIL.GRAVEL) continue;
           const dx = (sx - ch.x) / Math.max(1, ch.rx);
           const dy = (sy - ch.y) / Math.max(1, ch.ry);
           const insideChamber = dx * dx + dy * dy <= 1.0;
           if (!insideChamber && !world.hasClearLine(ch.x, ch.y, sx, sy)) continue;
-          if (!this._isSegmentClearOfHardRock(world, sx, sy, ang, 6.5, false)) continue;
 
-          const targetLenMM = rng.range(30, 48);
-          const estX = clamp(sx + Math.cos(ang) * targetLenMM, 18, WORLD.WIDTH_MM - 18);
-          const estY = clamp(sy + Math.sin(ang) * targetLenMM, 46, WORLD.HEIGHT_MM - 20);
-          this.digTips.push({
-            id: this._nextTipId++,
-            mode: 'tunnel',
-            isEntranceShaft: false,
-            x: sx,
-            y: sy,
-            angle: ang,
-            dugSteps: 0,
-            branchLenMM: 0,
-            targetLenMM,
-            chamberType: this._chooseChamberType(world, estX, estY, rng),
-            chamberRx: rng.range(12, 15.5),
-            chamberRy: rng.range(5.2, 6.4),
-            makeChamber: true,
-            chamberDone: false,
-            parentNodeId: nodeId,
-            lastNodeX: ch.x,
-            lastNodeY: ch.y,
-          });
-          return true;
+          const targetLenMM = rng.range(30, 46);
+          const plan = this._isBranchPlanClear(world, sx, sy, ang, targetLenMM);
+          if (!plan) continue;
+
+          let minChamberDist = 120;
+          for (const o of world.chambers) {
+            const cd = dist(plan.estX, plan.estY, o.x, o.y) - Math.max(o.rx, o.ry);
+            if (cd < minChamberDist) minChamberDist = cd;
+          }
+          const wingBonus =
+            (plan.estX < world.entranceX && leftCount < rightCount) ||
+            (plan.estX > world.entranceX && rightCount < leftCount)
+              ? 12
+              : 0;
+          const sideBonus = side === preferSide ? 5 : 0;
+          const score = minChamberDist + wingBonus + sideBonus + rng.range(0, 8);
+          if (score > bestScore) {
+            bestScore = score;
+            best = { sx, sy, ang, targetLenMM, estX: plan.estX, estY: plan.estY };
+          }
         }
       }
     }
-    return false;
+    if (!best) return false;
+    this.digTips.push({
+      id: this._nextTipId++,
+      mode: 'tunnel',
+      isEntranceShaft: false,
+      x: best.sx,
+      y: best.sy,
+      angle: best.ang,
+      dugSteps: 0,
+      branchLenMM: 0,
+      targetLenMM: best.targetLenMM,
+      chamberType: this._chooseChamberType(world, best.estX, best.estY, rng),
+      chamberRx: rng.range(12, 15.5),
+      chamberRy: rng.range(5.2, 6.4),
+      makeChamber: true,
+      chamberDone: false,
+      parentNodeId: nodeId,
+      lastNodeX: ch.x,
+      lastNodeY: ch.y,
+    });
+    return true;
+  }
+
+  _spawnNodeBranch(world, rng) {
+    const candidates = world.shaftNodes.filter((n) => {
+      if (n.id === 'surface_entry') return false;
+      if (world.isSolidMM(n.x, n.y)) return false;
+      if (n.y < world.getNaturalSurfaceYMM(n.x) + 20 || n.y > WORLD.HEIGHT_MM - 24) return false;
+      const inCh = world.chambers.some((ch) => {
+        const dx = (n.x - ch.x) / Math.max(1, ch.rx);
+        const dy = (n.y - ch.y) / Math.max(1, ch.ry);
+        return dx * dx + dy * dy <= 1.0;
+      });
+      return !inCh;
+    });
+    if (candidates.length === 0) return false;
+    // Shuffle candidates
+    for (let i = candidates.length - 1; i > 0; i--) {
+      const j = rng.int(0, i);
+      const tmp = candidates[i];
+      candidates[i] = candidates[j];
+      candidates[j] = tmp;
+    }
+
+    let best = null;
+    let bestScore = -Infinity;
+    for (const node of candidates) {
+      const isDeep = node.y > WORLD.HEIGHT_MM - 58;
+      for (const side of [1, -1]) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const rightAng = isDeep ? rng.range(-0.30, 0.14) : rng.range(-0.08, 0.56);
+          const ang = side > 0 ? rightAng : Math.PI - rightAng;
+          const targetLenMM = rng.range(30, 46);
+          const sx = node.x + Math.cos(ang) * 2.5;
+          const sy = node.y + Math.sin(ang) * 2.5;
+          const plan = this._isBranchPlanClear(world, sx, sy, ang, targetLenMM);
+          if (!plan) continue;
+          let minChamberDist = 120;
+          for (const o of world.chambers) {
+            const cd = dist(plan.estX, plan.estY, o.x, o.y) - Math.max(o.rx, o.ry);
+            if (cd < minChamberDist) minChamberDist = cd;
+          }
+          const score = minChamberDist + rng.range(0, 8);
+          if (score > bestScore) {
+            bestScore = score;
+            best = { node, sx, sy, ang, targetLenMM, estX: plan.estX, estY: plan.estY };
+          }
+        }
+      }
+      if (best) break;
+    }
+    if (!best) return false;
+    this.digTips.push({
+      id: this._nextTipId++,
+      mode: 'tunnel',
+      isEntranceShaft: false,
+      x: best.sx,
+      y: best.sy,
+      angle: best.ang,
+      dugSteps: 0,
+      branchLenMM: 0,
+      targetLenMM: best.targetLenMM,
+      chamberType: this._chooseChamberType(world, best.estX, best.estY, rng),
+      chamberRx: rng.range(12, 15.5),
+      chamberRy: rng.range(5.2, 6.4),
+      makeChamber: true,
+      chamberDone: false,
+      parentNodeId: best.node.id,
+      lastNodeX: best.node.x,
+      lastNodeY: best.node.y,
+    });
+    return true;
+  }
+
+  _spawnChamberEnlargement(world, rng) {
+    if (world.chambers.length < 3) return false;
+    const activeEnlarge = new Set(
+      this.digTips.filter((t) => t.enlargeChamberId).map((t) => t.enlargeChamberId)
+    );
+    let best = null;
+    let bestScore = -Infinity;
+    for (const ch of world.chambers) {
+      if (activeEnlarge.has(ch.id) || ch.rx >= BIO.MAX_CHAMBER_RX - 1.0) continue;
+      const newRx = Math.min(BIO.MAX_CHAMBER_RX, ch.rx + rng.range(2.2, 3.2));
+      const newRy = Math.min(BIO.MAX_CHAMBER_RY, ch.ry + rng.range(0.7, 1.2));
+      const natSurf = world.getNaturalSurfaceYMM(ch.x);
+      if (
+        ch.x - newRx < 14 ||
+        ch.x + newRx > WORLD.WIDTH_MM - 14 ||
+        ch.y - newRy < natSurf + 14 ||
+        ch.y + newRy > WORLD.HEIGHT_MM - 16
+      ) {
+        continue;
+      }
+      let overlaps = false;
+      for (const o of world.chambers) {
+        if (o.id === ch.id) continue;
+        if (Math.abs(ch.x - o.x) < newRx + o.rx + 4.5 && Math.abs(ch.y - o.y) < newRy + o.ry + 4.5) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) continue;
+      const target = world.findTipDigTarget(
+        { mode: 'chamber', x: ch.x, y: ch.y, chamberRx: newRx, chamberRy: newRy },
+        ch.x,
+        ch.y,
+        null
+      );
+      if (!target) continue;
+
+      let occupancy = 0;
+      for (const a of this.ants) {
+        if (a.state !== ANT_STATE.DEAD && dist(a.x, a.y, ch.x, ch.y) <= ch.rx + 3) occupancy++;
+      }
+      for (const b of this.brood) {
+        if (dist(b.x, b.y, ch.x, ch.y) <= ch.rx + 3) occupancy++;
+      }
+      for (const f of this.food) {
+        if (f.stored && f.type !== FOOD_TYPE.WATER && dist(f.x, f.y, ch.x, ch.y) <= ch.rx + 3) {
+          occupancy++;
+        }
+      }
+      const roleBonus =
+        ch.type === 'royal' || ch.type === 'nursery' || ch.type === 'granary' ? 0.35 : 0;
+      const score =
+        occupancy / Math.max(8, ch.rx) +
+        (1 - ch.rx / BIO.MAX_CHAMBER_RX) * 1.2 +
+        roleBonus +
+        rng.range(0, 0.3);
+      if (score > bestScore) {
+        bestScore = score;
+        best = { ch, newRx, newRy };
+      }
+    }
+    if (!best) return false;
+    const { ch, newRx, newRy } = best;
+    const parentId =
+      world.shaftNodes.find((n) => n.id === `node_${ch.id}`)?.id || world.shaftNodes[0]?.id;
+    this.digTips.push({
+      id: this._nextTipId++,
+      mode: 'chamber',
+      isEntranceShaft: false,
+      enlargeChamberId: ch.id,
+      x: ch.x,
+      y: ch.y,
+      angle: 0,
+      dugSteps: 0,
+      branchLenMM: 0,
+      targetLenMM: 0,
+      chamberType: ch.type,
+      chamberRx: newRx,
+      chamberRy: newRy,
+      makeChamber: false,
+      chamberDone: false,
+      parentNodeId: parentId,
+      lastNodeX: ch.x,
+      lastNodeY: ch.y,
+    });
+    return true;
+  }
+
+  _spawnConnectingTunnel(world, rng) {
+    if (world.chambers.length < 5) return false;
+    if (this.digTips.some((t) => t.isConnector)) return false;
+
+    const { byId } = this._buildNodeGraph(world);
+    let best = null;
+    let bestScore = -Infinity;
+
+    for (let i = 0; i < world.chambers.length; i++) {
+      for (let j = i + 1; j < world.chambers.length; j++) {
+        const chA = world.chambers[i];
+        const chB = world.chambers[j];
+        const d = dist(chA.x, chA.y, chB.x, chB.y);
+        if (d < 32 || d > 58) continue;
+        const ang = Math.atan2(chB.y - chA.y, chB.x - chA.x);
+        if (Math.abs(Math.sin(ang)) > 0.72) continue;
+
+        const path = this._findNodePath(world, `node_${chA.id}`, `node_${chB.id}`);
+        let pathDist = Infinity;
+        if (path && path.length > 1) {
+          pathDist = 0;
+          for (let k = 0; k < path.length - 1; k++) {
+            const na = byId.get(path[k]);
+            const nb = byId.get(path[k + 1]);
+            if (na && nb) pathDist += dist(na.x, na.y, nb.x, nb.y);
+          }
+        }
+        if (pathDist <= d * 2.1) continue;
+
+        const sx = chA.x + Math.cos(ang) * (chA.rx - 1);
+        const sy = chA.y + Math.sin(ang) * (chA.ry - 0.5);
+        const ex = chB.x - Math.cos(ang) * (chB.rx - 1);
+        const ey = chB.y - Math.sin(ang) * (chB.ry - 0.5);
+        const startSoil = world.getSoilMM(sx, sy);
+        if (startSoil === SOIL.STONE || startSoil === SOIL.GRAVEL) continue;
+        const dx = (sx - chA.x) / Math.max(1, chA.rx);
+        const dy = (sy - chA.y) / Math.max(1, chA.ry);
+        if (dx * dx + dy * dy > 1.0 && !world.hasClearLine(chA.x, chA.y, sx, sy)) continue;
+
+        let clear = true;
+        for (const t of [0.15, 0.30, 0.45, 0.60, 0.75, 0.85]) {
+          const px = sx + (ex - sx) * t;
+          const py = sy + (ey - sy) * t;
+          if (
+            px < 18 ||
+            px > WORLD.WIDTH_MM - 18 ||
+            py < world.getNaturalSurfaceYMM(px) + 14 ||
+            py > WORLD.HEIGHT_MM - 20
+          ) {
+            clear = false;
+            break;
+          }
+          const s = world.getSoilMM(px, py);
+          if (s === SOIL.STONE || s === SOIL.GRAVEL) {
+            clear = false;
+            break;
+          }
+        }
+        if (!clear) continue;
+        const midX = (sx + ex) * 0.5;
+        const midY = (sy + ey) * 0.5;
+        if (!world.isAreaClearOfTunnels(midX, midY, 7.5)) continue;
+
+        const ratio = Number.isFinite(pathDist) ? pathDist / d : 4.0;
+        const score = ratio - d * 0.02 + rng.range(0, 0.25);
+        if (score > bestScore) {
+          bestScore = score;
+          best = { chA, chB, sx, sy, ang, d };
+        }
+      }
+    }
+    if (!best) return false;
+    const { chA, chB, sx, sy, ang, d } = best;
+    const parentId =
+      world.shaftNodes.find((n) => n.id === `node_${chA.id}`)?.id || world.shaftNodes[0]?.id;
+    this.digTips.push({
+      id: this._nextTipId++,
+      mode: 'tunnel',
+      isEntranceShaft: false,
+      isConnector: true,
+      goalChamberId: chB.id,
+      goalX: chB.x,
+      goalY: chB.y,
+      x: sx,
+      y: sy,
+      angle: ang,
+      dugSteps: 0,
+      branchLenMM: 0,
+      targetLenMM: Math.max(16, d - chA.rx - chB.rx + 10),
+      makeChamber: false,
+      chamberDone: false,
+      parentNodeId: parentId,
+      lastNodeX: chA.x,
+      lastNodeY: chA.y,
+    });
+    return true;
   }
 
   _excavateAtTip(world, tip, rng, wallMs, biteX = null, biteY = null) {
@@ -4331,6 +4817,23 @@ export class Colony {
       const ry = tip.chamberRy || 6;
       const res = world.excavateChamberPellet(tip.x, tip.y, rx, ry, 11, biteX ?? tip.x, biteY ?? tip.y);
       if (!res || res.remaining <= 8) {
+        if (tip.enlargeChamberId) {
+          const ch = world.chambers.find((c) => c.id === tip.enlargeChamberId);
+          if (ch) {
+            ch.rx = rx;
+            ch.ry = ry;
+            ch.floorY = world.getChamberFloorYMM(ch, ch.x);
+            world._paintFieldDisk(world.pheromoneHome, ch.x, ch.y, rx + 2, 0.55);
+            world.recountOpenCells();
+            this.logEvent('excavation', `Workers enlarged their ${ch.type} chamber.`, wallMs);
+          }
+          this.digTips = this.digTips.filter((t) => t.id !== tip.id);
+          return res;
+        }
+        if (world.chambers.length >= BIO.MAX_CHAMBERS) {
+          this.digTips = this.digTips.filter((t) => t.id !== tip.id);
+          return res;
+        }
         const type = tip.chamberType || this._chooseChamberType(world, tip.x, tip.y, rng);
         const id = `ch_${world.chambers.length + 1}`;
         const ch = { id, type, x: tip.x, y: tip.y, rx, ry, floorY: tip.y + ry * 0.58 };
@@ -4362,15 +4865,46 @@ export class Colony {
         });
         this.logEvent('excavation', `Workers finished excavating a new ${type} chamber.`, wallMs);
         tip.chamberDone = true;
+        this.digTips = this.digTips.filter((t) => t.id !== tip.id);
 
         // Spawn a fresh angled exploratory branch from the completed chamber if clear of rock and under cap
-        if (world.chambers.length < 7) {
+        if (
+          world.getSubterraneanOpenCells() < this._getTargetOpenCells() &&
+          this.digTips.length < this._getDesiredActiveDigTips() &&
+          world.chambers.length + this._countPendingNewChamberTips() < BIO.MAX_CHAMBERS
+        ) {
           this._spawnChamberBranch(world, ch, nodeId, rng);
         }
-        this.digTips = this.digTips.filter((t) => t.id !== tip.id);
       }
       return res;
     }
+
+    const finalizeConnector = () => {
+      if (!world.isSolidMM(tip.x, tip.y) && dist(tip.x, tip.y, tip.lastNodeX, tip.lastNodeY) >= 3) {
+        let anchorParent = world.shaftNodes.find((n) => n.id === tip.parentNodeId);
+        if (!anchorParent || world.isSolidMM(anchorParent.x, anchorParent.y) || !world.hasClearLine(anchorParent.x, anchorParent.y, tip.x, tip.y)) {
+          let bestParent = null;
+          let bestD = Infinity;
+          for (const cand of world.shaftNodes) {
+            if (world.isSolidMM(cand.x, cand.y)) continue;
+            if (!world.hasClearLine(cand.x, cand.y, tip.x, tip.y)) continue;
+            const d = dist(cand.x, cand.y, tip.x, tip.y);
+            if (d < bestD) { bestD = d; bestParent = cand; }
+          }
+          anchorParent = bestParent;
+        }
+        if (anchorParent) {
+          world.shaftNodes.push({
+            id: `dig_${tip.id}_end`,
+            x: tip.x,
+            y: tip.y,
+            parentId: anchorParent.id,
+          });
+        }
+      }
+      this.logEvent('excavation', 'Workers finished excavating a connecting gallery between chambers.', wallMs);
+      this.digTips = this.digTips.filter((t) => t.id !== tip.id);
+    };
 
     // Tunnel excavation mode
     if (tip.isEntranceShaft) {
@@ -4393,6 +4927,14 @@ export class Colony {
     const pelletY = tip.y + Math.sin(tip.angle) * 1.4;
     const pellet = world.excavatePellet(pelletX, pelletY, 8.0, 11, biteX ?? pelletX, biteY ?? pelletY);
     if (!pellet) {
+      if (
+        tip.isConnector &&
+        dist(tip.x, tip.y, tip.goalX, tip.goalY) <= 18 &&
+        world.hasClearLine(tip.x, tip.y, tip.goalX, tip.goalY)
+      ) {
+        finalizeConnector();
+        return null;
+      }
       const nextX = tip.x + Math.cos(tip.angle) * 1.1;
       const nextY = tip.y + Math.sin(tip.angle) * 1.1;
       if (world.getSoilMM(nextX, nextY) === SOIL.AIR) {
@@ -4423,9 +4965,14 @@ export class Colony {
       tip.x = nextX;
       tip.y = nextY;
       tip.branchLenMM += stepMM;
-      tip.angle += rng.range(-0.07, 0.07);
-      if (!tip.isEntranceShaft && Math.sin(tip.angle) < -0.35) {
-        tip.angle += 0.14;
+      if (tip.isConnector) {
+        const aim = Math.atan2(tip.goalY - tip.y, tip.goalX - tip.x);
+        tip.angle = wrapAngle(tip.angle + clamp(angleDiff(tip.angle, aim), -0.14, 0.14) + rng.range(-0.03, 0.03));
+      } else {
+        tip.angle += rng.range(-0.07, 0.07);
+        if (!tip.isEntranceShaft && Math.sin(tip.angle) < -0.35) {
+          tip.angle += Math.cos(tip.angle) >= 0 ? 0.14 : -0.14;
+        }
       }
       tip.dugSteps = 0;
 
@@ -4485,24 +5032,36 @@ export class Colony {
         }
       }
 
+      if (tip.isConnector) {
+        if (
+          (dist(tip.x, tip.y, tip.goalX, tip.goalY) <= 16 &&
+            world.hasClearLine(tip.x, tip.y, tip.goalX, tip.goalY)) ||
+          tip.branchLenMM >= tip.targetLenMM + 12
+        ) {
+          finalizeConnector();
+          return pellet;
+        }
+      }
+
       // Transition into grain-by-grain chamber excavation when tunnel reaches target length
       if (tip.makeChamber && !tip.chamberDone && tip.branchLenMM >= tip.targetLenMM) {
-        if (world.isAreaClearOfTunnels(tip.x, tip.y, 11.0, tip.lastNodeX, tip.lastNodeY)) {
+        if (
+          world.chambers.length < BIO.MAX_CHAMBERS &&
+          world.isAreaClearOfTunnels(tip.x, tip.y, 11.0, tip.lastNodeX, tip.lastNodeY, tip.angle)
+        ) {
           tip.mode = 'chamber';
           tip.chamberRx = tip.chamberRx || rng.range(12, 16);
           tip.chamberRy = tip.chamberRy || rng.range(5.2, 6.6);
           tip.chamberType = tip.chamberType || this._chooseChamberType(world, tip.x, tip.y, rng);
-        } else {
+        } else if (world.chambers.length === 0) {
           // Still grant a small founding chamber if none exists yet
-          if (world.chambers.length === 0) {
-            tip.mode = 'chamber';
-            tip.chamberRx = 13.5;
-            tip.chamberRy = 5.6;
-            tip.chamberType = 'royal';
-          } else {
-            tip.makeChamber = false;
-            this.digTips = this.digTips.filter((t) => t.id !== tip.id);
-          }
+          tip.mode = 'chamber';
+          tip.chamberRx = 13.5;
+          tip.chamberRy = 5.6;
+          tip.chamberType = 'royal';
+        } else {
+          tip.makeChamber = false;
+          this.digTips = this.digTips.filter((t) => t.id !== tip.id);
         }
       }
     }
@@ -4534,9 +5093,11 @@ export class Colony {
   }
 
   _maintainDigTips(world, rng) {
-    const targetOpen = 2400 + this.ants.length * 165;
-    if (this.digTips.length === 0 && world.getSubterraneanOpenCells() < targetOpen && world.chambers.length < 7) {
-      if (world.chambers.length === 0) {
+    const targetOpen = this._getTargetOpenCells();
+    if (world.getSubterraneanOpenCells() >= targetOpen) return;
+
+    if (world.chambers.length === 0) {
+      if (this.digTips.length === 0) {
         const deepest = this._deepestNode(world);
         if (deepest) {
           this.digTips.push({
@@ -4560,14 +5121,53 @@ export class Colony {
             lastNodeY: deepest.y,
           });
         }
-        return;
       }
-      const ch = rng.pick(world.chambers);
-      if (ch) {
-        const nodeId = `node_${ch.id}`;
-        const parentId = world.shaftNodes.find((n) => n.id === nodeId)?.id || world.shaftNodes[0]?.id;
-        this._spawnChamberBranch(world, ch, parentId, rng);
+      return;
+    }
+
+    const desiredTips = this._getDesiredActiveDigTips();
+    const living = this._countLivingAnts();
+    while (this.digTips.length < desiredTips) {
+      const canNewChamber =
+        world.chambers.length + this._countPendingNewChamberTips() < BIO.MAX_CHAMBERS;
+      let spawned = false;
+      if (canNewChamber) {
+        if (
+          world.chambers.length >= 3 &&
+          living >= 28 &&
+          (this.digTips.length > 0 || world.chambers.length >= 4) &&
+          rng.chance(0.22)
+        ) {
+          spawned = this._spawnChamberEnlargement(world, rng);
+        } else if (world.chambers.length >= 5 && living >= 45 && rng.chance(0.15)) {
+          spawned = this._spawnConnectingTunnel(world, rng);
+        }
+        if (!spawned) {
+          const shuffled = [...world.chambers];
+          for (let i = shuffled.length - 1; i > 0; i--) {
+            const j = rng.int(0, i);
+            const tmp = shuffled[i];
+            shuffled[i] = shuffled[j];
+            shuffled[j] = tmp;
+          }
+          for (const ch of shuffled) {
+            const nodeId = `node_${ch.id}`;
+            const parentId =
+              world.shaftNodes.find((n) => n.id === nodeId)?.id || world.shaftNodes[0]?.id;
+            if (this._spawnChamberBranch(world, ch, parentId, rng)) {
+              spawned = true;
+              break;
+            }
+          }
+        }
+        if (!spawned) spawned = this._spawnNodeBranch(world, rng);
+        if (!spawned) spawned = this._spawnChamberEnlargement(world, rng);
+        if (!spawned) spawned = this._spawnConnectingTunnel(world, rng);
+      } else {
+        spawned = this._spawnChamberEnlargement(world, rng);
+        if (!spawned) spawned = this._spawnConnectingTunnel(world, rng);
       }
+      if (!spawned) break;
     }
   }
 
@@ -5148,8 +5748,7 @@ export class Colony {
             ? clamp(lips.leftLipX + clearance + 0.35, lips.leftLipX + 0.5, world.entranceX)
             : clamp(lips.rightLipX - clearance - 0.35, world.entranceX, lips.rightLipX - 0.5)
           : world.entranceX;
-        const exitX = hasCarvedMouth ? clearLipX(rawExitX) : world.entranceX;
-        gx = exitX;
+        gx = hasCarvedMouth ? clearLipX(rawExitX) : world.entranceX;
         gy = natEntY - clearance;
       }
     }
@@ -5280,7 +5879,7 @@ export class Colony {
           world,
           targetFoodObj
         );
-        let zDriftRate = 4.2;
+        let zDriftRate;
         if (ant.state === ANT_STATE.DRINK) {
           ant.targetZ = clamp(prevZ, -2.6, 2.6);
           zDriftRate = 3.2;
@@ -5589,7 +6188,7 @@ export class Colony {
       const dirX = (gx - ant.x) / gLen;
       const dirY = (gy - ant.y) / gLen;
       const perpX = -dirY;
-      const perpY = dirX;
+      const perpY = (gx - ant.x) / gLen;
       let needsYield = false;
       let yieldPriorityBackoff = false;
       let yieldOtherOnBackGlass = false;
@@ -5976,7 +6575,6 @@ export class Colony {
     if (ant.y <= world.getSurfaceYMM(ant.x) + 1.5) return;
     let bestX = ant.x;
     let bestY = ant.y;
-    let bestScore = -1;
     const scorePoint = (px, py) => {
       if (world.isSolidMM(px, py)) return -1;
       let open = 0;
@@ -5986,7 +6584,7 @@ export class Colony {
       }
       return open;
     };
-    bestScore = scorePoint(ant.x, ant.y);
+    let bestScore = scorePoint(ant.x, ant.y);
     for (const r of [0.45, 0.85]) {
       for (let k = 0; k < 8; k++) {
         const a = (k / 8) * Math.PI * 2;
@@ -6156,8 +6754,7 @@ export class Colony {
         }
       } else if (ant.state === ANT_STATE.CARRY_SPOIL) {
         const oppSide = ant.targetX >= world.entranceX ? -1 : 1;
-        let dumpX = clamp(world.entranceX + oppSide * rng.range(11, 28), 14, WORLD.WIDTH_MM - 14);
-        dumpX = this._keepClearOfWaterDishX(dumpX, world, 2.4);
+        const dumpX = this._chooseSpoilDumpX(world, rng, oppSide);
         this._setDestination(ant, dumpX, world.getSurfaceYMM(dumpX) - 0.8, world, true);
         return;
       } else if (ant.state === ANT_STATE.EXCAVATE_SEEK && this.digTips.length > 1) {
@@ -7065,8 +7662,15 @@ export class Colony {
     this._reconcileChamberRoles(world);
 
     const validNodeIds = new Set(world.shaftNodes.map((n) => n.id));
+    const validChamberIds = new Set(world.chambers.map((c) => c.id));
     const repairedTips = [];
     for (const tip of this.digTips) {
+      if (
+        (tip.enlargeChamberId && !validChamberIds.has(tip.enlargeChamberId)) ||
+        (tip.goalChamberId && !validChamberIds.has(tip.goalChamberId))
+      ) {
+        continue;
+      }
       let sx = tip.x;
       let sy = tip.y;
       const s = world.getSoilMM(sx, sy);
@@ -7198,8 +7802,6 @@ export class Colony {
       }
     }
 
-    const royal = world.chambers.find((c) => c.type === 'royal') || world.chambers[0] || null;
-    const granary = world.chambers.find((c) => c.type === 'granary') || royal;
     const queen = this.getQueen();
     const byId = new Map(world.shaftNodes.map((n) => [n.id, n]));
     const placedSurfaceWorkers = [];
