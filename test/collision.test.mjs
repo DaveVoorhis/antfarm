@@ -16,6 +16,8 @@ import {
   antOverlapsObject,
   antsOverlap,
   antOverlapsWaterDish,
+  foodPiecesOverlap,
+  ellipsoidEllipsoidOverlap,
   resolvePhysicalCollisions,
 } from '../src/sim/collision.mjs';
 
@@ -68,6 +70,18 @@ function checkAllOverlaps(colony, world, tick, label) {
     for (let j = i + 1; j < ants.length; j++) {
       if (antsOverlap(ants[i], ants[j], 0)) {
         return `${label} t=${tick}: ant #${ants[i].id} (${ants[i].x.toFixed(2)},${ants[i].y.toFixed(2)},${ants[i].z.toFixed(2)}) overlaps ant #${ants[j].id} (${ants[j].x.toFixed(2)},${ants[j].y.toFixed(2)},${ants[j].z.toFixed(2)})`;
+      }
+    }
+  }
+  const looseFood = (colony.food || []).filter(
+    (f) => (f.carriedBy === null || f.carriedBy === undefined) && f.type !== FOOD_TYPE.WATER && (f.mass ?? 0) > 0.01
+  );
+  for (let i = 0; i < looseFood.length; i++) {
+    for (let j = i + 1; j < looseFood.length; j++) {
+      if (foodPiecesOverlap(looseFood[i], looseFood[j], 0)) {
+        const a = looseFood[i];
+        const b = looseFood[j];
+        return `${label} t=${tick}: food #${a.id} (${a.type} ${a.x.toFixed(2)},${a.y.toFixed(2)},${(a.z ?? 0).toFixed(2)}) overlaps food #${b.id} (${b.type} ${b.x.toFixed(2)},${b.y.toFixed(2)},${(b.z ?? 0).toFixed(2)})`;
       }
     }
   }
@@ -963,4 +977,242 @@ test('Ant bread and chaff collision bounds, queen avoidance, and live milling ze
     assert.equal(err, null, err || '');
   }
   assert.ok(colony.stats.breadMilled >= 1, 'live milling step should produce ant bread');
+});
+
+test('Surface seed piling: repeated drops form multi-layer non-overlapping mound without floating', () => {
+  const { rng, world, colony } = makeStarter(202611);
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  colony.digTips = [];
+  colony.ants = [];
+
+  const dropX = world.entranceX + 40;
+  for (let d = 0; d < 8; d++) {
+    colony.addFood(world, FOOD_TYPE.SEEDS, dropX, rng);
+    const immErr = checkAllOverlaps(colony, world, d, `seed-pile-drop-${d}`);
+    assert.equal(immErr, null, immErr || '');
+  }
+  assert.equal(colony.food.length, 48, 'expected 8 batches * 6 seeds = 48 seeds');
+
+  for (let t = 0; t < 80; t++) {
+    colony.step(world, 0.05, rng, env);
+    const err = checkAllOverlaps(colony, world, t, 'seed-pile-settle');
+    assert.equal(err, null, err || '');
+  }
+
+  let maxHeight = 0;
+  let elevatedCount = 0;
+  let baseCount = 0;
+  const allBounds = colony.food.map((f) => ({ f, b: getFoodBounds(f) }));
+
+  for (const { f, b } of allBounds) {
+    assert.ok(b, `missing bounds for seed #${f.id}`);
+    const surfY = world.getSurfaceYMM(f.x);
+    const heightAboveSand = surfY - FOOD_REST_OFFSET_MM.seeds - f.y;
+    assert.equal(world.isSolidMM(b.x, b.y), false, `seed #${f.id} penetrated solid soil`);
+    if (world.waterDish) {
+      assert.ok(
+        Math.abs(f.x - world.waterDish.x) > world.waterDish.widthMM * 0.5 + b.rx + 1.0,
+        `seed #${f.id} encroached on water dish`
+      );
+    }
+    if (heightAboveSand > maxHeight) maxHeight = heightAboveSand;
+    if (heightAboveSand > 0.8) elevatedCount++;
+    if (Math.abs(heightAboveSand) <= 0.12) baseCount++;
+
+    // Every elevated seed must rest on at least one lower seed within 0.08 mm (no floating)
+    if (heightAboveSand > 0.15) {
+      let supported = false;
+      for (const other of allBounds) {
+        if (other.f.id === f.id || other.b.y <= b.y) continue;
+        if (ellipsoidEllipsoidOverlap(b, other.b, 0.08)) {
+          supported = true;
+          break;
+        }
+      }
+      assert.equal(
+        supported,
+        true,
+        `elevated seed #${f.id} (h=${heightAboveSand.toFixed(2)}mm at x=${f.x.toFixed(2)},y=${f.y.toFixed(2)},z=${f.z.toFixed(2)}) is floating without support`
+      );
+    }
+  }
+
+  assert.ok(baseCount >= 4, `expected base seeds resting on sand, got ${baseCount}`);
+  assert.ok(elevatedCount >= 4, `expected multiple elevated piled seeds (>0.8mm), got ${elevatedCount}`);
+  assert.ok(maxHeight >= 2.0, `expected mound peak height >= 2.0mm above sand, got ${maxHeight.toFixed(2)}mm`);
+});
+
+test('Falling food non-penetration (CCD): stacked mid-air drops never pass through each other and collapse when base removed', () => {
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  for (const dt of [0.05, 0.25]) {
+    const { rng, world, colony } = makeStarter(dt === 0.05 ? 202612 : 202613);
+    colony.digTips = [];
+    colony.ants = [];
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 46, 4.4, rng, false);
+    const ch = world.carveChamber('granary', entX, entY + 48, 14, 6.2, false);
+    world.recomputeSurfaceProfile();
+    const floorY = world.getChamberFloorYMM(ch, entX);
+
+    const makeSeed = (y) => ({
+      id: colony._nextFoodId++,
+      type: FOOD_TYPE.SEEDS,
+      x: entX,
+      y,
+      z: 1.5,
+      mass: 1.0,
+      maxMass: 1.0,
+      carbs: 1.0,
+      protein: 0.35,
+      water: 0.05,
+      ageSec: 0,
+      spoilSec: 21 * DAY_SEC,
+      evapSec: null,
+      spoiled: false,
+      stored: true,
+      onMidden: false,
+      portable: true,
+      carriedBy: null,
+    });
+    const seedA = makeSeed(floorY - 12);
+    const seedB = makeSeed(floorY - 16);
+    const seedC = makeSeed(floorY - 20);
+    colony.food = [seedA, seedB, seedC];
+
+    const ticks = Math.round(3.0 / dt);
+    for (let t = 0; t < ticks; t++) {
+      colony.step(world, dt, rng, env);
+      const err = checkAllOverlaps(colony, world, t, `falling-ccd dt=${dt}`);
+      assert.equal(err, null, err || '');
+      // Check that no seed overtakes a lower seed while still aligned horizontally in the column
+      const pairs = [[seedC, seedB], [seedB, seedA], [seedC, seedA]];
+      for (const [upper, lower] of pairs) {
+        if (Math.abs(upper.x - lower.x) < 0.8 && Math.abs((upper.z ?? 0) - (lower.z ?? 0)) < 0.8) {
+          assert.ok(
+            upper.y < lower.y,
+            `dt=${dt} t=${t}: upper seed #${upper.id} (${upper.y.toFixed(2)}) passed through lower seed #${lower.id} (${lower.y.toFixed(2)})`
+          );
+        }
+      }
+    }
+
+    // Remove bottom seed -> upper seeds fall cleanly with 0 overlaps
+    colony.food = [seedB, seedC];
+    const bBefore = seedB.y;
+    const cBefore = seedC.y;
+    for (let t = 0; t < ticks; t++) {
+      colony.step(world, dt, rng, env);
+      const err = checkAllOverlaps(colony, world, t, `falling-collapse dt=${dt}`);
+      assert.equal(err, null, err || '');
+    }
+    assert.ok(seedB.y > bBefore + 0.3 || Math.abs(seedB.y - (floorY - FOOD_REST_OFFSET_MM.seeds)) < 0.2,
+      `dt=${dt}: expected seedB to fall toward floor after removing base (${bBefore.toFixed(2)} -> ${seedB.y.toFixed(2)})`);
+    assert.ok(seedC.y >= cBefore, `dt=${dt}: expected seedC to drop or stay grounded (${cBefore.toFixed(2)} -> ${seedC.y.toFixed(2)})`);
+  }
+});
+
+test('Mixed food types and honeydew non-penetration: seeds/protein/bread/chaff stack cleanly, honey stays clear', () => {
+  const { rng, world, colony } = makeStarter(202614);
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  colony.digTips = [];
+  colony.ants = [];
+
+  const dropX = world.entranceX + 45;
+  const h1 = colony.addFood(world, FOOD_TYPE.HONEY, dropX, rng)[0];
+  const h2 = colony.addFood(world, FOOD_TYPE.HONEY, dropX, rng)[0];
+  assert.equal(checkAllOverlaps(colony, world, 0, 'mixed-honey'), null);
+
+  colony.addFood(world, FOOD_TYPE.SEEDS, dropX, rng);
+  colony.addFood(world, FOOD_TYPE.PROTEIN, dropX, rng);
+  colony.addFood(world, FOOD_TYPE.BREAD, dropX, rng);
+  colony.addFood(world, FOOD_TYPE.CHAFF, dropX, rng);
+  assert.equal(checkAllOverlaps(colony, world, 1, 'mixed-imm'), null);
+
+  for (let t = 0; t < 60; t++) {
+    colony.step(world, 0.05, rng, env);
+    const err = checkAllOverlaps(colony, world, t, 'mixed-step');
+    assert.equal(err, null, err || '');
+  }
+
+  // Honey droplets must sit side-by-side on ground, never stacked vertically
+  for (const h of [h1, h2]) {
+    const expectedY = world.getSurfaceYMM(h.x) - FOOD_REST_OFFSET_MM.honey;
+    assert.ok(Math.abs(h.y - expectedY) < 0.15, `honey #${h.id} should rest on ground (y=${h.y.toFixed(2)}, expected=${expectedY.toFixed(2)})`);
+  }
+  assert.equal(foodPiecesOverlap(h1, h2, 0), false);
+});
+
+test('Surface ants traverse and harvest from a tall seed pile with zero overlaps', () => {
+  const { rng, world, colony } = makeStarter(202615);
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  colony.digTips = [];
+
+  const pileX = world.entranceX + 42;
+  for (let d = 0; d < 6; d++) {
+    colony.addFood(world, FOOD_TYPE.SEEDS, pileX, rng);
+  }
+  assert.equal(colony.food.length, 36);
+
+  const [passer, forager] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  parkUnused(colony, world, [passer.id, forager.id]);
+
+  passer.x = pileX - 16;
+  passer.y = world.getSurfaceYMM(passer.x) - 0.80;
+  passer.z = 0;
+  passer.targetZ = 0;
+  passer.angle = 0;
+  passer.facingLeft = false;
+  passer.carrying = CARRY.SOIL;
+  passer.state = ANT_STATE.CARRY_SPOIL;
+  passer.stateTimer = 80;
+  colony._setDestination(passer, pileX + 20, world.getSurfaceYMM(pileX + 20) - 0.80, world);
+
+  forager.x = pileX + 14;
+  forager.y = world.getSurfaceYMM(forager.x) - 0.80;
+  forager.z = 0;
+  forager.targetZ = 0;
+  forager.angle = Math.PI;
+  forager.facingLeft = true;
+  forager.energy = 0.9;
+  forager.carrying = CARRY.NONE;
+  forager.state = ANT_STATE.FORAGE;
+  forager.stateTimer = 80;
+
+  let picked = false;
+  for (let t = 0; t < 200; t++) {
+    colony.step(world, 0.05, rng, env, 1_700_000_000_000 + t * 50);
+    const err = checkAllOverlaps(colony, world, t, 'ant-on-pile');
+    assert.equal(err, null, err || '');
+    if (forager.carrying === CARRY.SEED) picked = true;
+  }
+
+  assert.ok(passer.x > pileX + 10, `expected passer to cross seed pile cleanly, x=${passer.x.toFixed(2)}`);
+  assert.equal(picked, true, 'expected forager to pick up a seed from the pile with zero overlaps');
+});
+
+test('Checkpoint sanitizeLoadedState preserves surface seed pile height with zero overlaps', () => {
+  const { rng, world, colony } = makeStarter(202616);
+  colony.digTips = [];
+  colony.ants = [];
+
+  const pileX = world.entranceX + 40;
+  for (let d = 0; d < 6; d++) {
+    colony.addFood(world, FOOD_TYPE.SEEDS, pileX, rng);
+  }
+  const peakBefore = Math.max(
+    ...colony.food.map((f) => world.getSurfaceYMM(f.x) - FOOD_REST_OFFSET_MM.seeds - f.y)
+  );
+  assert.ok(peakBefore >= 1.5, `expected pre-save pile peak >= 1.5mm, got ${peakBefore.toFixed(2)}mm`);
+
+  const saved = colony.serialize();
+  const restored = new Colony();
+  restored.deserialize(saved);
+  restored.sanitizeLoadedState(world);
+
+  assert.equal(checkAllOverlaps(restored, world, 0, 'pile-roundtrip'), null);
+  const peakAfter = Math.max(
+    ...restored.food.map((f) => world.getSurfaceYMM(f.x) - FOOD_REST_OFFSET_MM.seeds - f.y)
+  );
+  assert.ok(peakAfter >= 1.5, `expected sanitized pile peak >= 1.5mm (not flattened), got ${peakAfter.toFixed(2)}mm`);
 });

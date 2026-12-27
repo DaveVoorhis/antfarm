@@ -8,8 +8,10 @@ import { SimulationEngine } from '../src/sim/engine.mjs';
 import { BIO, DAY_SEC, thermalScale } from '../src/sim/biology.mjs';
 import {
   getAntBodySpheres,
+  getFoodBounds,
   antsOverlap,
   antOverlapsObject,
+  foodPiecesOverlap,
   collectSolidObjects,
   resolvePhysicalCollisions,
 } from '../src/sim/collision.mjs';
@@ -1842,21 +1844,26 @@ test('Burrow food drop-off avoids doorway rock crevices, spreads across open flo
   assert.ok(rescuedXs.size >= 3, `expected rescued legacy pile spread across open floor, got ${rescuedXs.size} columns`);
 
   // Add an explicit supported 2-layer pile on open floor and verify second sanitizeLoadedState preserves layer height
+  colony.food = [];
   const openSpot = colony._findChamberStorageSpot(world, ch, FOOD_TYPE.SEEDS, null, null);
   const baseFloorY = world.getChamberFloorYMM(ch, openSpot.x) - FOOD_REST_OFFSET_MM.seeds;
   const pBase = {
-    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: openSpot.x, y: baseFloorY,
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: openSpot.x, y: baseFloorY, z: 1.7,
     mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
     ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
   };
   const pTop = {
-    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: openSpot.x, y: baseFloorY - 0.62,
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: openSpot.x, y: baseFloorY, z: 1.7,
     mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
     ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
   };
+  const baseB = getFoodBounds(pBase);
+  pTop.y = baseFloorY - (2 * baseB.ry + 0.012);
   colony.food.push(pBase, pTop);
+  assert.equal(foodPiecesOverlap(pBase, pTop, 0), false);
   const yBefore = pTop.y;
   colony.sanitizeLoadedState(world);
+  assert.equal(foodPiecesOverlap(pBase, pTop, 0), false);
   assert.ok(Math.abs(pTop.y - yBefore) < 0.05, `supported upper mound piece should stay at y=${yBefore}, got ${pTop.y}`);
 });
 
@@ -1985,18 +1992,22 @@ test('Physical gravity drops mid-shaft food, undermined seeds, unsupported pile 
   // 3. 2-layer pile stays supported while base exists; removing base causes upper piece to fall
   const baseY = floorY - FOOD_REST_OFFSET_MM.seeds;
   const pBase = {
-    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: entX - 4, y: baseY,
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: entX - 4, y: baseY, z: 1.7,
     mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
     ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
   };
   const pTop = {
-    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: entX - 4, y: baseY - 0.62,
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: entX - 4, y: baseY, z: 1.7,
     mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
     ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
   };
+  const stackGap = 2 * getFoodBounds(pBase).ry + 0.012;
+  pTop.y = baseY - stackGap;
   colony.food = [pBase, pTop];
+  assert.equal(foodPiecesOverlap(pBase, pTop, 0), false);
   for (let i = 0; i < 10; i++) colony.step(world, 0.05, rng, env);
-  assert.ok(Math.abs(pTop.y - (baseY - 0.62)) < 0.05, 'upper piece should remain supported by base');
+  assert.equal(foodPiecesOverlap(pBase, pTop, 0), false);
+  assert.ok(Math.abs(pTop.y - (baseY - stackGap)) < 0.05, `upper piece should remain supported by base (expected ${(baseY - stackGap).toFixed(2)}, got ${pTop.y.toFixed(2)})`);
   colony.food = [pTop];
   for (let i = 0; i < 20; i++) colony.step(world, 0.05, rng, env);
   assert.ok(Math.abs(pTop.y - baseY) < 0.1, `upper piece should drop onto floor when base removed, got ${pTop.y}`);
@@ -2414,6 +2425,7 @@ test('Natural food pickup and deposit: zero cross-chamber jump, jaw-aligned drop
   worker.pauseTimer = 0;
   worker.pauseKind = 0;
   worker.turnProgress = -1;
+  resolvePhysicalCollisions(colony, world, 0.05, { iterations: 16 });
 
   let depositTick = -1;
   let workerXAtDrop = 0;

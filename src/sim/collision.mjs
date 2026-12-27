@@ -6,6 +6,25 @@ const QUEEN_FOOT_MM = 0.95;
 const QUEEN_Z_LIMIT = 3.0;
 const WORKER_Z_LIMIT = 4.35;
 const SOLID_EPS = 1e-4;
+const FOOD_CONTACT_EPS = 0.012;
+
+export function getFoodZLimits(f) {
+  if (f?.type === FOOD_TYPE.HONEY) return { minZ: -1.4, maxZ: 1.4 };
+  if (f?.stored) return { minZ: -2.4, maxZ: 2.6 };
+  return { minZ: -2.8, maxZ: 2.8 };
+}
+
+function applyFoodPos(item, bounds, x, cy, z) {
+  const dy = cy - bounds.y;
+  item.x = x;
+  item.y += dy;
+  item.z = z;
+  bounds.x = x;
+  bounds.y = cy;
+  bounds.z = z;
+  bounds.topY = cy - bounds.ry;
+  bounds.bottomY = cy + bounds.ry;
+}
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -778,6 +797,537 @@ export function sphereBoxOverlap(sphere, box, margin = 0) {
   return { pen: minFace + r, nx, ny, nz, inside: true };
 }
 
+export function ellipsoidEllipsoidOverlap(a, b, margin = 0) {
+  const ax = a.rx + b.rx + margin;
+  const ay = a.ry + b.ry + margin;
+  const az = a.rz + b.rz + margin;
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  const dz = a.z - b.z;
+
+  const ux = dx / ax;
+  const uy = dy / ay;
+  const uz = dz / az;
+  const q = ux * ux + uy * uy + uz * uz;
+  if (q >= 1.0 - SOLID_EPS) return null;
+
+  const sqrtQ = Math.sqrt(q);
+  let gx = dx / (ax * ax);
+  let gy = dy / (ay * ay);
+  let gz = dz / (az * az);
+  const gLen = Math.hypot(gx, gy, gz);
+  if (gLen < 1e-7) {
+    gx = 0;
+    gy = -1;
+    gz = 0;
+  } else {
+    gx /= gLen;
+    gy /= gLen;
+    gz /= gLen;
+  }
+
+  const aN = (gx * gx) / (ax * ax) + (gy * gy) / (ay * ay) + (gz * gz) / (az * az);
+  const bN = (dx * gx) / (ax * ax) + (dy * gy) / (ay * ay) + (dz * gz) / (az * az);
+  const cN = q - 1.0;
+  const disc = Math.max(0, bN * bN - aN * cN);
+  const pen = aN > 1e-9 ? (-bN + Math.sqrt(disc)) / aN : (1 - sqrtQ) * Math.min(ax, ay, az);
+
+  const remXZ = Math.max(0, 1 - ux * ux - uz * uz);
+  const remXY = Math.max(0, 1 - ux * ux - uy * uy);
+  const remYZ = Math.max(0, 1 - uy * uy - uz * uz);
+
+  const yTopTarget = b.y - ay * Math.sqrt(remXZ);
+  const yClearUp = Math.max(0, a.y - yTopTarget);
+  const zHalfAtXY = az * Math.sqrt(remXY);
+  const zClearPos = Math.max(0, b.z + zHalfAtXY - a.z);
+  const zClearNeg = Math.max(0, a.z - (b.z - zHalfAtXY));
+  const xHalfAtYZ = ax * Math.sqrt(remYZ);
+  const xClearPos = Math.max(0, b.x + xHalfAtYZ - a.x);
+  const xClearNeg = Math.max(0, a.x - (b.x - xHalfAtYZ));
+
+  return {
+    pen,
+    q,
+    nx: gx,
+    ny: gy,
+    nz: gz,
+    dx,
+    dy,
+    dz,
+    yClearUp,
+    zClearPos,
+    zClearNeg,
+    xClearPos,
+    xClearNeg,
+  };
+}
+
+export function foodPiecesOverlap(foodA, foodB, margin = 0) {
+  if (!foodA || !foodB || foodA.id === foodB.id) return false;
+  if (foodA.carriedBy !== null && foodA.carriedBy !== undefined) return false;
+  if (foodB.carriedBy !== null && foodB.carriedBy !== undefined) return false;
+  const bA = getFoodBounds(foodA);
+  const bB = getFoodBounds(foodB);
+  if (!bA || !bB) return false;
+  return Boolean(ellipsoidEllipsoidOverlap(bA, bB, margin));
+}
+
+export function computeFoodSupportAt(
+  item,
+  itemBounds,
+  x,
+  z,
+  refY,
+  ceilY,
+  supportingBounds,
+  world,
+  dishBox,
+  opts = {}
+) {
+  if (x < WORLD.WALL_MARGIN_MM + 2 || x > WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2) {
+    return null;
+  }
+  const { minZ, maxZ } = getFoodZLimits(item);
+  if (z < minZ || z > maxZ) return null;
+
+  let groundY;
+  if (world) {
+    const surfY = world.getSurfaceYMM(x);
+    const useClosedSurface =
+      opts.forceSurfaceFloor ||
+      (!item.stored && !world.isOpenShaftMouthAt(x) && refY <= surfY + 2.5);
+    groundY = useClosedSurface
+      ? surfY
+      : world.findFloorYMM(x, Math.min(refY, WORLD.HEIGHT_MM - 2), WORLD.HEIGHT_MM);
+    if (groundY === null) return null;
+    if (
+      dishBox &&
+      world.waterDish &&
+      groundY <= surfY + 2.5 &&
+      Math.abs(x - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + itemBounds.rx + 1.2
+    ) {
+      return null;
+    }
+  } else {
+    groundY = itemBounds.bottomY;
+  }
+
+  const restOff = FOOD_REST_OFFSET_MM[item.type] ?? 0.56;
+  const centerOffY = itemBounds.y - item.y;
+  const floorSimY = groundY - restOff;
+  const floorCy = floorSimY + centerOffY;
+  let supportCy = floorCy;
+  let supportedBy = null;
+  let supportedByFalling = false;
+
+  for (const b of supportingBounds || []) {
+    if (b.ref?.id === item.id) continue;
+    if (ceilY !== null && b.bottomY < ceilY + 0.05) continue;
+    if (b.topY > groundY + 1.5) continue;
+
+    const ax = itemBounds.rx + b.rx + FOOD_CONTACT_EPS;
+    const dx = x - b.x;
+    if (Math.abs(dx) >= ax) continue;
+    const az = itemBounds.rz + b.rz + FOOD_CONTACT_EPS;
+    const dz = z - b.z;
+    if (Math.abs(dz) >= az) continue;
+    const ux = dx / ax;
+    const uz = dz / az;
+    const r2 = ux * ux + uz * uz;
+    if (r2 >= 1.0) continue;
+
+    const ay = itemBounds.ry + b.ry + FOOD_CONTACT_EPS;
+    const candCy = b.y - ay * Math.sqrt(1.0 - r2);
+    if (candCy < supportCy) {
+      supportCy = candCy;
+      supportedBy = b;
+      supportedByFalling = Boolean(b.ref?._falling);
+    }
+  }
+
+  const topY = supportCy - itemBounds.ry;
+  if (topY < 3.0) return null;
+  if (ceilY !== null && topY < ceilY + 0.12) return null;
+  if (world) {
+    if (world.isSolidMM(x, supportCy) || world.isSolidMM(x, topY)) return null;
+    if (
+      supportedBy !== null &&
+      (world.isSolidMM(x - itemBounds.rx * 0.5, supportCy) ||
+        world.isSolidMM(x + itemBounds.rx * 0.5, supportCy))
+    ) {
+      return null;
+    }
+  }
+
+  return {
+    x,
+    z,
+    cy: supportCy,
+    simY: supportCy - centerOffY,
+    floorCy,
+    floorSimY,
+    supportedBy,
+    supportedByFalling,
+  };
+}
+
+export function settleFoodGrainOnPile(
+  item,
+  itemBounds,
+  refY,
+  ceilY,
+  supportingBounds,
+  world,
+  dishBox,
+  opts = {}
+) {
+  const startX = item.x;
+  const startZ = itemBounds.z;
+  const maxDrift = opts.maxHorizontalDrift;
+  const maxZDrift = opts.maxZDrift;
+  const withinDrift = (x, z) =>
+    (!Number.isFinite(maxDrift) || Math.hypot(x - startX, z - startZ) <= maxDrift) &&
+    (!Number.isFinite(maxZDrift) || Math.abs(z - startZ) <= maxZDrift);
+
+  let filterCenterX = startX;
+  let localSup = (supportingBounds || []).filter(
+    (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.0
+  );
+
+  let cur = computeFoodSupportAt(item, itemBounds, startX, startZ, refY, ceilY, localSup, world, dishBox, opts);
+  if (!cur) {
+    let best = null;
+    let bestDist = Infinity;
+    for (const dr of [0.6, 1.2, 1.8, 2.5, 3.5, 5.0, 7.0]) {
+      for (let k = 0; k < 12; k++) {
+        const ang = (k / 12) * Math.PI * 2;
+        const cx = startX + Math.cos(ang) * dr;
+        const cz = startZ + Math.sin(ang) * dr;
+        if (!withinDrift(cx, cz)) continue;
+        const cand = computeFoodSupportAt(
+          item,
+          itemBounds,
+          cx,
+          cz,
+          refY,
+          ceilY,
+          supportingBounds,
+          world,
+          dishBox,
+          opts
+        );
+        if (!cand) continue;
+        const d = Math.hypot(cx - startX, cz - startZ);
+        if (!best || cand.cy > best.cy + 1e-4 || (Math.abs(cand.cy - best.cy) <= 1e-4 && d < bestDist)) {
+          best = cand;
+          bestDist = d;
+        }
+      }
+      if (best) break;
+    }
+    if (!best) return null;
+    cur = best;
+    filterCenterX = cur.x;
+    localSup = (supportingBounds || []).filter(
+      (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.0
+    );
+  }
+
+  const maxRollSteps = opts.maxRollSteps ?? 12;
+  if (cur.supportedBy === null || cur.supportedByFalling || maxRollSteps === 0) {
+    return cur;
+  }
+
+  const compassDirs = [];
+  for (let k = 0; k < 8; k++) {
+    const ang = (k / 8) * Math.PI * 2;
+    compassDirs.push([Math.cos(ang), Math.sin(ang)]);
+  }
+
+  const d1 = 0.65;
+  const d2 = 1.25;
+
+  for (let step = 0; step < maxRollSteps; step++) {
+    if (cur.supportedBy === null || cur.supportedByFalling) break;
+
+    const slipSlope = cur.supportedBy.kind === 'honey' ? 0.08 : 0.65;
+    const dirs = [...compassDirs];
+    const sup = cur.supportedBy;
+    const rdx = cur.x - sup.x;
+    const rdz = cur.z - sup.z;
+    const rLen = Math.hypot(rdx, rdz);
+    if (rLen > 1e-4) {
+      dirs.push([rdx / rLen, rdz / rLen]);
+    }
+    if (sup.kind === 'honey') {
+      dirs.push([rdx >= 0 ? 1 : -1, 0]);
+    }
+
+    let bestNext = null;
+    let bestSlope = slipSlope;
+    for (const [ux, uz] of dirs) {
+      const nx = cur.x + ux * d1;
+      const nz = cur.z + uz * d1;
+      if (!withinDrift(nx, nz)) continue;
+      const cand = computeFoodSupportAt(item, itemBounds, nx, nz, refY, ceilY, localSup, world, dishBox, opts);
+      if (!cand) continue;
+      const slope = (cand.cy - cur.cy) / d1;
+      if (slope > bestSlope) {
+        const mx = cur.x + ux * d1 * 0.5;
+        const mz = cur.z + uz * d1 * 0.5;
+        const mid = computeFoodSupportAt(item, itemBounds, mx, mz, refY, ceilY, localSup, world, dishBox, opts);
+        if (mid !== null && mid.cy >= cur.cy - 0.30) {
+          bestSlope = slope;
+          bestNext = cand;
+        }
+      }
+    }
+
+    // Tower-topple check: 3rd+ layer only so centered 2-layer stacks remain stable
+    if (!bestNext && cur.floorCy - cur.cy > 1.75) {
+      let bestToppleSlope = 1.10;
+      for (const [ux, uz] of dirs) {
+        const tx = cur.x + ux * d2;
+        const tz = cur.z + uz * d2;
+        if (!withinDrift(tx, tz)) continue;
+        const far = computeFoodSupportAt(item, itemBounds, tx, tz, refY, ceilY, localSup, world, dishBox, opts);
+        if (!far) continue;
+        const slope = (far.cy - cur.cy) / d2;
+        if (slope > bestToppleSlope) {
+          const mx = cur.x + ux * d2 * 0.5;
+          const mz = cur.z + uz * d2 * 0.5;
+          const mid = computeFoodSupportAt(item, itemBounds, mx, mz, refY, ceilY, localSup, world, dishBox, opts);
+          if (mid !== null && mid.cy >= cur.cy - 0.15) {
+            const stepCand = computeFoodSupportAt(
+              item,
+              itemBounds,
+              cur.x + ux * d1,
+              cur.z + uz * d1,
+              refY,
+              ceilY,
+              localSup,
+              world,
+              dishBox,
+              opts
+            );
+            bestToppleSlope = slope;
+            bestNext = stepCand && stepCand.cy >= cur.cy - 0.15 ? stepCand : mid;
+          }
+        }
+      }
+    }
+
+    if (!bestNext) break;
+    cur = bestNext;
+    if (Math.abs(cur.x - filterCenterX) > 2.5) {
+      filterCenterX = cur.x;
+      localSup = (supportingBounds || []).filter(
+        (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.0
+      );
+    }
+    if (cur.supportedBy === null) break;
+  }
+
+  return cur;
+}
+
+export function resolveFoodCollisions(colony, world, opts = {}) {
+  const entries = [];
+  for (const f of colony?.food || []) {
+    if (f.carriedBy !== null && f.carriedBy !== undefined) continue;
+    if (f.type === FOOD_TYPE.WATER || (f.mass ?? 0) <= 0.01) continue;
+    const b = getFoodBounds(f);
+    if (b) entries.push({ item: f, bounds: b });
+  }
+  if (entries.length <= 1) return false;
+
+  const settleIds = opts.settleIds || null;
+  if (!settleIds || settleIds.size === 0) {
+    let anyPairOverlap = false;
+    for (let i = 0; i < entries.length && !anyPairOverlap; i++) {
+      const a = entries[i].bounds;
+      for (let j = i + 1; j < entries.length; j++) {
+        const b = entries[j].bounds;
+        if (Math.abs(a.x - b.x) >= a.rx + b.rx) continue;
+        if (ellipsoidEllipsoidOverlap(a, b, 0)) {
+          anyPairOverlap = true;
+          break;
+        }
+      }
+    }
+    if (!anyPairOverlap) return false;
+  }
+
+  const dishBox = world ? getWaterDishBox(world) : null;
+  const honeyEntries = [];
+  const solidEntries = [];
+  for (const e of entries) {
+    if (e.item.type === FOOD_TYPE.HONEY) honeyEntries.push(e);
+    else solidEntries.push(e);
+  }
+  honeyEntries.sort((a, b) => a.item.id - b.item.id);
+
+  let anyMoved = false;
+  const settledBounds = [];
+
+  // Pass 1: Honey vs Honey (side-by-side on ground, never stacked vertically)
+  const honeyZOpts = [0, -0.8, 0.8, -1.2, 1.2];
+  for (const e of honeyEntries) {
+    const overlapsExisting = settledBounds.some((o) => ellipsoidEllipsoidOverlap(e.bounds, o, 0));
+    if (overlapsExisting) {
+      const origX = e.item.x;
+      const origZ = e.bounds.z;
+      const zList = [origZ, ...honeyZOpts.filter((zv) => Math.abs(zv - origZ) > 0.05)];
+      let placed = false;
+      for (let absDx = 0; absDx <= 16 && !placed; absDx++) {
+        const dxList = absDx === 0 ? [0] : [absDx, -absDx];
+        for (const dx of dxList) {
+          const cx = origX + dx;
+          if (cx < WORLD.WALL_MARGIN_MM + 2 || cx > WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2) continue;
+          if (
+            dishBox &&
+            world?.waterDish &&
+            Math.abs(cx - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + e.bounds.rx + 1.2
+          ) {
+            continue;
+          }
+          const cySim = world
+            ? world.getSurfaceYMM(cx) - FOOD_REST_OFFSET_MM.honey
+            : e.item.y;
+          const cyCenter = cySim + (e.bounds.y - e.item.y);
+          if (world && world.isSolidMM(cx, cyCenter)) continue;
+          for (const cz of zList) {
+            const testB = { ...e.bounds, x: cx, y: cyCenter, z: cz };
+            if (!settledBounds.some((o) => ellipsoidEllipsoidOverlap(testB, o, 0))) {
+              applyFoodPos(e.item, e.bounds, cx, cyCenter, cz);
+              anyMoved = true;
+              placed = true;
+              break;
+            }
+          }
+          if (placed) break;
+        }
+      }
+    }
+    settledBounds.push(e.bounds);
+  }
+
+  // Pass 2: Solid Food (bottom-to-top, existing anchored before newly dropped)
+  solidEntries.sort((a, b) => {
+    if (Math.abs(a.bounds.y - b.bounds.y) > 0.05) {
+      return b.bounds.y - a.bounds.y;
+    }
+    const aSettle = settleIds && settleIds.has(a.item.id) ? 1 : 0;
+    const bSettle = settleIds && settleIds.has(b.item.id) ? 1 : 0;
+    if (aSettle !== bSettle) return aSettle - bSettle;
+    return a.item.id - b.item.id;
+  });
+
+  const maxRollSteps = opts.maxRollSteps ?? 12;
+  for (const e of solidEntries) {
+    const overlapsAny = settledBounds.some((o) => ellipsoidEllipsoidOverlap(e.bounds, o, 0));
+    const mustSettle = overlapsAny || Boolean(settleIds && settleIds.has(e.item.id));
+    if (mustSettle) {
+      const onClosedSurface = world
+        ? !e.item.stored && !world.isOpenShaftMouthAt(e.item.x) && e.bounds.bottomY <= world.getSurfaceYMM(e.item.x) + 2.5
+        : false;
+      const ceilY =
+        !world || onClosedSurface
+          ? null
+          : world.findCeilingYMM(e.item.x, Math.min(WORLD.HEIGHT_MM - 2, e.bounds.bottomY), 24);
+
+      const prevX = e.item.x;
+      const prevY = e.item.y;
+      const prevZ = e.bounds.z;
+      const applyDriftBounds = !settleIds || settleIds.has(e.item.id);
+      const res = settleFoodGrainOnPile(
+        e.item,
+        e.bounds,
+        e.bounds.bottomY,
+        ceilY,
+        settledBounds,
+        world,
+        dishBox,
+        {
+          maxRollSteps,
+          forceSurfaceFloor: onClosedSurface,
+          maxHorizontalDrift: applyDriftBounds ? opts.maxHorizontalDrift : undefined,
+          maxZDrift: applyDriftBounds ? opts.maxZDrift : undefined,
+        }
+      );
+      if (res) {
+        applyFoodPos(e.item, e.bounds, res.x, res.cy, res.z);
+        if (
+          Math.abs(e.item.x - prevX) > 1e-4 ||
+          Math.abs(e.item.y - prevY) > 1e-4 ||
+          Math.abs(e.bounds.z - prevZ) > 1e-4
+        ) {
+          anyMoved = true;
+        }
+      }
+
+      // Strict verification fallback: guarantee zero residual ellipsoid-ellipsoid overlap
+      const zLimits = getFoodZLimits(e.item);
+      for (let sepIter = 0; sepIter < 16; sepIter++) {
+        let hit = null;
+        for (const o of settledBounds) {
+          const h = ellipsoidEllipsoidOverlap(e.bounds, o, 0);
+          if (h && (!hit || h.pen > hit.pen)) hit = h;
+        }
+        if (!hit) break;
+
+        const eps = FOOD_CONTACT_EPS + 0.01;
+        const candidates = [];
+        const czPos = e.bounds.z + hit.zClearPos + eps;
+        const czNeg = e.bounds.z - hit.zClearNeg - eps;
+        if (czPos <= zLimits.maxZ) candidates.push({ x: e.bounds.x, cy: e.bounds.y, z: czPos, cost: hit.zClearPos });
+        if (czNeg >= zLimits.minZ) candidates.push({ x: e.bounds.x, cy: e.bounds.y, z: czNeg, cost: hit.zClearNeg });
+        candidates.push({ x: e.bounds.x + hit.xClearPos + eps, cy: e.bounds.y, z: e.bounds.z, cost: hit.xClearPos });
+        candidates.push({ x: e.bounds.x - hit.xClearNeg - eps, cy: e.bounds.y, z: e.bounds.z, cost: hit.xClearNeg });
+        candidates.push({ x: e.bounds.x, cy: e.bounds.y - (hit.yClearUp + eps), z: e.bounds.z, cost: hit.yClearUp + 0.1 });
+        candidates.sort((u, v) => u.cost - v.cost);
+
+        let movedSep = false;
+        for (const c of candidates) {
+          if (c.x < WORLD.WALL_MARGIN_MM + 2 || c.x > WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2) continue;
+          if (c.z < zLimits.minZ || c.z > zLimits.maxZ) continue;
+          const topY = c.cy - e.bounds.ry;
+          if (topY < 3.0) continue;
+          if (ceilY !== null && topY < ceilY + 0.12) continue;
+          if (
+            world &&
+            dishBox &&
+            world.waterDish &&
+            c.cy <= world.getSurfaceYMM(c.x) + 2.5 &&
+            Math.abs(c.x - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + e.bounds.rx + 1.2
+          ) {
+            continue;
+          }
+          if (world && (world.isSolidMM(c.x, c.cy) || world.isSolidMM(c.x, topY))) continue;
+          applyFoodPos(e.item, e.bounds, c.x, c.cy, c.z);
+          anyMoved = true;
+          movedSep = true;
+          break;
+        }
+        if (!movedSep) {
+          const pushX = clamp(
+            e.bounds.x + hit.nx * (hit.pen + eps),
+            WORLD.WALL_MARGIN_MM + 2,
+            WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2
+          );
+          const pushCy = Math.max(3.0 + e.bounds.ry, e.bounds.y + Math.min(0, hit.ny) * (hit.pen + eps));
+          const pushZ = clamp(e.bounds.z + hit.nz * (hit.pen + eps), zLimits.minZ, zLimits.maxZ);
+          applyFoodPos(e.item, e.bounds, pushX, pushCy, pushZ);
+          anyMoved = true;
+        }
+      }
+    }
+    settledBounds.push(e.bounds);
+  }
+
+  return anyMoved;
+}
+
 export function antOverlapsObject(ant, obj, margin = 0) {
   if (!ant || !obj || ant.state === ANT_STATE.DEAD) return false;
   if (obj.ref && obj.ref.carriedBy === ant.id) return false;
@@ -814,14 +1364,21 @@ export function antOverlapsWaterDish(ant, dishBox, margin = 0) {
  * Walkable raised top Y over any climbable solid object (seeds/protein/brood/corpse, NEVER honey)
  * overlapping (x, z) so ants step cleanly over food piles instead of clipping inside them.
  */
-export function getClimbableSurfaceYAt(x, z, baseGroundY, solidObjects, excludeCarrierId = null, antRadZ = 0.64) {
+export function getClimbableSurfaceYAt(x, z, baseGroundY, solidObjects, excludeCarrierId = null, antRadZ = 0.64, world = null) {
   let topY = baseGroundY;
   if (!solidObjects || solidObjects.length === 0) return topY;
+  let minBottomY;
+  if (world) {
+    const ceilY = world.findCeilingYMM(x, baseGroundY - 0.6, 24);
+    minBottomY = ceilY !== null ? ceilY : 4.0;
+  } else {
+    minBottomY = baseGroundY - 12.0;
+  }
   for (const obj of solidObjects) {
     if (!obj.climbable) continue;
     if (excludeCarrierId !== null && obj.ref?.carriedBy === excludeCarrierId) continue;
-    // Ignore objects far above or deep below the ground line
-    if (obj.bottomY < baseGroundY - 3.6 || obj.topY > baseGroundY + 1.0) continue;
+    // Ignore objects in upper chambers or deep below the ground line
+    if (obj.bottomY < minBottomY || obj.topY > baseGroundY + 1.0) continue;
     const dx = x - obj.x;
     const effRx = obj.rx + 0.55;
     if (Math.abs(dx) >= effRx) continue;
@@ -1392,7 +1949,7 @@ function reseatSurfaceAntY(ant, world, solidObjects, dishBox, ants) {
   if (ant.y > baseGround + 0.15) return;
   const isQueen = ant.caste === CASTE.QUEEN;
   const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
-  const climbY = getClimbableSurfaceYAt(ant.x, ant.z ?? 0, baseGround, solidObjects, ant.id, getAntBodyRadiusZ(ant));
+  const climbY = getClimbableSurfaceYAt(ant.x, ant.z ?? 0, baseGround, solidObjects, ant.id, getAntBodyRadiusZ(ant), world);
   const targetY = climbY - clearance;
   const dy = clamp(targetY - ant.y, -0.35, 0.35);
   let nextY = ant.y + dy;
@@ -1433,7 +1990,13 @@ function reseatSurfaceAntY(ant, world, solidObjects, dishBox, ants) {
 }
 
 function getBoundsForRef(obj) {
-  if (obj.kind === 'honey' || obj.kind === 'seeds' || obj.kind === 'protein') {
+  if (
+    obj.kind === 'honey' ||
+    obj.kind === FOOD_TYPE.SEEDS ||
+    obj.kind === FOOD_TYPE.PROTEIN ||
+    obj.kind === FOOD_TYPE.BREAD ||
+    obj.kind === FOOD_TYPE.CHAFF
+  ) {
     return getFoodBounds(obj.ref);
   }
   if (obj.kind === 'brood') return getBroodBounds(obj.ref);
@@ -1583,11 +2146,21 @@ function findClearZSlotForAnt(ant, world, ants, solidObjects, dishBox, lockSurfa
  * Preserves soil non-penetration and never snaps turning ants backward.
  */
 export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {}) {
+  const solidObjects = opts.solidObjects || collectSolidObjects(colony);
+  const syncFoodBoundsInSolidObjects = () => {
+    for (const obj of solidObjects) {
+      if (obj.kind !== 'brood' && obj.kind !== 'corpse') {
+        updateObjectBoundsFromRef(obj);
+      }
+    }
+  };
+  if (resolveFoodCollisions(colony, world, { maxRollSteps: 8 })) {
+    syncFoodBoundsInSolidObjects();
+  }
   const ants = (colony.ants || []).filter((a) => a.state !== ANT_STATE.DEAD);
   if (ants.length === 0) return;
   const iterations = opts.iterations ?? 36;
   const lockSurfacePlaneZ = Boolean(opts.lockSurfacePlaneZ);
-  const solidObjects = opts.solidObjects || collectSolidObjects(colony);
   const dishBox = world ? getWaterDishBox(world) : null;
   const movedXY = new Set();
 
@@ -1749,6 +2322,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
     }
 
     // 2. Ant vs Solid Objects (seeds, protein, honeydew, brood, corpses)
+    let foodNudged = false;
     for (const ant of ants) {
       if (solidObjects.length === 0) break;
       const isQueen = ant.caste === CASTE.QUEEN;
@@ -1991,8 +2565,16 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             obj.ref.z = clamp((obj.ref.z ?? obj.z) + pushDirZ * pushZ, -3.2, 3.2);
             updateObjectBoundsFromRef(obj);
           }
+          if (obj.kind !== 'brood' && obj.kind !== 'corpse') {
+            foodNudged = true;
+          }
         }
       }
+    }
+    if (foodNudged) {
+      resolveFoodCollisions(colony, world, { maxRollSteps: 4 });
+      syncFoodBoundsInSolidObjects();
+      anyOverlap = true;
     }
 
     // 3. Ant vs Ant (all 9 sphere pairs; deepest overlap resolved)
