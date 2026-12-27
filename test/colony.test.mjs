@@ -3581,3 +3581,343 @@ test('Queen 3D gaster envelope: dual-sphere collision, curved-wall/ceiling clear
   assert.ok(seedObj, 'expected stored seed solid object');
   assert.equal(antOverlapsObject(queen, seedObj, 0), false, 'stored food behind queen should not overlap dual gaster spheres');
 });
+
+test('Granary separation: side-branch retry, upper-granary priority, role promotion, rerouting, housekeeping, and queen food avoidance', () => {
+  const env = { light: 0.85, phase: 'day', tempC: 22.0 };
+
+  // 1a. Starter side-branch granary tries opposite side when one side is blocked by SOIL.STONE
+  {
+    const { rng, world, colony } = makeStarter(7101);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    // Clean loam underground so only our placed stone blocks the left side
+    for (let gy = world.mmToCellY(entY + 12); gy <= world.mmToCellY(160); gy++) {
+      for (let gx = world.mmToCellX(entX - 60); gx <= world.mmToCellX(entX + 60); gx++) {
+        world._setCell(gx, gy, SOIL.LOAM, 80, false);
+      }
+    }
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 24, 4.0, rng, false);
+    const blockY0 = entY + 16;
+    const blockY1 = entY + 32;
+    for (let gy = world.mmToCellY(blockY0); gy <= world.mmToCellY(blockY1); gy++) {
+      for (let gx = world.mmToCellX(entX - 18); gx <= world.mmToCellX(entX - 2.5); gx++) {
+        world._setCell(gx, gy, SOIL.STONE, 100, false);
+      }
+    }
+    const shaftTip = colony.digTips[0];
+    shaftTip.x = entX;
+    shaftTip.y = entY + 23.5;
+    shaftTip.branchLenMM = 23.5;
+    shaftTip.lastNodeX = entX;
+    shaftTip.lastNodeY = entY + 13;
+    shaftTip.angle = Math.PI * 0.5;
+    shaftTip.sideGranarySpawned = false;
+    for (let i = 0; i < 60 && !shaftTip.sideGranarySpawned; i++) {
+      colony._excavateAtTip(world, shaftTip, rng, 1_700_000_000_000 + i * 200);
+    }
+    const granTip = colony.digTips.find((t) => t.chamberType === 'granary');
+    assert.ok(granTip, 'expected starter side-branch granary to spawn on the open right side when left is stone-blocked');
+    assert.ok(Math.cos(granTip.angle) > 0.5, `expected right-side granary branch, angle=${granTip.angle.toFixed(2)}`);
+  }
+
+  // 1b. When both sides are rock-blocked at depth 24, sideGranarySpawned stays false and retries deeper
+  {
+    const { rng, world, colony } = makeStarter(7102);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    for (let gy = world.mmToCellY(entY + 12); gy <= world.mmToCellY(160); gy++) {
+      for (let gx = world.mmToCellX(entX - 60); gx <= world.mmToCellX(entX + 60); gx++) {
+        world._setCell(gx, gy, SOIL.LOAM, 80, false);
+      }
+    }
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 38, 4.0, rng, false);
+    // Block both sides at depth 22..29, leaving depth 30+ open
+    for (let gy = world.mmToCellY(entY + 22); gy <= world.mmToCellY(entY + 29); gy++) {
+      for (let gx = world.mmToCellX(entX - 18); gx <= world.mmToCellX(entX - 3.5); gx++) {
+        world._setCell(gx, gy, SOIL.STONE, 100, false);
+      }
+      for (let gx = world.mmToCellX(entX + 3.5); gx <= world.mmToCellX(entX + 18); gx++) {
+        world._setCell(gx, gy, SOIL.STONE, 100, false);
+      }
+    }
+    const shaftTip = colony.digTips[0];
+    shaftTip.x = entX;
+    shaftTip.y = entY + 24.5;
+    shaftTip.branchLenMM = 24.5;
+    shaftTip.lastNodeX = entX;
+    shaftTip.lastNodeY = entY + 15;
+    shaftTip.angle = Math.PI * 0.5;
+    shaftTip.targetLenMM = 60;
+    shaftTip.sideGranarySpawned = false;
+    // First node at ~25 mm depth is blocked on both sides -> must NOT mark sideGranarySpawned
+    for (let i = 0; i < 40 && shaftTip.y < entY + 28; i++) {
+      colony._excavateAtTip(world, shaftTip, rng, 1_700_000_000_000 + i * 200);
+    }
+    assert.equal(shaftTip.sideGranarySpawned, false, 'both-sides stone block should leave sideGranarySpawned=false');
+    // Continue deeper past the rock band -> retries and spawns granary
+    for (let i = 0; i < 200 && !shaftTip.sideGranarySpawned; i++) {
+      colony._excavateAtTip(world, shaftTip, rng, 1_700_000_010_000 + i * 200);
+    }
+    assert.equal(shaftTip.sideGranarySpawned, true, 'expected granary retry to succeed deeper past rock band');
+    assert.ok(colony.digTips.some((t) => t.chamberType === 'granary'));
+  }
+
+  // 2. _maintainDigTips prioritizes granary when 1-chamber colony has only royal; _reconcileChamberRoles promotes shallow non-royal
+  {
+    const { rng, world, colony } = makeStarter(7103);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    for (let gy = world.mmToCellY(entY + 12); gy <= world.mmToCellY(170); gy++) {
+      for (let gx = world.mmToCellX(entX - 80); gx <= world.mmToCellX(entX + 80); gx++) {
+        world._setCell(gx, gy, SOIL.LOAM, 80, false);
+      }
+    }
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 56, 4.0, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 56, 14.0, 5.8, false);
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'shaft_upper', x: entX, y: entY + 26, parentId: 'surface_entry' },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'shaft_upper' },
+    ];
+    world.recomputeSurfaceProfile();
+    world.recountOpenCells();
+    colony.digTips = [];
+    colony._maintainDigTips(world, rng);
+    assert.ok(colony.digTips.some((t) => t.chamberType === 'granary'), 'expected _maintainDigTips to prioritize upper granary tip');
+
+    // Deep royal (> 48 mm) + shallow living chamber (< 58 mm) -> promote shallow living to granary
+    const shallowLiving = world.carveChamber('living', entX + 34, entY + 32, 13.0, 5.4, false);
+    colony._reconcileChamberRoles(world);
+    assert.equal(royal.type, 'royal', 'deep royal chamber should stay royal');
+    assert.equal(shallowLiving.type, 'granary', 'shallow non-royal chamber should promote to granary when none exists');
+  }
+
+  // 3. RETURN_FOOD reroutes stale royal target to granary; Stage 2 loop recovery never redirects solid food into royal
+  {
+    const { rng, world, colony } = makeStarter(7104);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 54, 4.0, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 54, 14.5, 6.0, false);
+    const granary = world.carveChamber('granary', entX + 32, entY + 30, 13.5, 5.6, false);
+    world._carveTunnelSegment(entX, entY + 30, granary.x - granary.rx * 0.5, granary.y, 4.0, rng, false);
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'shaft_mid', x: entX, y: entY + 30, parentId: 'surface_entry' },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'shaft_mid' },
+      { id: 'node_ch_2', x: granary.x, y: granary.y, parentId: 'shaft_mid' },
+    ];
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+
+    const seed = {
+      id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: entX, y: entY + 12, z: 1.5,
+      mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+      ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: false, onMidden: false, portable: true, carriedBy: null,
+    };
+    colony.food = [seed];
+    const w = colony.ants.find((a) => a.caste === CASTE.WORKER);
+    w.x = entX;
+    w.y = entY + 12;
+    w.carrying = CARRY.SEED;
+    w.carryingId = seed.id;
+    seed.carriedBy = w.id;
+    w.state = ANT_STATE.RETURN_FOOD;
+    w.targetX = royal.x;
+    w.targetY = royal.y;
+    w.stateTimer = 80;
+    colony.step(world, 0.05, rng, env);
+    assert.ok(
+      Math.abs(w.targetX - granary.x) <= granary.rx && Math.abs(w.targetY - granary.y) <= granary.ry + 4,
+      `expected stale royal RETURN_FOOD target to reroute to granary, got (${w.targetX.toFixed(1)}, ${w.targetY.toFixed(1)})`
+    );
+
+    // Stage 2 recovery with only royal + granary (currently targeting granary): must NOT redirect into royal
+    w._loopStage = 1;
+    w.targetX = granary.x;
+    w.targetY = granary.y;
+    colony._resolveMovementLoop(w, world, rng);
+    assert.ok(
+      Math.hypot(w.targetX - royal.x, w.targetY - royal.y) > 4.0,
+      'Stage 2 RETURN_FOOD recovery must never redirect solid food into royal chamber'
+    );
+  }
+
+  // 4. Proactive housekeeping relocates 4 stray food items out of royal into granary with 0 leaks
+  {
+    const { rng, world, colony } = makeStarter(7105);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    for (let gy = world.mmToCellY(entY + 10); gy <= world.mmToCellY(entY + 72); gy++) {
+      for (let gx = world.mmToCellX(entX - 24); gx <= world.mmToCellX(entX + 52); gx++) {
+        world._setCell(gx, gy, SOIL.LOAM, 80, false);
+      }
+    }
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 54, 4.4, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 54, 15.0, 6.2, false);
+    const granary = world.carveChamber('granary', entX + 30, entY + 30, 14.0, 5.8, false);
+    world._carveTunnelSegment(entX, entY + 30, granary.x - granary.rx * 0.5, granary.y, 4.2, rng, false);
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'shaft_junc', x: entX, y: entY + 30, parentId: 'surface_entry' },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'shaft_junc' },
+      { id: 'node_ch_2', x: granary.x, y: granary.y, parentId: 'shaft_junc' },
+    ];
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+
+    const queen = colony.getQueen();
+    queen.x = royal.x - 5;
+    queen.y = world.getChamberFloorYMM(royal, queen.x) - 0.95;
+    queen.z = 2.0;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 999;
+    queen.targetX = queen.x;
+    queen.targetY = queen.y;
+
+    const strayOffsets = [1.0, 3.0, 5.0, 7.0];
+    colony.food = strayOffsets.map((dx, idx) => {
+      const fx = royal.x + dx;
+      const t = idx % 2 === 0 ? FOOD_TYPE.SEEDS : FOOD_TYPE.PROTEIN;
+      return {
+        id: colony._nextFoodId++,
+        type: t,
+        x: fx,
+        y: world.getChamberFloorYMM(royal, fx) - FOOD_REST_OFFSET_MM[t],
+        z: 1.7,
+        mass: 1, maxMass: 1, carbs: t === FOOD_TYPE.SEEDS ? 1 : 0.2, protein: t === FOOD_TYPE.SEEDS ? 0.35 : 1, water: 0.1,
+        ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+      };
+    });
+
+    const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    for (let i = 0; i < workers.length; i++) {
+      const w = workers[i];
+      w.energy = 0.95;
+      w.hydration = 0.95;
+      w.cropCarbs = 0.6;
+      w.cropProtein = 0.5;
+      w.x = royal.x + (i < 6 ? -8 + i * 2.5 : 4);
+      w.y = world.getChamberFloorYMM(royal, w.x) - 0.80;
+      w.z = ((i % 3) - 1) * 1.1;
+      w.state = i % 2 === 0 ? ANT_STATE.REST : ANT_STATE.NURSE;
+      w.stateTimer = i < 4 ? 0.1 : 0.5;
+      w.waypointIds = null;
+    }
+
+    for (let step = 0; step < 900; step++) {
+      colony.step(world, 0.1, rng, env, 1_700_000_000_000 + step * 100);
+      const leftInRoyal = colony.food.filter((f) => Math.hypot(f.x - royal.x, f.y - royal.y) <= royal.rx + 2);
+      if (leftInRoyal.length === 0 && colony.food.every((f) => f.carriedBy === null)) break;
+    }
+
+    const leftInRoyal = colony.food.filter((f) => Math.hypot(f.x - royal.x, f.y - royal.y) <= royal.rx + 2);
+    const inGranary = colony.food.filter((f) => Math.hypot(f.x - granary.x, f.y - granary.y) <= granary.rx + 2);
+    assert.equal(leftInRoyal.length, 0, `expected 0 stray food left in royal chamber, found ${leftInRoyal.length}`);
+    assert.equal(inGranary.length, 4, `expected all 4 items relocated to granary, found ${inGranary.length}`);
+    for (const f of colony.food) {
+      if (f.carriedBy !== null) {
+        const holder = colony.ants.find((a) => a.id === f.carriedBy);
+        assert.ok(holder && holder.carryingId === f.id, `carriedBy leak on food #${f.id}`);
+      }
+    }
+  }
+
+  // 5. Queen food avoidance (_findQueenRestSpot, _stepQueen shift, Z-drift block) & shared-chamber hitFallbackCap
+  {
+    const { rng, world, colony } = makeStarter(7106);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    for (let gy = world.mmToCellY(entY + 24); gy <= world.mmToCellY(entY + 60); gy++) {
+      for (let gx = world.mmToCellX(entX - 24); gx <= world.mmToCellX(entX + 24); gx++) {
+        world._setCell(gx, gy, SOIL.LOAM, 80, false);
+      }
+    }
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 42, 4.0, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 42, 16.5, 6.2, false);
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+    ];
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+
+    const queen = colony.getQueen();
+    queen.x = royal.x;
+    queen.y = world.getChamberFloorYMM(royal, royal.x) - 0.95;
+    queen.z = 0.0;
+    queen.angle = 0;
+    queen.facingLeft = false;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 80;
+    queen.targetX = queen.x;
+    queen.targetY = queen.y;
+
+    // Park workers far away on surface
+    const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    for (const w of workers) {
+      w.x = entX + 70;
+      w.y = world.getSurfaceYMM(entX + 70) - 0.8;
+      w.state = ANT_STATE.REST;
+      w.stateTimer = 999;
+    }
+
+    // Place seeds at royal.x in the front layer
+    colony.food = [-0.5, 0.5].map((dx) => ({
+      id: colony._nextFoodId++,
+      type: FOOD_TYPE.SEEDS,
+      x: royal.x + dx,
+      y: world.getChamberFloorYMM(royal, royal.x + dx) - FOOD_REST_OFFSET_MM.seeds,
+      z: 2.0,
+      mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+      ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+    }));
+
+    const restSpot = colony._findQueenRestSpot(queen, world, royal, null);
+    assert.ok(Math.abs(restSpot.x - royal.x) >= 3.5, `expected queen rest spot clear of food at royal.x, got dx=${(restSpot.x - royal.x).toFixed(2)}`);
+
+    // Resting queen facing front-layer food at royal.x must NOT drift forward into it before moving aside
+    colony.step(world, 0.25, rng, env);
+    assert.ok(queen.z < 1.2, `expected resting queen Z-drift blocked by front-layer food, got z=${queen.z.toFixed(2)}`);
+    assert.ok(queen.stateTimer <= 1.1, `expected _stepQueen to shorten stateTimer when sitting near food, got ${queen.stateTimer.toFixed(2)}`);
+
+    for (let i = 0; i < 80; i++) {
+      colony.step(world, 0.1, rng, env);
+    }
+    assert.ok(Math.abs(queen.x - royal.x) >= 3.0, `expected queen to shift onto bare royal floor away from food, x=${queen.x.toFixed(2)} royal.x=${royal.x.toFixed(2)}`);
+
+    // Shared-chamber hitFallbackCap must drop away from the queen
+    queen.x = royal.x;
+    queen.y = world.getChamberFloorYMM(royal, royal.x) - 0.95;
+    queen.z = 2.0;
+    queen.angle = 0;
+    queen.facingLeft = false;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 999;
+    queen.targetX = queen.x;
+    queen.targetY = queen.y;
+    const fbSeed = {
+      id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: royal.x + 1.5, y: royal.y, z: 2.0,
+      mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+      ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: false, onMidden: false, portable: true, carriedBy: null,
+    };
+    colony.food = [fbSeed];
+    const dropper = workers[0];
+    dropper.x = royal.x + 1.5;
+    dropper.y = world.getChamberFloorYMM(royal, dropper.x) - 0.80;
+    dropper.z = 2.0;
+    dropper.angle = Math.PI;
+    dropper.facingLeft = true;
+    dropper.carrying = CARRY.SEED;
+    dropper.carryingId = fbSeed.id;
+    fbSeed.carriedBy = dropper.id;
+    dropper.state = ANT_STATE.RETURN_FOOD;
+    dropper.targetX = dropper.x;
+    dropper.targetY = dropper.y;
+    dropper.stateTimer = 2.0;
+    dropper._retargetDropCount = 3;
+    colony.step(world, 0.05, rng, env);
+    assert.equal(fbSeed.carriedBy, null, 'expected hitFallbackCap carrier to deposit seed');
+    assert.ok(fbSeed.x >= dropper.x + 2.0, `expected hitFallbackCap drop to push away from queen (${queen.x.toFixed(1)}), dropped at ${fbSeed.x.toFixed(2)} (dropper=${dropper.x.toFixed(2)})`);
+  }
+});

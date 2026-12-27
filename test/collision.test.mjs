@@ -16,6 +16,7 @@ import {
   antOverlapsObject,
   antsOverlap,
   antOverlapsWaterDish,
+  resolvePhysicalCollisions,
 } from '../src/sim/collision.mjs';
 
 function makeStarter(seed = 4242) {
@@ -794,4 +795,56 @@ test('Full multi-seed live colony invariant sweep: 0 soil, dish, food, brood, co
     assert.ok(getBroodBounds(colony.brood[0]) || colony.brood.length === 0 || colony.brood[0].carriedBy !== null);
     assert.equal(getCorpseBounds(null), null);
   }
+});
+
+test('Queen vs food resolves in Z/X on chamber floor with 0 overlaps instead of lifting atop pile', () => {
+  const { rng, world, colony } = makeStarter(9191);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 42, 4.4, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 42, 15.5, 6.2, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  const floorY = world.getChamberFloorYMM(royal, royal.x);
+  const queen = colony.getQueen();
+  queen.x = royal.x;
+  queen.y = floorY - 0.95;
+  queen.z = 1.6;
+  queen.angle = 0;
+  queen.facingLeft = false;
+  queen.surfacePlane = 0;
+  queen.turnProgress = -1;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 999;
+  queen.targetX = queen.x;
+  queen.targetY = queen.y;
+
+  parkUnused(colony, world, [queen.id]);
+
+  // Place overlapping seed and protein right under the queen's footprint in Z/X
+  colony.food = [
+    {
+      id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: royal.x + 0.2, y: floorY - FOOD_REST_OFFSET_MM.seeds, z: 1.6,
+      mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+      ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+    },
+    {
+      id: colony._nextFoodId++, type: FOOD_TYPE.PROTEIN, x: royal.x - 0.8, y: floorY - FOOD_REST_OFFSET_MM.protein, z: 1.6,
+      mass: 1, maxMass: 1, carbs: 0.2, protein: 1, water: 0.35,
+      ageSec: 0, spoilSec: 5 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+    },
+  ];
+
+  resolvePhysicalCollisions(colony, world, 0.05, { iterations: 36 });
+  const err = checkAllOverlaps(colony, world, 0, 'queen-vs-food');
+  assert.equal(err, null, err || '');
+  assert.ok(
+    Math.abs(queen.y - (floorY - 0.95)) < 0.25,
+    `expected queen grounded on chamber floor (y=${(floorY - 0.95).toFixed(2)}), got y=${queen.y.toFixed(2)}`
+  );
 });

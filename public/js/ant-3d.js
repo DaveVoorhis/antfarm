@@ -60,34 +60,34 @@ function lerpAngleLocal(a, b, t) {
 let shared = null;
 
 function buildCraniumGeometry(isQueen, detail) {
-  const radSegs = detail === 'macro' ? 22 : 12;
+  const radSegs = detail === 'macro' ? 28 : 18;
   const hRx = isQueen ? 0.225 : 0.21;
   const hRy = isQueen ? 0.228 : 0.205;
   const hRz = isQueen ? 0.235 : 0.215;
 
   const rings = [
-    { x: -hRx * 0.96, y: hRy * 0.04, ry: hRy * 0.34, rz: hRz * 0.42, heartTop: 0.24, u: 0.0 },
-    { x: -hRx * 0.72, y: hRy * 0.10, ry: hRy * 0.88, rz: hRz * 0.92, heartTop: 0.34, flattenBot: 0.16, u: 0.16 },
-    { x: -hRx * 0.36, y: hRy * 0.06, ry: hRy * 1.04, rz: hRz * 1.06, heartTop: 0.28, flattenBot: 0.22, u: 0.36 },
-    { x: 0.0, y: 0.02, ry: hRy * 0.98, rz: hRz * 0.98, heartTop: 0.12, flattenBot: 0.24, u: 0.56 },
-    { x: hRx * 0.38, y: -hRy * 0.06, ry: hRy * 0.82, rz: hRz * 0.84, flattenBot: 0.26, u: 0.74 },
-    { x: hRx * 0.72, y: -hRy * 0.16, ry: hRy * 0.58, rz: hRz * 0.68, flattenBot: 0.32, u: 0.89 },
-    { x: hRx * 0.96, y: -hRy * 0.24, ry: hRy * 0.24, rz: hRz * 0.48, flattenBot: 0.25, u: 1.0 },
+    { x: -hRx * 0.98, y: hRy * 0.05, ry: hRy * 0.38, rz: hRz * 0.46, heartTop: 0.22, u: 0.0 },
+    { x: -hRx * 0.76, y: hRy * 0.11, ry: hRy * 0.90, rz: hRz * 0.94, heartTop: 0.28, flattenBot: 0.14, u: 0.15 },
+    { x: -hRx * 0.38, y: hRy * 0.07, ry: hRy * 1.05, rz: hRz * 1.08, heartTop: 0.22, flattenBot: 0.20, u: 0.36 },
+    { x: 0.0, y: 0.02, ry: hRy * 1.00, rz: hRz * 1.02, heartTop: 0.10, flattenBot: 0.22, u: 0.56 },
+    { x: hRx * 0.38, y: -hRy * 0.06, ry: hRy * 0.85, rz: hRz * 0.88, flattenBot: 0.24, u: 0.74 },
+    { x: hRx * 0.72, y: -hRy * 0.16, ry: hRy * 0.62, rz: hRz * 0.72, flattenBot: 0.30, u: 0.89 },
+    { x: hRx * 0.96, y: -hRy * 0.24, ry: hRy * 0.27, rz: hRz * 0.52, flattenBot: 0.24, u: 1.0 },
   ];
   const skull = createLoftX(rings, radSegs, { caps: true, capInset: 0.002 });
   if (detail !== 'macro') return skull;
 
-  // Raised frontal carinae ridges flanking antennal sockets + clypeal front rim
+  // Raised frontal lobes/carinae flanking antennal sockets + projecting clypeus
   const parts = [skull];
   for (const side of [-1, 1]) {
-    const ridge = new THREE.CapsuleGeometry(0.016, hRx * 0.42, 4, 6);
-    ridge.rotateZ(Math.PI * 0.5 - 0.35);
-    ridge.translate(hRx * 0.44, hRy * 0.20, side * hRz * 0.26);
+    const ridge = new THREE.CapsuleGeometry(0.018, hRx * 0.44, 5, 8);
+    ridge.rotateZ(Math.PI * 0.5 - 0.34);
+    ridge.translate(hRx * 0.46, hRy * 0.19, side * hRz * 0.25);
     parts.push(ridge);
   }
-  const clypeus = new THREE.SphereGeometry(0.068, 10, 7);
-  clypeus.scale(0.85, 0.55, 1.85);
-  clypeus.translate(hRx * 0.78, -hRy * 0.24, 0);
+  const clypeus = new THREE.SphereGeometry(0.072, 12, 8);
+  clypeus.scale(0.88, 0.58, 1.92);
+  clypeus.translate(hRx * 0.80, -hRy * 0.24, 0);
   parts.push(clypeus);
 
   const merged = mergeGeometries(parts);
@@ -96,76 +96,113 @@ function buildCraniumGeometry(isQueen, detail) {
 }
 
 function buildMesosomaGeometry(isQueen, detail) {
-  const radSegs = detail === 'macro' ? 20 : 12;
+  const radSegs = isQueen ? (detail === 'macro' ? 28 : 18) : (detail === 'macro' ? 26 : 16);
   const parts = [];
 
   if (isQueen) {
-    // Vaulted high-convex queen flight-muscle mesosoma (pronotum -> scutum -> scutellum -> propodeum)
-    const rings = [
-      { x: -0.22, y: 0.04, ry: 0.085, rz: 0.095, u: 0.0 },
-      { x: -0.14, y: 0.09, ry: 0.145, rz: 0.155, flattenBot: 0.24, u: 0.14 },
-      { x: -0.02, y: 0.15, ry: 0.205, rz: 0.195, flattenBot: 0.22, u: 0.34 },
-      { x: 0.10, y: 0.18, ry: 0.240, rz: 0.215, flattenBot: 0.20, u: 0.54 },
-      { x: 0.22, y: 0.16, ry: 0.220, rz: 0.205, flattenBot: 0.22, u: 0.74 },
-      { x: 0.31, y: 0.11, ry: 0.150, rz: 0.155, flattenBot: 0.22, u: 0.90 },
-      { x: 0.37, y: 0.075, ry: 0.072, rz: 0.080, u: 1.0 },
-    ];
-    parts.push(createLoftX(rings, radSegs, { caps: true, capInset: 0.002 }));
+    // 1. Sloping pronotum & anterior neck collar (lower anterior shoulder)
+    parts.push(createLoftX([
+      { x: 0.21, y: 0.10, ry: 0.125, rz: 0.145, flattenBot: 0.26, u: 0.68 },
+      { x: 0.275, y: 0.10, ry: 0.130, rz: 0.140, flattenBot: 0.28, u: 0.80 },
+      { x: 0.335, y: 0.085, ry: 0.095, rz: 0.102, u: 0.92 },
+      { x: 0.375, y: 0.072, ry: 0.062, rz: 0.068, u: 1.0 },
+    ], radSegs, { caps: true, capInset: 0.002 }));
 
-    // Blunt queen propodeal teeth
+    // 2. Sturdy lower mesopleuron + metapleuron + steep posterior propodeum box
+    parts.push(createLoftX([
+      { x: -0.22, y: 0.045, ry: 0.072, rz: 0.082, u: 0.0 },
+      { x: -0.165, y: 0.085, ry: 0.128, rz: 0.140, flattenBot: 0.28, flattenTop: 0.14, u: 0.14 },
+      { x: -0.07, y: 0.095, ry: 0.135, rz: 0.162, flattenBot: 0.26, u: 0.32 },
+      { x: 0.05, y: 0.085, ry: 0.142, rz: 0.174, flattenBot: 0.24, u: 0.52 },
+      { x: 0.17, y: 0.078, ry: 0.135, rz: 0.162, flattenBot: 0.26, u: 0.72 },
+      { x: 0.28, y: 0.072, ry: 0.102, rz: 0.118, flattenBot: 0.28, u: 0.88 },
+    ], radSegs, { caps: true, capInset: 0.002 }));
+
+    // 3. Massive vaulted overhanging mesoscutum dome seated snugly on mesopleuron
+    parts.push(createLoftX([
+      { x: -0.025, y: 0.205, ry: 0.122, rz: 0.168, flattenBot: 0.34, u: 0.34 },
+      { x: 0.025, y: 0.220, ry: 0.148, rz: 0.194, flattenBot: 0.28, u: 0.44 },
+      { x: 0.105, y: 0.230, ry: 0.156, rz: 0.200, flattenBot: 0.26, u: 0.56 },
+      { x: 0.195, y: 0.214, ry: 0.146, rz: 0.186, flattenBot: 0.26, u: 0.70 },
+      { x: 0.262, y: 0.172, ry: 0.108, rz: 0.146, flattenBot: 0.28, u: 0.80 },
+      { x: 0.296, y: 0.136, ry: 0.068, rz: 0.098, u: 0.86 },
+    ], radSegs, { caps: true, capInset: 0.002 }));
+
+    // 4. Separate rounded posterior scutellum cushion right behind transscutal suture
+    parts.push(createLoftX([
+      { x: -0.154, y: 0.192, ry: 0.062, rz: 0.096, flattenBot: 0.24, u: 0.16 },
+      { x: -0.115, y: 0.210, ry: 0.098, rz: 0.136, flattenBot: 0.24, u: 0.21 },
+      { x: -0.062, y: 0.218, ry: 0.108, rz: 0.150, flattenBot: 0.24, u: 0.27 },
+      { x: -0.012, y: 0.205, ry: 0.088, rz: 0.128, flattenBot: 0.26, u: 0.33 },
+    ], Math.max(16, radSegs - 4), { caps: true, capInset: 0.002 }));
+
+    // 5. Narrow metanotum ridge between scutellum and propodeum declivity
+    parts.push(createLoftX([
+      { x: -0.175, y: 0.155, ry: 0.044, rz: 0.098, u: 0.10 },
+      { x: -0.145, y: 0.168, ry: 0.056, rz: 0.118, u: 0.14 },
+      { x: -0.118, y: 0.162, ry: 0.046, rz: 0.104, u: 0.18 },
+    ], 14, { caps: true, capInset: 0.001 }));
+
+    // Paired blunt queen propodeal teeth/angles
     for (const side of [-1, 1]) {
       const tooth = createLoftY([
-        { y: 0, rx: 0.036, rz: 0.028 },
-        { y: 0.55, x: -0.008, rx: 0.020, rz: 0.018 },
-        { y: 1.0, x: -0.018, rx: 0.006, rz: 0.006 },
-      ], 6);
-      tooth.scale(1, 0.072, 1);
-      tooth.rotateZ(0.85);
+        { y: 0, rx: 0.038, rz: 0.030 },
+        { y: 0.55, x: -0.009, rx: 0.022, rz: 0.020 },
+        { y: 1.0, x: -0.020, rx: 0.007, rz: 0.007 },
+      ], 8);
+      tooth.scale(1, 0.078, 1);
+      tooth.rotateZ(0.84);
       tooth.rotateX(side * 0.26);
-      tooth.translate(-0.15, 0.15, side * 0.068);
+      tooth.translate(-0.155, 0.148, side * 0.074);
       parts.push(tooth);
     }
   } else {
-    // Continuous worker mesosoma (propodeum -> metanotal groove -> mesonotum -> broad pronotum -> collar)
+    // Fuller convex worker promesonotum arch with subtle promesonotal/metanotal contour
     const rings = [
-      { x: -0.185, y: 0.04, ry: 0.062, rz: 0.068, u: 0.0 },
-      { x: -0.115, y: 0.085, ry: 0.112, rz: 0.112, flattenBot: 0.26, u: 0.14 },
-      { x: -0.035, y: 0.090, ry: 0.102, rz: 0.104, flattenBot: 0.24, u: 0.30 }, // metanotal groove dip
-      { x: 0.050, y: 0.105, ry: 0.116, rz: 0.114, flattenBot: 0.22, u: 0.48 },
-      { x: 0.150, y: 0.115, ry: 0.136, rz: 0.134, flattenBot: 0.22, u: 0.66 },
-      { x: 0.245, y: 0.110, ry: 0.138, rz: 0.138, flattenBot: 0.24, u: 0.82 },
-      { x: 0.320, y: 0.085, ry: 0.090, rz: 0.096, u: 0.94 },
-      { x: 0.355, y: 0.070, ry: 0.054, rz: 0.058, u: 1.0 },
+      { x: -0.188, y: 0.042, ry: 0.064, rz: 0.070, u: 0.0 },
+      { x: -0.118, y: 0.090, ry: 0.118, rz: 0.116, flattenBot: 0.26, u: 0.14 },
+      { x: -0.040, y: 0.094, ry: 0.108, rz: 0.108, flattenBot: 0.24, u: 0.30 }, // metanotal groove dip
+      { x: 0.046, y: 0.116, ry: 0.128, rz: 0.124, flattenBot: 0.22, u: 0.48 },
+      { x: 0.150, y: 0.130, ry: 0.148, rz: 0.144, flattenBot: 0.22, u: 0.66 },
+      { x: 0.246, y: 0.120, ry: 0.144, rz: 0.144, flattenBot: 0.24, u: 0.82 },
+      { x: 0.322, y: 0.086, ry: 0.092, rz: 0.098, u: 0.94 },
+      { x: 0.358, y: 0.070, ry: 0.055, rz: 0.060, u: 1.0 },
     ];
     parts.push(createLoftX(rings, radSegs, { caps: true, capInset: 0.002 }));
 
-    // Curved tapered propodeal spines (signature of Pogonomyrmex barbatus)
+    // Curved tapered upward-and-backward propodeal spines (signature of Pogonomyrmex barbatus)
     for (const side of [-1, 1]) {
       const spine = createLoftY([
-        { y: 0, rx: 0.030, rz: 0.026 },
-        { y: 0.45, x: -0.012, rx: 0.018, rz: 0.016 },
-        { y: 0.82, x: -0.030, rx: 0.009, rz: 0.008 },
-        { y: 1.0, x: -0.044, rx: 0.003, rz: 0.003 },
-      ], detail === 'macro' ? 8 : 5);
-      spine.scale(1, 0.135, 1);
-      spine.rotateZ(0.76);
+        { y: 0, rx: 0.032, rz: 0.028 },
+        { y: 0.42, x: -0.012, rx: 0.019, rz: 0.017 },
+        { y: 0.80, x: -0.032, rx: 0.0095, rz: 0.0085 },
+        { y: 1.0, x: -0.048, rx: 0.003, rz: 0.003 },
+      ], detail === 'macro' ? 10 : 6);
+      spine.scale(1, 0.145, 1);
+      spine.rotateZ(0.72);
       spine.rotateX(side * 0.26);
-      spine.translate(-0.125, 0.135, side * 0.056);
+      spine.translate(-0.126, 0.142, side * 0.058);
       parts.push(spine);
     }
   }
 
-  // Subtle coxal socket swellings in macro detail
+  // Pronounced coxal socket swellings in macro detail
   if (detail === 'macro') {
-    const sockets = [
-      [0.22, -0.015, 0.095],
-      [0.01, -0.022, 0.110],
-      [-0.14, -0.012, 0.095],
-    ];
+    const sockets = isQueen
+      ? [
+          [0.22, -0.020, 0.105],
+          [0.01, -0.026, 0.125],
+          [-0.16, -0.016, 0.108],
+        ]
+      : [
+          [0.22, -0.016, 0.098],
+          [0.01, -0.024, 0.114],
+          [-0.15, -0.014, 0.098],
+        ];
     for (const [sx, sy, sz] of sockets) {
       for (const side of [-1, 1]) {
-        const s = new THREE.SphereGeometry(0.048, 8, 6);
-        s.scale(1.15, 0.85, 0.85);
+        const s = new THREE.SphereGeometry(isQueen ? 0.058 : 0.050, 10, 8);
+        s.scale(1.18, 0.90, 0.90);
         s.translate(sx, sy, side * sz);
         parts.push(s);
       }
@@ -178,125 +215,176 @@ function buildMesosomaGeometry(isQueen, detail) {
 }
 
 function buildPetioleGeometry() {
-  // Pedunculate petiole with peaked triangular dorsal node
-  const rings = [
-    { x: -0.105, y: 0.0, ry: 0.048, rz: 0.052, u: 0.0 },
-    { x: -0.055, y: 0.015, ry: 0.092, rz: 0.072, u: 0.35 },
-    { x: -0.025, y: 0.032, ry: 0.116, rz: 0.078, flattenBot: 0.28, u: 0.56 },
-    { x: 0.018, y: 0.008, ry: 0.068, rz: 0.062, u: 0.82 },
-    { x: 0.045, y: 0.0, ry: 0.042, rz: 0.046, u: 1.0 },
-  ];
-  return createLoftX(rings, 14, { caps: true, capInset: 0.001 });
+  // Slender pedunculate petiole with sharply peaked triangular dorsal node and subpetiolar keel/tooth
+  const node = createLoftX([
+    { x: -0.108, y: 0.0, ry: 0.044, rz: 0.048, u: 0.0 },
+    { x: -0.068, y: 0.018, ry: 0.088, rz: 0.068, u: 0.26 },
+    { x: -0.032, y: 0.042, ry: 0.124, rz: 0.082, flattenBot: 0.24, u: 0.48 },
+    { x: 0.008, y: 0.014, ry: 0.072, rz: 0.060, u: 0.72 },
+    { x: 0.036, y: 0.002, ry: 0.040, rz: 0.042, u: 0.90 },
+    { x: 0.056, y: 0.0, ry: 0.034, rz: 0.038, u: 1.0 },
+  ], 18, { caps: true, capInset: 0.001 });
+  const tooth = new THREE.ConeGeometry(0.022, 0.042, 6);
+  tooth.rotateZ(Math.PI - 0.35);
+  tooth.translate(0.006, -0.042, 0);
+  const merged = mergeGeometries([node, tooth]);
+  node.dispose();
+  tooth.dispose();
+  return merged;
 }
 
 function buildPostPetioleGeometry() {
-  // Bell-shaped postpetiole joining seamlessly into gaster socket
+  // Rounded convex bell-shaped postpetiole joining seamlessly into gaster socket
   const rings = [
-    { x: -0.085, y: 0.005, ry: 0.092, rz: 0.098, u: 0.0 },
-    { x: -0.025, y: 0.020, ry: 0.118, rz: 0.108, flattenBot: 0.26, u: 0.42 },
-    { x: 0.025, y: 0.008, ry: 0.082, rz: 0.076, u: 0.78 },
-    { x: 0.055, y: 0.0, ry: 0.052, rz: 0.052, u: 1.0 },
+    { x: -0.090, y: 0.006, ry: 0.098, rz: 0.106, u: 0.0 },
+    { x: -0.034, y: 0.028, ry: 0.124, rz: 0.114, flattenBot: 0.24, u: 0.42 },
+    { x: 0.024, y: 0.010, ry: 0.086, rz: 0.080, u: 0.78 },
+    { x: 0.056, y: 0.0, ry: 0.052, rz: 0.052, u: 1.0 },
   ];
-  return createLoftX(rings, 14, { caps: true, capInset: 0.001 });
+  return createLoftX(rings, 18, { caps: true, capInset: 0.001 });
+}
+
+function buildWaistSetaeGeometry() {
+  const hairs = [];
+  for (const side of [-1, 1]) {
+    // Erect pale-golden bristles crowning petiole node peak
+    hairs.push(
+      { pos: [-0.052, 0.140, side * 0.026], dir: [-0.28, 0.94, side * 0.18], bend: [-0.20, -0.05, 0], len: 0.092, baseR: 0.0062, segments: 3 },
+      { pos: [-0.022, 0.132, side * 0.032], dir: [-0.12, 0.96, side * 0.24], bend: [-0.18, -0.04, 0], len: 0.082, baseR: 0.0058, segments: 3 },
+      // Postpetiole dome bristles (in postPetiole local space)
+      { pos: [-0.155, 0.136, side * 0.042], dir: [-0.30, 0.92, side * 0.24], bend: [-0.22, -0.06, 0], len: 0.095, baseR: 0.0062, segments: 3 },
+      { pos: [-0.122, 0.128, side * 0.048], dir: [-0.16, 0.94, side * 0.26], bend: [-0.20, -0.06, 0], len: 0.084, baseR: 0.0058, segments: 3 }
+    );
+  }
+  return createCurvedBristleGeometry(hairs);
 }
 
 /**
- * Teardrop-ovate overlapping-plate gaster along X (u=0 anterior socket -> u=1 tapered sting apex).
+ * Plump glossy teardrop-ovate overlapping-plate gaster along X (u=0 anterior socket -> u=1 sting apex).
+ * Broadly rounded T1 covers u=0..0.55; clean stepped lips at T2..T5; strictly within ry/rz <= 1.02.
  */
 function buildGasterGeometry(detail) {
-  const radSegs = detail === 'macro' ? 24 : 12;
-  // Subtle physical stepped ridges at tergite borders (T1..T5 along u)
+  const radSegs = detail === 'macro' ? 32 : 20;
   const rings = [
-    { x: 0.96, y: 0.0, ry: 0.24, rz: 0.26, u: 0.0 },
-    { x: 0.76, y: 0.04, ry: 0.78, rz: 0.80, flattenBot: 0.16, u: 0.14 },
-    { x: 0.36, y: 0.05, ry: 0.99, rz: 1.00, flattenBot: 0.18, u: 0.32 },
-    { x: 0.10, y: 0.04, ry: 1.02, rz: 1.02, flattenBot: 0.18, u: 0.44 }, // T1 posterior lip
-    { x: 0.07, y: 0.035, ry: 0.97, rz: 0.97, flattenBot: 0.18, u: 0.45 },
-    { x: -0.26, y: 0.00, ry: 0.92, rz: 0.93, flattenBot: 0.15, u: 0.64 }, // T2 lip
-    { x: -0.29, y: -0.005, ry: 0.87, rz: 0.88, flattenBot: 0.15, u: 0.65 },
-    { x: -0.58, y: -0.04, ry: 0.74, rz: 0.74, u: 0.79 }, // T3 lip
-    { x: -0.61, y: -0.045, ry: 0.69, rz: 0.69, u: 0.80 },
-    { x: -0.82, y: -0.08, ry: 0.48, rz: 0.48, u: 0.90 }, // T4 lip
-    { x: -0.98, y: -0.11, ry: 0.16, rz: 0.16, u: 0.98 },
-    { x: -1.04, y: -0.12, ry: 0.04, rz: 0.04, u: 1.0 }, // tapered sting tip
+    { x: 0.96, y: 0.00, ry: 0.25, rz: 0.27, u: 0.0 },
+    { x: 0.80, y: 0.04, ry: 0.72, rz: 0.74, flattenBot: 0.12, u: 0.10 },
+    { x: 0.56, y: 0.055, ry: 0.94, rz: 0.95, flattenBot: 0.15, u: 0.22 },
+    { x: 0.26, y: 0.055, ry: 1.02, rz: 1.02, flattenBot: 0.16, u: 0.38 },
+    { x: -0.06, y: 0.040, ry: 1.01, rz: 1.01, flattenBot: 0.16, u: 0.54 }, // T1 posterior lip
+    { x: -0.09, y: 0.036, ry: 0.96, rz: 0.96, flattenBot: 0.16, u: 0.555 },
+    { x: -0.26, y: 0.015, ry: 0.94, rz: 0.94, flattenBot: 0.14, u: 0.64 },
+    { x: -0.42, y: -0.010, ry: 0.88, rz: 0.88, flattenBot: 0.13, u: 0.715 }, // T2 lip
+    { x: -0.45, y: -0.015, ry: 0.83, rz: 0.83, flattenBot: 0.13, u: 0.725 },
+    { x: -0.66, y: -0.048, ry: 0.71, rz: 0.71, u: 0.835 }, // T3 lip
+    { x: -0.69, y: -0.052, ry: 0.66, rz: 0.66, u: 0.845 },
+    { x: -0.84, y: -0.078, ry: 0.49, rz: 0.49, u: 0.925 }, // T4 lip
+    { x: -0.86, y: -0.082, ry: 0.44, rz: 0.44, u: 0.935 },
+    { x: -0.96, y: -0.102, ry: 0.24, rz: 0.24, u: 0.97 },
+    { x: -1.01, y: -0.114, ry: 0.11, rz: 0.11, u: 0.99 },
+    { x: -1.04, y: -0.120, ry: 0.04, rz: 0.04, u: 1.0 }, // tapered sting tip
   ];
   return createLoftX(rings, radSegs, { caps: true, capInset: 0.002 });
 }
 
 function buildCoxaGeometry() {
   return createLoftY([
-    { y: 0.0, rx: 0.62, rz: 0.62 },
-    { y: 0.35, rx: 1.25, rz: 1.15 },
-    { y: 0.72, rx: 1.05, rz: 0.98 },
-    { y: 1.0, rx: 0.68, rz: 0.68 },
-  ], 10);
+    { y: 0.0, rx: 0.65, rz: 0.65 },
+    { y: 0.28, rx: 1.32, rz: 1.24 },
+    { y: 0.62, rx: 1.22, rz: 1.12 },
+    { y: 0.86, rx: 0.92, rz: 0.88 }, // trochanter transition collar
+    { y: 1.0, rx: 0.74, rz: 0.74 },
+  ], 14);
 }
 
 function buildFemurGeometry(detail) {
-  const segs = detail === 'macro' ? 12 : 7;
-  // Unit height (y=0..1), arches dorsally along local +X with swollen muscular belly
+  const segs = detail === 'macro' ? 14 : 10;
+  // Unit height (y=0..1), trochanter neck into chunkier bowed muscular belly
   return createLoftY([
-    { y: 0.0, x: 0.0, rx: 0.62, rz: 0.62 }, // basal trochanter
-    { y: 0.14, x: 0.18, rx: 0.78, rz: 0.72 },
-    { y: 0.38, x: 0.42, rx: 1.26, rz: 1.05 }, // swollen mid-belly
-    { y: 0.64, x: 0.38, rx: 1.18, rz: 0.98 },
-    { y: 0.86, x: 0.16, rx: 0.88, rz: 0.82 },
-    { y: 1.0, x: 0.0, rx: 0.80, rz: 0.80 }, // distal knee condyle
+    { y: 0.0, x: 0.0, rx: 0.68, rz: 0.68 },
+    { y: 0.10, x: 0.14, rx: 0.86, rz: 0.80 },
+    { y: 0.34, x: 0.48, rx: 1.34, rz: 1.14 }, // swollen muscular belly
+    { y: 0.62, x: 0.42, rx: 1.24, rz: 1.06 },
+    { y: 0.85, x: 0.18, rx: 0.92, rz: 0.86 },
+    { y: 1.0, x: 0.0, rx: 0.84, rz: 0.84 }, // distal knee condyle
   ], segs);
 }
 
 function buildTibiaGeometry(detail) {
-  const segs = detail === 'macro' ? 10 : 7;
+  const segs = detail === 'macro' ? 12 : 8;
   const shaft = createLoftY([
-    { y: 0.0, rx: 0.72, rz: 0.72 },
-    { y: 0.25, x: -0.06, rx: 0.78, rz: 0.76 },
-    { y: 0.65, x: -0.08, rx: 0.98, rz: 0.92 },
-    { y: 0.92, x: -0.02, rx: 1.15, rz: 1.08 },
-    { y: 1.0, rx: 0.82, rz: 0.82 },
+    { y: 0.0, rx: 0.74, rz: 0.74 },
+    { y: 0.25, x: -0.07, rx: 0.80, rz: 0.78 },
+    { y: 0.65, x: -0.09, rx: 1.02, rz: 0.96 },
+    { y: 0.92, x: -0.02, rx: 1.18, rz: 1.10 },
+    { y: 1.0, rx: 0.84, rz: 0.84 },
   ], segs);
   if (detail !== 'macro') return shaft;
 
   // Curved distal apical tibial spur protruding toward local -X
-  const spur = new THREE.ConeGeometry(0.32, 0.24, 5);
-  spur.translate(0, 0.12, 0);
+  const spur = new THREE.ConeGeometry(0.34, 0.26, 6);
+  spur.translate(0, 0.13, 0);
   spur.rotateZ(Math.PI * 0.76);
-  spur.translate(-0.78, 0.94, 0);
+  spur.translate(-0.82, 0.93, 0);
   const merged = mergeGeometries([shaft, spur]);
   shaft.dispose();
   spur.dispose();
   return merged;
 }
 
+function buildTibiaSetaeGeometry() {
+  // Built in UNIFORM length=1.0 space (rendered with uniform scale=len via orientUniformLimb -> zero stretch!)
+  const hairs = [];
+  const rShaft = 0.066;
+  const stations = [0.18, 0.34, 0.50, 0.66, 0.82];
+  for (let i = 0; i < stations.length; i++) {
+    const y = stations[i];
+    const sides = i % 2 === 0 ? [0, Math.PI * 0.66, Math.PI * 1.33] : [Math.PI * 0.33, Math.PI, Math.PI * 1.66];
+    for (const a of sides) {
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      hairs.push({
+        pos: [ca * rShaft, y, sa * rShaft],
+        dir: [ca * 0.72, 0.68, sa * 0.72],
+        bend: [ca * 0.10, 0.08, sa * 0.10],
+        len: 0.145,
+        baseR: 0.010,
+        segments: 2,
+      });
+    }
+  }
+  return createCurvedBristleGeometry(hairs);
+}
+
 function buildTarsusGeometry(detail) {
   if (detail !== 'macro') {
     return createLoftY([
-      { y: 0.0, rx: 0.95, rz: 0.95 },
-      { y: 0.55, x: 0.14, rx: 0.82, rz: 0.82 },
-      { y: 1.0, x: 0.0, rx: 0.55, rz: 0.55 },
-    ], 6);
+      { y: 0.0, rx: 0.96, rz: 0.96 },
+      { y: 0.55, x: 0.14, rx: 0.84, rz: 0.84 },
+      { y: 1.0, x: 0.0, rx: 0.56, rz: 0.56 },
+    ], 7);
   }
   const parts = [];
-  // 5-bead arched tarsomere chain ending in tiny paired pretarsal claws
+  // Longer basal metatarsus (~45% of tarsus) + 4 smaller distal tarsomeres + paired pretarsal claws
   const beads = [
-    { y0: 0.00, y1: 0.28, x0: 0.00, x1: 0.16, r: 0.95 },
-    { y0: 0.26, y1: 0.48, x0: 0.16, x1: 0.22, r: 0.86 },
-    { y0: 0.46, y1: 0.66, x0: 0.22, x1: 0.20, r: 0.82 },
-    { y0: 0.64, y1: 0.82, x0: 0.20, x1: 0.10, r: 0.78 },
-    { y0: 0.80, y1: 0.96, x0: 0.10, x1: 0.00, r: 0.88 },
+    { y0: 0.00, y1: 0.45, x0: 0.00, x1: 0.16, r: 0.94 },
+    { y0: 0.43, y1: 0.58, x0: 0.16, x1: 0.20, r: 0.86 },
+    { y0: 0.56, y1: 0.71, x0: 0.20, x1: 0.18, r: 0.82 },
+    { y0: 0.69, y1: 0.83, x0: 0.18, x1: 0.10, r: 0.78 },
+    { y0: 0.81, y1: 0.96, x0: 0.10, x1: 0.00, r: 0.88 },
   ];
   for (const b of beads) {
     parts.push(createLoftY([
-      { y: b.y0, x: b.x0, rx: b.r * 0.65, rz: b.r * 0.65 },
+      { y: b.y0, x: b.x0, rx: b.r * 0.66, rz: b.r * 0.66 },
       { y: (b.y0 + b.y1) * 0.5, x: (b.x0 + b.x1) * 0.5, rx: b.r, rz: b.r },
-      { y: b.y1, x: b.x1, rx: b.r * 0.62, rz: b.r * 0.62 },
-    ], 7));
+      { y: b.y1, x: b.x1, rx: b.r * 0.64, rz: b.r * 0.64 },
+    ], 8));
   }
   for (const side of [-1, 1]) {
-    const claw = new THREE.ConeGeometry(0.32, 0.16, 4);
-    claw.translate(0, 0.08, 0);
-    claw.rotateZ(0.85);
+    const claw = new THREE.ConeGeometry(0.32, 0.17, 5);
+    claw.translate(0, 0.085, 0);
+    claw.rotateZ(0.88);
     claw.rotateX(side * 0.62);
-    claw.translate(-0.08, 0.94, side * 0.24);
+    claw.translate(-0.09, 0.94, side * 0.25);
     parts.push(claw);
   }
   const merged = mergeGeometries(parts);
@@ -306,37 +394,37 @@ function buildTarsusGeometry(detail) {
 
 function buildScapeGeometry(detail) {
   return createLoftY([
-    { y: 0.0, rx: 0.65, rz: 0.65 }, // basal radicle bulb
-    { y: 0.08, rx: 1.05, rz: 1.05 },
-    { y: 0.22, x: 0.14, rx: 0.78, rz: 0.78 },
-    { y: 0.58, x: 0.22, rx: 0.88, rz: 0.88 },
-    { y: 0.92, x: 0.06, rx: 1.15, rz: 1.15 },
-    { y: 1.0, rx: 0.82, rz: 0.82 },
-  ], detail === 'macro' ? 10 : 6);
+    { y: 0.0, rx: 0.68, rz: 0.68 }, // basal radicle bulb
+    { y: 0.08, rx: 1.08, rz: 1.08 },
+    { y: 0.22, x: 0.16, rx: 0.80, rz: 0.80 },
+    { y: 0.58, x: 0.24, rx: 0.90, rz: 0.90 },
+    { y: 0.92, x: 0.06, rx: 1.18, rz: 1.18 },
+    { y: 1.0, rx: 0.84, rz: 0.84 },
+  ], detail === 'macro' ? 12 : 8);
 }
 
 function buildFuniculusGeometry(detail) {
   if (detail !== 'macro') {
     return createLoftY([
       { y: 0.0, rx: 0.72, rz: 0.72 },
-      { y: 0.68, rx: 1.05, rz: 1.05 },
-      { y: 1.0, rx: 0.55, rz: 0.55 },
-    ], 6);
+      { y: 0.68, rx: 1.02, rz: 1.02 },
+      { y: 1.0, rx: 0.58, rz: 0.58 },
+    ], 7);
   }
-  // 11-bead segmented flagellum thickening into a 4-segment apical sensory club
+  // 11-bead clubless gradually-thickening ovoid-conical flagellum (authentic P. barbatus)
   const parts = [];
   const segs = 11;
   for (let i = 0; i < segs; i++) {
     const t0 = i / segs;
     const t1 = (i + 1) / segs;
     const f = i / (segs - 1);
-    const club = f > 0.60 ? 1.0 + Math.pow((f - 0.60) / 0.40, 0.85) * 0.58 : 0.78 + f * 0.18;
-    const r = (i === segs - 1 ? club * 0.95 : club);
+    const r = 0.74 + f * 0.42;
+    const tipR = i === segs - 1 ? 0.18 : r * 0.72;
     parts.push(createLoftY([
-      { y: t0, rx: r * 0.62, rz: r * 0.62 },
-      { y: (t0 + t1) * 0.5, rx: r, rz: r },
-      { y: t1, rx: i === segs - 1 ? 0.18 : r * 0.68, rz: i === segs - 1 ? 0.18 : r * 0.68 },
-    ], 7));
+      { y: t0, rx: r * 0.60, rz: r * 0.60 },
+      { y: t0 + (t1 - t0) * 0.56, rx: r, rz: r },
+      { y: t1, rx: tipR, rz: tipR },
+    ], 10));
   }
   const merged = mergeGeometries(parts);
   for (const p of parts) p.dispose();
@@ -347,19 +435,20 @@ function buildPsammophoreGeometry(isQueen) {
   const hRx = isQueen ? 0.225 : 0.21;
   const hRy = isQueen ? 0.228 : 0.205;
   const hRz = isQueen ? 0.235 : 0.215;
+  const countPerSide = isQueen ? 9 : 13;
   const hairs = [];
-  // ~20 graceful forward-curving golden-amber ventral beard hairs beneath the cranium
+  // Graceful forward-curving pale-gold ventral beard hairs beneath the cranium
   for (const side of [-1, 1]) {
-    for (let i = 0; i < 10; i++) {
-      const f = i / 9;
-      const x = hRx * (-0.52 + f * 1.04);
-      const z = side * hRz * (0.30 + Math.sin(f * Math.PI) * 0.34);
+    for (let i = 0; i < countPerSide; i++) {
+      const f = i / (countPerSide - 1);
+      const x = hRx * (-0.54 + f * 1.08);
+      const z = side * hRz * (0.28 + Math.sin(f * Math.PI) * 0.36);
       hairs.push({
         pos: [x, -hRy * 0.72, z],
-        dir: [0.36 + f * 0.12, -0.92, -side * 0.16],
-        bend: [0.46, 0.36, -side * 0.18],
-        len: 0.13 + Math.sin(f * Math.PI) * 0.055,
-        baseR: 0.0085,
+        dir: [0.34 + f * 0.14, -0.92, -side * 0.15],
+        bend: [0.48, 0.38, -side * 0.18],
+        len: (isQueen ? 0.135 : 0.145) + Math.sin(f * Math.PI) * 0.062,
+        baseR: 0.0084,
         segments: 4,
       });
     }
@@ -372,18 +461,21 @@ function buildHeadSetaeGeometry(isQueen) {
   const hRy = isQueen ? 0.228 : 0.205;
   const hRz = isQueen ? 0.235 : 0.215;
   const hairs = [];
+  // ~32 pale straw-gold erect setae framing vertex, occiput, cheeks, and frons
+  const pts = [
+    [-0.78, 0.62, 0.32], [-0.66, 0.80, 0.24], [-0.52, 0.90, 0.44], [-0.36, 0.96, 0.22],
+    [-0.22, 0.98, 0.50], [-0.04, 0.96, 0.30], [0.14, 0.90, 0.42], [0.30, 0.82, 0.26],
+    [0.44, 0.68, 0.34], [0.56, 0.50, 0.28], [-0.62, 0.44, 0.72], [-0.38, 0.56, 0.80],
+    [-0.10, 0.62, 0.82], [0.18, 0.46, 0.84], [0.36, 0.28, 0.76], [-0.46, 0.14, 0.90],
+  ];
   for (const side of [-1, 1]) {
-    const pts = [
-      [-0.58, 0.86, 0.42], [-0.30, 0.94, 0.34], [0.05, 0.92, 0.26],
-      [0.36, 0.74, 0.32], [-0.42, 0.56, 0.78], [0.18, 0.44, 0.82],
-    ];
     for (const [bx, by, bz] of pts) {
       hairs.push({
         pos: [hRx * bx, hRy * by, side * hRz * bz],
-        dir: [bx * 0.28 + 0.12, by * 0.88, side * bz * 0.65],
-        bend: [-0.22, -0.10, side * 0.06],
-        len: 0.085,
-        baseR: 0.0068,
+        dir: [bx * 0.26 + 0.10, by * 0.88 + 0.12, side * bz * 0.62],
+        bend: [-0.22, -0.08, side * 0.05],
+        len: 0.092,
+        baseR: 0.0066,
         segments: 3,
       });
     }
@@ -393,23 +485,28 @@ function buildHeadSetaeGeometry(isQueen) {
 
 function buildThoraxSetaeGeometry(isQueen) {
   const hairs = [];
+  // ~30 setae following queen's mesoscutum/scutellum dome or worker's promesonotum
   const rows = isQueen
     ? [
-        [0.24, 0.30, 0.11], [0.14, 0.39, 0.12], [0.02, 0.38, 0.11],
-        [-0.08, 0.28, 0.09], [0.18, 0.34, 0.03], [0.04, 0.37, 0.03],
+        [0.27, 0.22, 0.06], [0.24, 0.29, 0.11], [0.19, 0.34, 0.07], [0.14, 0.37, 0.12],
+        [0.08, 0.37, 0.05], [0.03, 0.36, 0.13], [-0.04, 0.31, 0.06], [-0.08, 0.31, 0.09],
+        [-0.12, 0.28, 0.06], [0.22, 0.24, 0.15], [0.06, 0.28, 0.18], [-0.14, 0.21, 0.08],
+        [0.16, 0.36, 0.015], [0.01, 0.35, 0.015], [-0.10, 0.31, 0.015],
       ]
     : [
-        [0.26, 0.22, 0.08], [0.18, 0.24, 0.09], [0.09, 0.22, 0.07],
-        [0.01, 0.20, 0.06], [-0.08, 0.19, 0.06], [0.22, 0.23, 0.02],
+        [0.29, 0.18, 0.05], [0.25, 0.24, 0.08], [0.20, 0.26, 0.11], [0.15, 0.27, 0.06],
+        [0.10, 0.26, 0.10], [0.05, 0.24, 0.05], [0.00, 0.21, 0.09], [-0.05, 0.20, 0.05],
+        [-0.10, 0.20, 0.08], [-0.14, 0.18, 0.06], [0.22, 0.25, 0.015], [0.12, 0.26, 0.015],
+        [0.02, 0.22, 0.015], [-0.08, 0.19, 0.015], [0.16, 0.20, 0.12],
       ];
   for (const [x, y, z] of rows) {
     for (const side of z > 0.03 ? [-1, 1] : [1]) {
       hairs.push({
         pos: [x, y, side * z],
-        dir: [-0.15, 0.94, side * 0.28],
-        bend: [-0.24, -0.06, 0],
-        len: 0.078,
-        baseR: 0.0064,
+        dir: [-0.16, 0.94, side * 0.28],
+        bend: [-0.26, -0.06, 0],
+        len: 0.082,
+        baseR: 0.0062,
         segments: 3,
       });
     }
@@ -419,29 +516,56 @@ function buildThoraxSetaeGeometry(isQueen) {
 
 function buildGasterSetaeGeometry() {
   const hairs = [];
-  // Concentric rings of fine pale-amber setae rising from posterior tergite borders
+  // ~88 finer backward-lying pale straw-amber setae across 6 concentric rings (rear T1 + dense T2..T5 fringes)
   const rings = [
-    { x: 0.16, r: 0.99, count: 10 },
-    { x: -0.22, r: 0.91, count: 10 },
-    { x: -0.54, r: 0.72, count: 8 },
-    { x: -0.80, r: 0.48, count: 6 },
+    { x: 0.42, r: 0.98, count: 12, len: 0.115, phase: 0.0 },
+    { x: 0.14, r: 1.01, count: 16, len: 0.132, phase: 0.20 },
+    { x: -0.10, r: 0.99, count: 18, len: 0.138, phase: 0.10 },
+    { x: -0.40, r: 0.87, count: 16, len: 0.142, phase: 0.25 },
+    { x: -0.66, r: 0.70, count: 14, len: 0.140, phase: 0.15 },
+    { x: -0.84, r: 0.47, count: 12, len: 0.132, phase: 0.30 },
   ];
   for (const rg of rings) {
     for (let i = 0; i < rg.count; i++) {
-      const ang = (i / rg.count) * Math.PI * 2 + 0.2;
+      const ang = (i / rg.count) * Math.PI * 2 + rg.phase;
       const sy = Math.sin(ang);
       const sz = Math.cos(ang);
       hairs.push({
-        pos: [rg.x, sy * rg.r, sz * rg.r],
-        dir: [-0.45, sy * 0.85, sz * 0.85],
-        bend: [-0.36, -0.12 * sy, 0],
-        len: 0.165,
-        baseR: 0.0105,
+        pos: [rg.x, sy * rg.r + (rg.x < -0.35 ? -0.03 : 0.03), sz * rg.r],
+        dir: [-0.74, sy * 0.58, sz * 0.58],
+        bend: [-0.30, -0.10 * sy, -0.05 * sz],
+        len: rg.len,
+        baseR: 0.0068,
         segments: 3,
       });
     }
   }
   return createCurvedBristleGeometry(hairs);
+}
+
+function buildCurledCorpseCargoGeometry() {
+  const parts = [];
+  const head = new THREE.SphereGeometry(0.11, 8, 6);
+  head.scale(1.0, 0.95, 1.05);
+  head.translate(0.18, -0.04, 0);
+  const thorax = new THREE.SphereGeometry(0.12, 8, 6);
+  thorax.scale(1.35, 0.72, 0.78);
+  thorax.translate(0.0, 0.02, 0);
+  const gaster = new THREE.SphereGeometry(0.16, 10, 8);
+  gaster.scale(1.22, 0.86, 0.88);
+  gaster.rotateZ(0.55);
+  gaster.translate(-0.18, -0.06, 0);
+  parts.push(head, thorax, gaster);
+  for (const side of [-1, 1]) {
+    const leg = new THREE.CapsuleGeometry(0.018, 0.16, 3, 5);
+    leg.rotateZ(0.4);
+    leg.rotateX(side * 0.45);
+    leg.translate(0.04, -0.10, side * 0.08);
+    parts.push(leg);
+  }
+  const merged = mergeGeometries(parts);
+  for (const p of parts) p.dispose();
+  return merged;
 }
 
 function buildQueenOcelliGeometry() {
@@ -491,6 +615,7 @@ function getSharedAssets() {
       femurStd: buildFemurGeometry('standard'),
       tibiaHigh: buildTibiaGeometry('macro'),
       tibiaStd: buildTibiaGeometry('standard'),
+      tibiaSetae: buildTibiaSetaeGeometry(),
       tarsusHigh: buildTarsusGeometry('macro'),
       tarsusStd: buildTarsusGeometry('standard'),
 
@@ -511,7 +636,10 @@ function getSharedAssets() {
 
       eye: new THREE.SphereGeometry(1, 16, 12),
       jointBead: new THREE.SphereGeometry(1, 10, 8),
-      wingScar: new THREE.SphereGeometry(1, 10, 8),
+      wingScar: new THREE.SphereGeometry(1, 12, 8),
+      tegula: new THREE.SphereGeometry(1, 10, 8),
+      clypealRim: new THREE.SphereGeometry(1, 12, 8),
+      palpTuft: new THREE.SphereGeometry(1, 8, 6),
       queenOcelli: buildQueenOcelliGeometry(),
 
       psammophoreWorker: buildPsammophoreGeometry(false),
@@ -520,6 +648,7 @@ function getSharedAssets() {
       headSetaeQueen: buildHeadSetaeGeometry(true),
       thoraxSetaeWorker: buildThoraxSetaeGeometry(false),
       thoraxSetaeQueen: buildThoraxSetaeGeometry(true),
+      waistSetae: buildWaistSetaeGeometry(),
       gasterSetae: buildGasterSetaeGeometry(),
 
       droplet: new THREE.SphereGeometry(1, 12, 10),
@@ -529,7 +658,7 @@ function getSharedAssets() {
       cargoEgg: props.geo.egg,
       cargoLarva: props.geo.larva,
       cargoPupa: props.geo.pupa,
-      cargoCorpse: new THREE.SphereGeometry(1, 10, 8),
+      cargoCorpse: buildCurledCorpseCargoGeometry(),
     },
     mat: {
       ...chitin.mat,
@@ -585,6 +714,27 @@ function orientAnatomicalLimb(mesh, p0, p1, radius, refUp = _defaultUp) {
   mesh.scale.set(radius, len, radius);
 }
 
+function orientUniformLimb(mesh, p0, p1, refUp = _defaultUp) {
+  _tmpY.subVectors(p1, p0);
+  const len = _tmpY.length();
+  if (len < 1e-4) {
+    mesh.visible = false;
+    return;
+  }
+  mesh.visible = true;
+  _tmpY.divideScalar(len);
+
+  let up = refUp;
+  if (Math.abs(_tmpY.dot(up)) > 0.92) up = _fallbackUp;
+  _tmpX.copy(up).addScaledVector(_tmpY, -up.dot(_tmpY)).normalize();
+  _tmpZ.crossVectors(_tmpX, _tmpY).normalize();
+
+  _tmpMat4.makeBasis(_tmpX, _tmpY, _tmpZ);
+  mesh.position.copy(p0);
+  mesh.quaternion.setFromRotationMatrix(_tmpMat4);
+  mesh.scale.set(len, len, len);
+}
+
 /**
  * Create a fully articulated sculpted 3D PBR Pogonomyrmex barbatus ant rig with zoom-adaptive LOD.
  * Local 3D coordinates (before scale by sizeMM): +X forward, -Y ventral (ground), +Z viewer right.
@@ -632,11 +782,20 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
 
   if (isQueen) {
     for (const side of [-1, 1]) {
+      // Elongated dark-shadowed axillary wing-scar cleft tucked neatly in the lateral seam
       const scar = mkPart(assets.geo.wingScar, assets.mat.wingScar, false);
-      scar.position.set(0.05, 0.21, side * 0.20);
-      scar.scale.set(0.082, 0.042, 0.025);
-      scar.rotation.z = 0.28;
+      scar.position.set(-0.02, 0.165, side * 0.168);
+      scar.scale.set(0.095, 0.020, 0.022);
+      scar.rotation.z = 0.06;
+      scar.rotation.y = side * 0.08;
       thoraxPivot.add(scar);
+
+      // Subtle glossy amber anterior wing-base tegula scale
+      const tegula = mkPart(assets.geo.tegula, assets.mat.tegula, false);
+      tegula.position.set(0.08, 0.180, side * 0.178);
+      tegula.scale.set(0.036, 0.022, 0.019);
+      tegula.rotation.z = 0.16;
+      thoraxPivot.add(tegula);
     }
   }
 
@@ -662,15 +821,18 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     const coxa = mkPart(assets.geo.coxa, legMat, false);
     const femur = registerLod(mkPart(assets.geo.femurHigh, legMat, true), assets.geo.femurHigh, assets.geo.femurStd);
     const tibia = registerLod(mkPart(assets.geo.tibiaHigh, legMat, true), assets.geo.tibiaHigh, assets.geo.tibiaStd);
+    const tibiaBris = mkPart(assets.geo.tibiaSetae, assets.mat.seta, false);
+    macroOnlyNodes.push(tibiaBris);
     const tarsus = registerLod(mkPart(assets.geo.tarsusHigh, legMat, false), assets.geo.tarsusHigh, assets.geo.tarsusStd);
     const kneeCap = mkPart(assets.geo.jointBead, legMat, false);
-    kneeCap.scale.setScalar(0.031);
-    thoraxPivot.add(coxa, femur, tibia, tarsus, kneeCap);
+    kneeCap.scale.setScalar(0.036);
+    thoraxPivot.add(coxa, femur, tibia, tibiaBris, tarsus, kneeCap);
     return {
       def,
       coxa,
       femur,
       tibia,
+      tibiaBris,
       tarsus,
       kneeCap,
       pC: new THREE.Vector3(),
@@ -702,7 +864,7 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
 
   const craniumGroup = new THREE.Group();
   craniumGroup.position.set(hX0, hY0, 0);
-  craniumGroup.rotation.z = -0.28; // hypognathous tilt downward
+  craniumGroup.rotation.z = isQueen ? -0.40 : -0.34; // hypognathous tilt downward
   headRig.add(craniumGroup);
 
   const headHigh = isQueen ? assets.geo.queenHeadHigh : assets.geo.workerHeadHigh;
@@ -710,19 +872,34 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
   const headCore = registerLod(mkPart(headHigh, headMat, true), headHigh, headStd);
   craniumGroup.add(headCore);
 
-  // Faceted hexagonal compound eyes nestled into lateral head sockets
+  // Dark clypeal anterior rim band right above mandible insertions
+  const clypealRim = mkPart(assets.geo.clypealRim, assets.mat.clypealRim, false);
+  clypealRim.position.set(hRx * 0.80, -hRy * 0.34, 0);
+  clypealRim.scale.set(0.062, 0.032, hRz * 0.56);
+  clypealRim.rotation.z = -0.25;
+  craniumGroup.add(clypealRim);
+
+  // Subtle golden-amber maxillary/labial palp tuft tucked ventrally beneath mandibles
+  const palpTuft = mkPart(assets.geo.palpTuft, assets.mat.palp, false);
+  palpTuft.position.set(hRx * 0.72, -hRy * 0.62, 0);
+  palpTuft.scale.set(0.048, 0.032, 0.068);
+  craniumGroup.add(palpTuft);
+  macroOnlyNodes.push(palpTuft);
+
+  // Flush oval almond-dome compound eyes conforming smoothly against lateral cheeks
   for (const side of [-1, 1]) {
     const eye = mkPart(assets.geo.eye, assets.mat.eye, false);
-    eye.position.set(hRx * 0.16, hRy * 0.15, side * hRz * 0.87);
-    eye.scale.set(isQueen ? 0.068 : 0.056, isQueen ? 0.082 : 0.070, 0.052);
+    eye.position.set(hRx * 0.14, hRy * 0.12, side * hRz * 0.90);
+    eye.scale.set(isQueen ? 0.060 : 0.052, isQueen ? 0.088 : 0.074, isQueen ? 0.036 : 0.034);
+    eye.rotation.y = side * -0.16;
+    eye.rotation.x = side * 0.14;
     craniumGroup.add(eye);
   }
 
-  // Queen 3-dome dorsal ocelli
+  // Queen 3-dome dorsal ocelli (visible in both macro and standard LOD)
   if (isQueen) {
     const ocelli = mkPart(assets.geo.queenOcelli, assets.mat.eye, false);
     craniumGroup.add(ocelli);
-    macroOnlyNodes.push(ocelli);
   }
 
   // Curved Psammophore beard & erect head setae (macro detail)
@@ -809,7 +986,7 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
   cargoMeshes[CARRY.EGG].scale.setScalar(0.22);
   cargoMeshes[CARRY.LARVA].scale.setScalar(0.24);
   cargoMeshes[CARRY.PUPA].scale.setScalar(0.22);
-  cargoMeshes[CARRY.CORPSE].scale.set(0.30, 0.20, 0.20);
+  cargoMeshes[CARRY.CORPSE].scale.setScalar(1.0);
   for (const m of Object.values(cargoMeshes)) {
     m.visible = false;
     cargoGroup.add(m);
@@ -839,9 +1016,13 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
   postPetiole.rotation.z = 0.14;
   postPetiolePivot.add(postPetiole);
 
+  const waistSetae = mkPart(assets.geo.waistSetae, assets.mat.seta, false);
+  waistPivot.add(waistSetae);
+  macroOnlyNodes.push(waistSetae);
+
   const gasterHolder = new THREE.Group();
   gasterHolder.position.set(isQueen ? -0.39 : -0.34, isQueen ? 0.08 : 0.02, 0);
-  gasterHolder.rotation.z = isQueen ? -0.06 : -0.08;
+  gasterHolder.rotation.z = isQueen ? -0.15 : -0.11;
   postPetiolePivot.add(gasterHolder);
 
   // No 90° rotation needed: createLoftX already puts u=0..1 anterior -> posterior along X!
@@ -1192,9 +1373,10 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         leg.pK.set(l.coxa[0] + (l.foot[0] - l.coxa[0]) * 0.32, l.coxa[1] + 0.30, l.coxa[2] + l.side * 0.14);
         leg.pF.set(leg.pK.x - (l.foot[0] - l.coxa[0]) * 0.16, leg.pK.y - 0.22, leg.pK.z * 0.85);
         leg.pT.copy(leg.pF);
-        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.032);
-        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.027);
-        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.021);
+        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
+        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
+        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
+        leg.tibiaBris.visible = false;
         leg.tarsus.visible = false;
         leg.kneeCap.position.copy(leg.pK);
       } else if (isDigging && (legIdx === 0 || legIdx === 1)) {
@@ -1204,28 +1386,31 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         leg.pK.set(l.knee[0] + 0.08 + rake * 0.06, l.knee[1] + rakeLift * 0.08, l.knee[2] * 0.72);
         leg.pF.set(l.foot[0] + 0.04 + rake * 0.14, l.foot[1] + 0.18 + rakeLift * 0.12, l.foot[2] * 0.55);
         leg.pT.set(l.tarsus[0] + rake * 0.16, leg.pF.y - 0.04, leg.pF.z * 0.92);
-        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.032);
-        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.028);
-        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.022);
-        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.015);
+        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
+        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
+        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
+        if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
+        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
         leg.kneeCap.position.copy(leg.pK);
       } else if (isGrooming && legIdx === groomIdx) {
         leg.pK.set(l.knee[0] + 0.10, l.knee[1] + 0.16 - groomStroke * 0.04, l.knee[2] * 0.7);
         leg.pF.set(l.foot[0] + 0.06 + groomStroke * 0.14, 0.16 - groomStroke * 0.14, l.side * 0.22);
         leg.pT.set(leg.pF.x + 0.07, leg.pF.y - 0.04, leg.pF.z * 0.85);
-        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.032);
-        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.028);
-        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.022);
-        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.015);
+        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
+        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
+        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
+        if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
+        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
         leg.kneeCap.position.copy(leg.pK);
       } else if (!isMoving) {
         leg.pK.set(l.knee[0], l.knee[1], l.knee[2]);
         leg.pF.set(l.foot[0], l.foot[1], l.foot[2]);
         leg.pT.set(l.tarsus[0], l.tarsus[1], l.tarsus[2]);
-        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.032);
-        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.028);
-        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.022);
-        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.015);
+        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
+        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
+        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
+        if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
+        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
         leg.kneeCap.position.copy(leg.pK);
       } else {
         const u = (((gaitFreq + l.phaseOff) / (Math.PI * 2)) % 1 + 1) % 1;
@@ -1251,10 +1436,11 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         leg.pK.set(l.knee[0] + sx * 0.45, l.knee[1] + lift * 0.55, l.knee[2] + sz * 0.5);
         leg.pF.set(l.foot[0] + sx, l.foot[1] + lift, l.foot[2] + sz);
         leg.pT.set(l.tarsus[0] + sx, l.tarsus[1], l.tarsus[2] + sz);
-        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.032);
-        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.028);
-        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.022);
-        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.015);
+        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
+        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
+        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
+        if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
+        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
         leg.kneeCap.position.copy(leg.pK);
       }
     }
@@ -1327,14 +1513,14 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
           const drift = Math.sin(timeSec * (isGroomed ? 1.0 : 1.3) + seed) * (isGroomed ? 0.015 : 0.02);
           const twitch = isGroomed ? 0 : Math.pow(Math.max(0, Math.sin(timeSec * 1.9 + seed * 2.1)), 12) * 0.08;
           pA.set(0.14 * antScale, 0.08 * antScale, a.side * 0.065 * antScale);
-          pB.set(0.35 * antScale, (0.33 + drift + twitch * 0.3) * antScale, a.side * 0.24 * antScale);
-          pC.set(0.62 * antScale, (0.18 + drift * 1.5 - twitch) * antScale, a.side * 0.38 * antScale);
+          pB.set(0.37 * antScale, (0.28 + drift + twitch * 0.3) * antScale, a.side * 0.22 * antScale);
+          pC.set(0.60 * antScale, (0.04 + drift * 1.5 - twitch) * antScale, a.side * 0.34 * antScale);
         } else {
           const w1 = Math.sin(timeSec * 6.5 + seed);
           const w2 = Math.cos(timeSec * 4.9 + seed * 1.3);
           pA.set(0.14 * antScale, 0.08 * antScale, a.side * 0.065 * antScale);
-          pB.set(0.36 * antScale, (0.34 + w1 * 0.04) * antScale, a.side * 0.24 * antScale);
-          pC.set((0.64 + w2 * 0.035) * antScale, (0.18 + w1 * 0.065) * antScale, a.side * 0.38 * antScale);
+          pB.set(0.38 * antScale, (0.30 + w1 * 0.04) * antScale, a.side * 0.23 * antScale);
+          pC.set((0.63 + w2 * 0.035) * antScale, (0.08 + w1 * 0.065) * antScale, a.side * 0.35 * antScale);
         }
         if (activeTurning && turnYawDir !== 0 && !isGrooming && !isDigging) {
           pC.z += -turnYawDir * 0.14 * antScale;

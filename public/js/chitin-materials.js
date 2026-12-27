@@ -113,53 +113,53 @@ function buildRugoseHeightfield(mode, size = 512) {
       let occ = 1.0;
 
       if (mode === 'head') {
-        // Wavy parallel longitudinal rugae/striae characteristic of Pogonomyrmex barbatus
+        // Fine silky wavy longitudinal rugae/striae characteristic of Pogonomyrmex barbatus
         const warp =
-          (valueNoise2(u * 10, v * 12, 11, 10, 12) - 0.5) * 0.14 +
-          (valueNoise2(u * 22, v * 24, 29, 22, 24) - 0.5) * 0.04;
-        const ridgeFreq = 58.0;
+          (valueNoise2(u * 10, v * 12, 11, 10, 12) - 0.5) * 0.11 +
+          (valueNoise2(u * 22, v * 24, 29, 22, 24) - 0.5) * 0.03;
+        const ridgeFreq = 76.0;
         const primary = Math.sin((v + warp) * Math.PI * 2 * ridgeFreq);
-        const secondary = Math.sin((v + warp * 1.4) * Math.PI * 2 * 116.0) * 0.25;
-        // Smoother glossy transition along anterior clypeal lip (u > 0.85)
-        const smoothLip = u > 0.82 ? Math.min(1, (u - 0.82) / 0.16) : 0;
-        val = 0.5 + (primary * 0.32 + secondary * 0.08) * (1 - smoothLip * 0.65);
+        const secondary = Math.sin((v + warp * 1.4) * Math.PI * 2 * 152.0) * 0.18;
+        // Smoother glossy darker transition along anterior clypeal front margin (u > 0.86)
+        const smoothLip = u > 0.86 ? Math.min(1, (u - 0.86) / 0.12) : 0;
+        val = 0.5 + (primary * 0.22 + secondary * 0.06) * (1 - smoothLip * 0.72);
 
-        // Micro-punctures in rugal valleys
-        if (primary < -0.55) {
+        // Delicate micro-punctures in rugal valleys
+        if (primary < -0.58) {
           const p = hash2(Math.floor(x * 0.5), Math.floor(y * 0.5), 733);
-          if (p > 0.90) {
-            val -= 0.24;
-            occ *= 0.72;
+          if (p > 0.91) {
+            val -= 0.16;
+            occ *= 0.84;
           }
         }
         // Subtle darker median frontal sulcus
         const sulcus = Math.exp(-Math.pow((v - 0.25) / 0.025, 2)) + Math.exp(-Math.pow((v - 0.75) / 0.025, 2));
-        val -= sulcus * 0.12 * (1 - smoothLip);
-        occ *= 1 - (0.5 - Math.min(0.5, val)) * 0.55;
+        val -= sulcus * 0.09 * (1 - smoothLip);
+        occ *= (1 - (0.5 - Math.min(0.5, val)) * 0.26) * (1 - smoothLip * 0.34);
       } else if (mode === 'thorax') {
-        // Coarser oblique/transverse pronotal & propodeal rugae with suture grooves
-        const warp = (valueNoise2(u * 12, v * 12, 107, 12, 12) - 0.5) * 0.18;
-        const phase = (u * 0.82 + Math.sin(v * Math.PI * 2) * 0.20 + warp) * Math.PI * 2 * 40.0;
+        // Fine oblique/longitudinal pronotal & propodeal rugae with clean suture grooves
+        const warp = (valueNoise2(u * 12, v * 12, 107, 12, 12) - 0.5) * 0.14;
+        const phase = (u * 0.86 + Math.sin(v * Math.PI * 2) * 0.18 + warp) * Math.PI * 2 * 58.0;
         const primary = Math.sin(phase);
-        const cross = (valueNoise2(u * 38, v * 38, 193, 38, 38) - 0.5) * 0.18;
-        val = 0.5 + primary * 0.34 + cross;
+        const cross = (valueNoise2(u * 40, v * 40, 193, 40, 40) - 0.5) * 0.12;
+        val = 0.5 + primary * 0.24 + cross;
 
-        // Transverse suture darkening bands (promesonotal & metanotal grooves)
-        const s1 = Math.exp(-Math.pow((u - 0.36) / 0.022, 2));
+        // Subtle suture darkening bands
+        const s1 = Math.exp(-Math.pow((u - 0.34) / 0.022, 2));
         const s2 = Math.exp(-Math.pow((u - 0.68) / 0.020, 2));
-        val -= (s1 * 0.34 + s2 * 0.32);
-        occ = 1.0 - (s1 * 0.26 + s2 * 0.24) - Math.max(0, 0.5 - val) * 0.42;
+        val -= (s1 * 0.24 + s2 * 0.22);
+        occ = 1.0 - (s1 * 0.20 + s2 * 0.18) - Math.max(0, 0.5 - val) * 0.24;
       } else {
         // Legs & antennae: fine longitudinal micro-striae + setigerous pore dimples
         const stria = Math.sin(v * Math.PI * 2 * 48.0 + (valueNoise2(u * 12, v * 12, 317, 12, 12) - 0.5) * 0.8);
-        const micro = (valueNoise2(u * 40, v * 40, 419, 40, 40) - 0.5) * 0.14;
-        val = 0.5 + stria * 0.16 + micro;
+        const micro = (valueNoise2(u * 40, v * 40, 419, 40, 40) - 0.5) * 0.12;
+        val = 0.5 + stria * 0.12 + micro;
         const p = hash2(Math.floor(x * 0.25), Math.floor(y * 0.25), 881);
         if (p > 0.965) {
-          val -= 0.18;
-          occ *= 0.80;
+          val -= 0.14;
+          occ *= 0.86;
         }
-        occ *= 1 - Math.max(0, 0.5 - val) * 0.25;
+        occ *= 1 - Math.max(0, 0.5 - val) * 0.18;
       }
 
       h[row + x] = clamp01(val);
@@ -167,11 +167,16 @@ function buildRugoseHeightfield(mode, size = 512) {
     }
   }
 
-  const normalMap = buildNormalFromHeight(h, size, size, mode === 'leg' ? 0.55 : 0.95, mode !== 'head', true);
+  const normalMap = buildNormalFromHeight(h, size, size, mode === 'leg' ? 0.42 : mode === 'head' ? 0.62 : 0.58, mode !== 'head', true);
   const roughData = new Uint8Array(size * size * 4);
   for (let i = 0; i < size * size; i++) {
-    // Glossy ridges (~0.20), satiny grooves (~0.46)
-    const r = lerp(0.46, 0.20, h[i]);
+    // Satin-matte striated head/thorax vs smoother amber-satin legs
+    const r =
+      mode === 'head'
+        ? lerp(0.56, 0.34, h[i])
+        : mode === 'thorax'
+        ? lerp(0.58, 0.36, h[i])
+        : lerp(0.42, 0.24, h[i]);
     const rb = clampByte(r * 255);
     roughData[i * 4] = rb;
     roughData[i * 4 + 1] = rb;
@@ -234,9 +239,9 @@ function createGasterPBRMaps(palette, physoLevel) {
   const rData = new Uint8Array(size * size * 4);
   const eData = new Uint8Array(size * size * 4);
 
-  // 5 imbricated tergite plates along u (T1..T5)
-  const plateStarts = [0.0, 0.44, 0.64, 0.79, 0.90];
-  const plateEnds = [0.44, 0.64, 0.79, 0.90, 1.0];
+  // 5 imbricated tergite plates along u (broad glossy T1 matching P. barbatus photo)
+  const plateStarts = [0.0, 0.55, 0.72, 0.84, 0.93];
+  const plateEnds = [0.55, 0.72, 0.84, 0.93, 1.0];
 
   for (let y = 0; y < size; y++) {
     const v = y / size;
@@ -321,7 +326,7 @@ function createGasterPBRMaps(palette, physoLevel) {
         aData[o + 2] = clampByte(bb);
         aData[o + 3] = 255;
 
-        const rough = clampByte(clamp01(0.20 + edgeMix * 0.12 + (1 - frontCrease) * 0.22 - ret * 0.3) * 255);
+        const rough = clampByte(clamp01(0.16 + edgeMix * 0.10 + (1 - frontCrease) * 0.16 - ret * 0.25) * 255);
         rData[o] = rough; rData[o + 1] = rough; rData[o + 2] = rough; rData[o + 3] = 255;
 
         eData[o] = 0; eData[o + 1] = 0; eData[o + 2] = 0; eData[o + 3] = 255;
@@ -376,10 +381,10 @@ function createOmmatidiaMaps() {
       hData[idx] = dome;
 
       const o = idx * 4;
-      const shade = 0.45 + dome * 0.65;
-      aData[o] = clampByte(24 * shade);
+      const shade = 0.35 + dome * 0.65;
+      aData[o] = clampByte(10 * shade);
       aData[o + 1] = clampByte(8 * shade);
-      aData[o + 2] = clampByte(10 * shade);
+      aData[o + 2] = clampByte(8 * shade);
       aData[o + 3] = 255;
 
       const rough = clampByte(lerp(0.28, 0.04, dome) * 255);
@@ -423,12 +428,12 @@ outgoingLight += uSssColor * ( _sssRim * uSssStrength * _sssLit );
 }
 
 /**
- * Organic procedural PBR maps (256x256) for food, brood, cotton pad, and wet halos.
+ * Organic procedural PBR maps for food, brood, cotton pad, and wet halos.
  */
 function createPropMaps() {
-  const size = 256;
+  const size = 512;
 
-  // 1. Oat grain (fibrous golden-tan hull + dark ventral crease)
+  // 1. Oat grain (512x512 fibrous golden-tan hull + dark ventral crease)
   const oatH = new Float32Array(size * size);
   const oatA = new Uint8Array(size * size * 4);
   const oatR = new Uint8Array(size * size * 4);
@@ -436,24 +441,25 @@ function createPropMaps() {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const fiber = Math.sin(v * Math.PI * 2 * 36 + (valueNoise2(u * 8, v * 8, 12, 8, 8) - 0.5) * 2.2) * 0.12;
+      const fiber = Math.sin(v * Math.PI * 2 * 44 + (valueNoise2(u * 10, v * 10, 12, 10, 10) - 0.5) * 2.4) * 0.13;
+      const micro = (valueNoise2(u * 38, v * 26, 23, 38, 26) - 0.5) * 0.08;
       const mottle = (valueNoise2(u * 14, v * 10, 41, 14, 10) - 0.5) * 0.16;
-      const crease = Math.exp(-Math.pow((v - 0.75) / 0.045, 2)); // ventral seam at theta = 3PI/2
-      const tipDark = Math.pow(Math.max(0, 1 - u * 5.0), 2) * 0.35 + Math.pow(Math.max(0, (u - 0.85) * 6.5), 2) * 0.30;
-      const h = clamp01(0.55 + fiber + mottle - crease * 0.42);
+      const crease = Math.exp(-Math.pow((v - 0.75) / 0.042, 2)); // ventral seam at theta = 3PI/2
+      const tipDark = Math.pow(Math.max(0, 1 - u * 5.0), 2) * 0.35 + Math.pow(Math.max(0, (u - 0.85) * 6.5), 2) * 0.28;
+      const h = clamp01(0.55 + fiber + micro + mottle - crease * 0.44);
       const idx = y * size + x;
       oatH[idx] = h;
-      const shade = clamp01(1.0 - crease * 0.48 - tipDark + fiber * 0.6 + mottle * 0.55);
-      oatA[idx * 4] = clampByte(206 * shade);
-      oatA[idx * 4 + 1] = clampByte(166 * shade);
-      oatA[idx * 4 + 2] = clampByte(98 * shade);
+      const shade = clamp01(1.0 - crease * 0.50 - tipDark + fiber * 0.62 + mottle * 0.52 + micro * 0.35);
+      oatA[idx * 4] = clampByte(192 * shade);
+      oatA[idx * 4 + 1] = clampByte(150 * shade);
+      oatA[idx * 4 + 2] = clampByte(84 * shade);
       oatA[idx * 4 + 3] = 255;
-      const rb = clampByte((0.68 + crease * 0.2 - fiber * 0.3) * 255);
+      const rb = clampByte((0.68 + crease * 0.20 - fiber * 0.28) * 255);
       oatR[idx * 4] = rb; oatR[idx * 4 + 1] = rb; oatR[idx * 4 + 2] = rb; oatR[idx * 4 + 3] = 255;
     }
   }
 
-  // 2. Millet seed (glossy cream-gold veined husk + dark basal hilum)
+  // 2. Millet seed (512x512 glossy cream-gold veined husk + dark basal hilum)
   const milH = new Float32Array(size * size);
   const milA = new Uint8Array(size * size * 4);
   const milR = new Uint8Array(size * size * 4);
@@ -461,23 +467,24 @@ function createPropMaps() {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const vein = Math.sin(v * Math.PI * 2 * 18) * 0.04 + (valueNoise2(u * 12, v * 12, 88, 12, 12) - 0.5) * 0.09;
+      const vein = Math.sin(v * Math.PI * 2 * 22) * 0.045 + (valueNoise2(u * 14, v * 14, 88, 14, 14) - 0.5) * 0.09;
+      const speck = (valueNoise2(u * 46, v * 46, 113, 46, 46) - 0.5) * 0.05;
       const hilum = Math.exp(-Math.pow(u / 0.10, 2));
       const idx = y * size + x;
-      milH[idx] = clamp01(0.55 + vein - hilum * 0.25);
-      const rr = lerp(228, 72, hilum) + vein * 45;
-      const gg = lerp(188, 48, hilum) + vein * 36;
-      const bb = lerp(96, 26, hilum) + vein * 20;
+      milH[idx] = clamp01(0.55 + vein + speck - hilum * 0.25);
+      const rr = lerp(230, 72, hilum) + (vein + speck) * 45;
+      const gg = lerp(190, 48, hilum) + (vein + speck) * 36;
+      const bb = lerp(98, 26, hilum) + (vein + speck) * 20;
       milA[idx * 4] = clampByte(rr);
       milA[idx * 4 + 1] = clampByte(gg);
       milA[idx * 4 + 2] = clampByte(bb);
       milA[idx * 4 + 3] = 255;
-      const rb = clampByte((0.28 + hilum * 0.48 - vein * 0.3) * 255);
+      const rb = clampByte((0.26 + hilum * 0.50 - vein * 0.30) * 255);
       milR[idx * 4] = rb; milR[idx * 4 + 1] = rb; milR[idx * 4 + 2] = rb; milR[idx * 4 + 3] = 255;
     }
   }
 
-  // 3. Protein insect morsel (fibrous russet chitin/tissue)
+  // 3. Protein insect morsel (512x512 segmented chestnut-russet chitinous tergite bands + fibrous cut-end tissue)
   const proH = new Float32Array(size * size);
   const proA = new Uint8Array(size * size * 4);
   const proR = new Uint8Array(size * size * 4);
@@ -486,31 +493,46 @@ function createPropMaps() {
     for (let x = 0; x < size; x++) {
       const u = x / size;
       const n1 = valueNoise2(u * 16, v * 16, 211, 16, 16) - 0.5;
-      const n2 = (valueNoise2(u * 40, v * 18, 227, 40, 18) - 0.5) * 0.6;
-      const stria = Math.sin(u * Math.PI * 2 * 14 + n1 * 4.0) * 0.14;
-      const h = clamp01(0.5 + n1 * 0.42 + n2 * 0.25 + stria);
+      const n2 = (valueNoise2(u * 44, v * 22, 227, 44, 22) - 0.5) * 0.55;
+      // Cut-end exposed tissue near u=0 and u=1; ringed exoskeleton across u=0.14..0.86
+      const cutMask =
+        clamp01((0.18 - u) / 0.14) + clamp01((u - 0.82) / 0.14);
+      const cutClamped = Math.min(1, cutMask);
+      const segWave = Math.sin(u * Math.PI * 2 * 5.0 + n1 * 0.45);
+      const segGroove = Math.exp(-Math.pow((segWave + 1.0) * 2.2, 2));
+      const stria = Math.sin(v * Math.PI * 2 * 28 + n1 * 3.0) * 0.08;
+      const hShell = clamp01(0.62 + segWave * 0.18 - segGroove * 0.34 + n1 * 0.18 + stria);
+      const hTissue = clamp01(0.45 + n1 * 0.44 + n2 * 0.35);
+      const h = lerp(hShell, hTissue, cutClamped);
       const idx = y * size + x;
       proH[idx] = h;
-      const glossBand = n1 > 0.16 ? 1.15 : 1.0;
-      proA[idx * 4] = clampByte(lerp(88, 174, h) * glossBand);
-      proA[idx * 4 + 1] = clampByte(lerp(38, 86, h) * glossBand);
-      proA[idx * 4 + 2] = clampByte(lerp(24, 52, h) * glossBand);
+      // Glossy chestnut-russet chitin shell vs paler fibrous inner flesh at cut ends
+      const shellR = lerp(58, 134, clamp01(hShell - segGroove * 0.32));
+      const shellG = lerp(24, 62, clamp01(hShell - segGroove * 0.32));
+      const shellB = lerp(12, 28, clamp01(hShell - segGroove * 0.32));
+      const tisR = lerp(96, 158, hTissue);
+      const tisG = lerp(52, 92, hTissue);
+      const tisB = lerp(34, 58, hTissue);
+      proA[idx * 4] = clampByte(lerp(shellR, tisR, cutClamped));
+      proA[idx * 4 + 1] = clampByte(lerp(shellG, tisG, cutClamped));
+      proA[idx * 4 + 2] = clampByte(lerp(shellB, tisB, cutClamped));
       proA[idx * 4 + 3] = 255;
-      const rb = clampByte(lerp(0.68, 0.34, h) * 255);
+      const rb = clampByte(lerp(lerp(0.24, 0.56, segGroove), 0.72, cutClamped) * 255);
       proR[idx * 4] = rb; proR[idx * 4 + 1] = rb; proR[idx * 4 + 2] = rb; proR[idx * 4 + 3] = 255;
     }
   }
 
-  // 4. Spoiled / moldy organic texture
-  const spA = new Uint8Array(size * size * 4);
-  for (let y = 0; y < size; y++) {
-    const v = y / size;
-    for (let x = 0; x < size; x++) {
-      const u = x / size;
+  // 4. Spoiled / moldy organic texture (256x256)
+  const spSize = 256;
+  const spA = new Uint8Array(spSize * spSize * 4);
+  for (let y = 0; y < spSize; y++) {
+    const v = y / spSize;
+    for (let x = 0; x < spSize; x++) {
+      const u = x / spSize;
       const m = valueNoise2(u * 12, v * 12, 541, 12, 12);
       const fuzz = valueNoise2(u * 36, v * 36, 569, 36, 36);
       const moldPatch = m > 0.58 ? (m - 0.58) / 0.42 : 0;
-      const idx = (y * size + x) * 4;
+      const idx = (y * spSize + x) * 4;
       spA[idx] = clampByte(lerp(86, 152, moldPatch) + (fuzz - 0.5) * 32);
       spA[idx + 1] = clampByte(lerp(78, 154, moldPatch) + (fuzz - 0.5) * 30);
       spA[idx + 2] = clampByte(lerp(62, 134, moldPatch) + (fuzz - 0.5) * 28);
@@ -518,40 +540,100 @@ function createPropMaps() {
     }
   }
 
-  // 5. Annulated larva (pearlescent ivory rings + soft translucent mid-dorsal gut shadow)
+  // 5. Annulated larva (512x512: 13 somites, milky-ivory translucent skin, fat-body granules, amber head tint & central gut shadow)
   const larH = new Float32Array(size * size);
   const larA = new Uint8Array(size * size * 4);
+  const larR = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const ring = Math.sin(u * Math.PI * 2 * 11) * 0.5 + 0.5;
-      const gutMask = Math.exp(-Math.pow((u - 0.52) / 0.24, 2)) *
-        (Math.exp(-Math.pow((v - 0.25) / 0.16, 2)) * 0.65 + 0.35);
+      const ring = Math.sin(u * Math.PI * 2 * 13.0) * 0.5 + 0.5;
+      const crease = Math.pow(1.0 - ring, 2.2);
+      const headTint = u < 0.10 ? Math.pow(1.0 - u / 0.10, 1.6) : 0;
+      // Subtle warm brownish-amber central gut shadow visible through translucent skin (u=0.42..0.76)
+      const gutMask =
+        Math.exp(-Math.pow((u - 0.59) / 0.145, 2)) *
+        (Math.exp(-Math.pow((v - 0.25) / 0.18, 2)) * 0.58 + 0.42) *
+        (1.0 - headTint);
+      // Delicate snowy-white subcuticular fat-body granules
+      const fbRaw = valueNoise2(u * 42, v * 32, 677, 42, 32);
+      const fatBody = fbRaw > 0.60 ? (fbRaw - 0.60) / 0.40 : 0;
       const idx = y * size + x;
-      larH[idx] = 0.35 + ring * 0.45;
-      const rr = lerp(246, 198, gutMask * 0.52) - (1 - ring) * 16;
-      const gg = lerp(236, 166, gutMask * 0.58) - (1 - ring) * 18;
-      const bb = lerp(208, 128, gutMask * 0.62) - (1 - ring) * 20;
+      larH[idx] = clamp01(0.30 + ring * 0.52 - crease * 0.16 + fatBody * 0.08);
+      let rr = lerp(236, 178, gutMask * 0.50) - crease * 18 + fatBody * 8;
+      let gg = lerp(226, 138, gutMask * 0.58) - crease * 20 + fatBody * 8;
+      let bb = lerp(206, 96, gutMask * 0.64) - crease * 22 + fatBody * 9;
+      // Slight amber-tinted sclerotized head capsule
+      rr = lerp(rr, 224, headTint * 0.55);
+      gg = lerp(gg, 186, headTint * 0.55);
+      bb = lerp(bb, 132, headTint * 0.55);
       larA[idx * 4] = clampByte(rr);
       larA[idx * 4 + 1] = clampByte(gg);
       larA[idx * 4 + 2] = clampByte(bb);
       larA[idx * 4 + 3] = 255;
+      const rb = clampByte(clamp01(0.28 + crease * 0.18 - fatBody * 0.04) * 255);
+      larR[idx * 4] = rb; larR[idx * 4 + 1] = rb; larR[idx * 4 + 2] = rb; larR[idx * 4 + 3] = 255;
     }
   }
 
-  // 6. Fibrous cotton pad (crisscrossing soft white fibers)
-  const cotH = new Float32Array(size * size);
-  const cotA = new Uint8Array(size * size * 4);
+  // 6. Egg (256x256 opalescent pearly cream-ivory chorion, brighter translucent poles, warm soft yolk center)
+  const eggSize = 256;
+  const eggH = new Float32Array(eggSize * eggSize);
+  const eggA = new Uint8Array(eggSize * eggSize * 4);
+  const eggR = new Uint8Array(eggSize * eggSize * 4);
+  for (let y = 0; y < eggSize; y++) {
+    const v = y / eggSize;
+    for (let x = 0; x < eggSize; x++) {
+      const u = x / eggSize;
+      const pole = Math.pow(Math.abs(u - 0.5) * 2.0, 1.8);
+      const yolk = 1.0 - pole;
+      const micro = (valueNoise2(u * 26, v * 26, 761, 26, 26) - 0.5) * 0.035;
+      const idx = y * eggSize + x;
+      eggH[idx] = clamp01(0.5 + micro);
+      const rr = lerp(228, 244, pole) + micro * 16;
+      const gg = lerp(208, 236, pole) + micro * 14;
+      const bb = lerp(172, 218, pole) + micro * 12;
+      eggA[idx * 4] = clampByte(rr);
+      eggA[idx * 4 + 1] = clampByte(gg);
+      eggA[idx * 4 + 2] = clampByte(bb);
+      eggA[idx * 4 + 3] = 255;
+      const rb = clampByte(clamp01(0.10 + yolk * 0.08 + micro * 0.4) * 255);
+      eggR[idx * 4] = rb; eggR[idx * 4 + 1] = rb; eggR[idx * 4 + 2] = rb; eggR[idx * 4 + 3] = 255;
+    }
+  }
+
+  // 7. Pupa waxy micro-cuticle (512x512 fine wax ridges + gentle intersegmental creases)
+  const pupH = new Float32Array(size * size);
+  const pupR = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
+      const wax = Math.sin(u * Math.PI * 2 * 5.0) * 0.14;
+      const micro = (valueNoise2(u * 48, v * 48, 829, 48, 48) - 0.5) * 0.12;
+      const crease = Math.exp(-Math.pow(Math.sin(u * Math.PI * 5.0) * 3.8, 2));
+      const h = clamp01(0.58 + wax + micro - crease * 0.28);
+      const idx = y * size + x;
+      pupH[idx] = h;
+      const rb = clampByte(clamp01(0.28 + crease * 0.20 - micro * 0.20) * 255);
+      pupR[idx * 4] = rb; pupR[idx * 4 + 1] = rb; pupR[idx * 4 + 2] = rb; pupR[idx * 4 + 3] = 255;
+    }
+  }
+
+  // 8. Fibrous cotton pad (256x256 crisscrossing soft white fibers)
+  const cotSize = 256;
+  const cotH = new Float32Array(cotSize * cotSize);
+  const cotA = new Uint8Array(cotSize * cotSize * 4);
+  for (let y = 0; y < cotSize; y++) {
+    const v = y / cotSize;
+    for (let x = 0; x < cotSize; x++) {
+      const u = x / cotSize;
       const w1 = Math.sin((u * 18 + v * 11 + valueNoise2(u * 8, v * 8, 701, 8, 8) * 1.8) * Math.PI * 2) * 0.5 + 0.5;
       const w2 = Math.sin((u * -13 + v * 21 + valueNoise2(u * 10, v * 10, 719, 10, 10) * 1.6) * Math.PI * 2) * 0.5 + 0.5;
       const fluff = valueNoise2(u * 26, v * 26, 733, 26, 26);
       const h = clamp01(w1 * 0.32 + w2 * 0.32 + fluff * 0.36);
-      const idx = y * size + x;
+      const idx = y * cotSize + x;
       cotH[idx] = h;
       const shade = 0.80 + h * 0.24;
       cotA[idx * 4] = clampByte(242 * shade);
@@ -561,7 +643,7 @@ function createPropMaps() {
     }
   }
 
-  // 7. Smooth radial Gaussian wet halo alpha map (128x128)
+  // 9. Smooth radial Gaussian wet halo alpha map (128x128)
   const hSize = 128;
   const wetData = new Uint8Array(hSize * hSize * 4);
   for (let y = 0; y < hSize; y++) {
@@ -582,29 +664,39 @@ function createPropMaps() {
   return {
     oatMaps: {
       map: makeDataTex(oatA, size, size, true, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
-      normalMap: buildNormalFromHeight(oatH, size, size, 0.85, false, true),
+      normalMap: buildNormalFromHeight(oatH, size, size, 0.90, false, true),
       roughnessMap: makeDataTex(oatR, size, size, false, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
     },
     milletMaps: {
       map: makeDataTex(milA, size, size, true, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
-      normalMap: buildNormalFromHeight(milH, size, size, 0.65, false, true),
+      normalMap: buildNormalFromHeight(milH, size, size, 0.68, false, true),
       roughnessMap: makeDataTex(milR, size, size, false, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
     },
     proteinMaps: {
-      map: makeDataTex(proA, size, size, true),
-      normalMap: buildNormalFromHeight(proH, size, size, 1.15, true, true),
-      roughnessMap: makeDataTex(proR, size, size, false),
+      map: makeDataTex(proA, size, size, true, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
+      normalMap: buildNormalFromHeight(proH, size, size, 1.25, false, true),
+      roughnessMap: makeDataTex(proR, size, size, false, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
     },
     spoiledMaps: {
-      map: makeDataTex(spA, size, size, true),
+      map: makeDataTex(spA, spSize, spSize, true),
+    },
+    eggMaps: {
+      map: makeDataTex(eggA, eggSize, eggSize, true, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
+      normalMap: buildNormalFromHeight(eggH, eggSize, eggSize, 0.25, false, true),
+      roughnessMap: makeDataTex(eggR, eggSize, eggSize, false, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
     },
     larvaMaps: {
       map: makeDataTex(larA, size, size, true, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
-      normalMap: buildNormalFromHeight(larH, size, size, 0.65, false, true),
+      normalMap: buildNormalFromHeight(larH, size, size, 0.92, false, true),
+      roughnessMap: makeDataTex(larR, size, size, false, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
+    },
+    pupaMaps: {
+      normalMap: buildNormalFromHeight(pupH, size, size, 0.52, false, true),
+      roughnessMap: makeDataTex(pupR, size, size, false, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
     },
     cottonMaps: {
-      map: makeDataTex(cotA, size, size, true),
-      normalMap: buildNormalFromHeight(cotH, size, size, 0.90, true, true),
+      map: makeDataTex(cotA, cotSize, cotSize, true),
+      normalMap: buildNormalFromHeight(cotH, cotSize, cotSize, 0.90, true, true),
     },
     wetHaloTex: makeDataTex(wetData, hSize, hSize, true, THREE.ClampToEdgeWrapping, THREE.ClampToEdgeWrapping),
   };
@@ -624,16 +716,17 @@ export function getChitinAssets() {
   const ommatidia = createOmmatidiaMaps();
 
   const makeChitinMat = (field, baseHex, darkHex, hiHex, mode, sheenHex, sssHex, sssStrength) => {
+    const nScale = mode === 'head' ? 0.55 : mode === 'thorax' ? 0.50 : 0.42;
     const mat = new THREE.MeshPhysicalMaterial({
       map: buildRugoseAlbedoMap(field, baseHex, darkHex, hiHex, mode),
       normalMap: field.normalMap,
-      normalScale: new THREE.Vector2(mode === 'leg' ? 0.55 : 0.85, mode === 'leg' ? 0.55 : 0.85),
+      normalScale: new THREE.Vector2(nScale, nScale),
       roughnessMap: field.roughnessMap,
       roughness: 1.0,
-      metalness: 0.04,
-      clearcoat: 0.88,
-      clearcoatRoughness: 0.14,
-      sheen: 0.24,
+      metalness: 0.03,
+      clearcoat: mode === 'leg' ? 0.62 : 0.36,
+      clearcoatRoughness: mode === 'leg' ? 0.22 : 0.32,
+      sheen: 0.10,
       sheenColor: new THREE.Color(sheenHex),
     });
     applyChitinSubsurface(mat, sssHex, sssStrength);
@@ -644,13 +737,13 @@ export function getChitinAssets() {
     const mat = new THREE.MeshPhysicalMaterial({
       map: maps.map,
       normalMap: maps.normalMap,
-      normalScale: new THREE.Vector2(0.85, 0.85),
+      normalScale: new THREE.Vector2(0.75, 0.75),
       roughnessMap: maps.roughnessMap,
       roughness: 1.0,
       metalness: 0.04,
-      clearcoat: 0.94,
+      clearcoat: 0.92,
       clearcoatRoughness: 0.12,
-      sheen: 0.22,
+      sheen: 0.10,
       sheenColor: new THREE.Color(sheenHex),
       emissive: emissiveIntensity > 0 ? new THREE.Color('#ffffff') : new THREE.Color('#000000'),
       emissiveMap: emissiveIntensity > 0 ? maps.emissiveMap : null,
@@ -660,9 +753,9 @@ export function getChitinAssets() {
     return mat;
   };
 
-  const workerPalette = { gasterBase: '#622014', gasterBand: '#200804', gasterHi: '#963822', membrane: '#f2bc5a' };
-  const queenPalette = { gasterBase: '#42130d', gasterBand: '#150503', gasterHi: '#742518', membrane: '#fad076' };
-  const callowPalette = { gasterBase: '#c67d36', gasterBand: '#6e3d16', gasterHi: '#ebb066', membrane: '#fae09e' };
+  const workerPalette = { gasterBase: '#a84214', gasterBand: '#561b06', gasterHi: '#d06224', membrane: '#f0b858' };
+  const queenPalette = { gasterBase: '#b64a16', gasterBand: '#642208', gasterHi: '#dc6e2c', membrane: '#f6c86e' };
+  const callowPalette = { gasterBase: '#cf883a', gasterBand: '#7a4416', gasterHi: '#eaae64', membrane: '#f6da92' };
 
   const workerG0 = createGasterPBRMaps(workerPalette, 0.0);
   const workerG1 = createGasterPBRMaps(workerPalette, 0.5);
@@ -675,77 +768,107 @@ export function getChitinAssets() {
   const eyeMat = new THREE.MeshPhysicalMaterial({
     map: ommatidia.map,
     normalMap: ommatidia.normalMap,
-    normalScale: new THREE.Vector2(1.15, 1.15),
+    normalScale: new THREE.Vector2(1.0, 1.0),
     roughnessMap: ommatidia.roughnessMap,
     roughness: 1.0,
-    metalness: 0.14,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.04,
+    metalness: 0.04,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.05,
   });
 
   const mandibleMat = new THREE.MeshPhysicalMaterial({
-    color: '#2c0d07',
+    color: '#220c05',
     normalMap: legField.normalMap,
     normalScale: new THREE.Vector2(0.35, 0.35),
-    roughness: 0.28,
+    roughness: 0.24,
     metalness: 0.08,
-    clearcoat: 0.72,
-    clearcoatRoughness: 0.20,
+    clearcoat: 0.78,
+    clearcoatRoughness: 0.18,
+  });
+
+  const clypealRimMat = new THREE.MeshPhysicalMaterial({
+    color: '#321409',
+    roughness: 0.30,
+    metalness: 0.05,
+    clearcoat: 0.55,
+    clearcoatRoughness: 0.22,
+  });
+
+  const palpMat = new THREE.MeshStandardMaterial({
+    color: '#a87634',
+    roughness: 0.52,
+    metalness: 0.0,
   });
 
   const beardMat = new THREE.MeshStandardMaterial({
-    color: '#c98648',
-    roughness: 0.56,
-    metalness: 0.02,
+    color: '#dbb682',
+    emissive: '#2c1e0c',
+    emissiveIntensity: 0.06,
+    roughness: 0.44,
+    metalness: 0.0,
     side: THREE.DoubleSide,
   });
 
   const setaMat = new THREE.MeshStandardMaterial({
-    color: '#d89b62',
-    roughness: 0.48,
+    color: '#e8cda4',
+    emissive: '#342410',
+    emissiveIntensity: 0.06,
+    roughness: 0.40,
     metalness: 0.0,
     side: THREE.DoubleSide,
   });
 
   const wingScarMat = new THREE.MeshStandardMaterial({
-    color: '#b88f74',
-    roughness: 0.50,
+    color: '#200c05',
+    roughness: 0.48,
+    metalness: 0.04,
+  });
+
+  const tegulaMat = new THREE.MeshPhysicalMaterial({
+    color: '#a85a24',
+    roughness: 0.32,
+    metalness: 0.03,
+    clearcoat: 0.55,
+    clearcoatRoughness: 0.22,
   });
 
   cachedAssets = {
     mat: {
-      workerHead: makeChitinMat(headField, '#8d2e1b', '#4d140c', '#c25132', 'head', '#f0aa78', '#d44816', 0.32),
-      workerThorax: makeChitinMat(thoraxField, '#9c3822', '#52180e', '#cb5a36', 'thorax', '#f0aa78', '#dc501c', 0.34),
-      workerLeg: makeChitinMat(legField, '#782b19', '#42140b', '#ac462c', 'leg', '#e4986a', '#e46224', 0.44),
+      workerHead: makeChitinMat(headField, '#ba4f1a', '#863510', '#d86e2e', 'head', '#f0c49c', '#de5e1a', 0.24),
+      workerThorax: makeChitinMat(thoraxField, '#c2561d', '#8c3811', '#de7634', 'thorax', '#f0c49c', '#e4621c', 0.26),
+      workerLeg: makeChitinMat(legField, '#b44e1c', '#742e0e', '#d67436', 'leg', '#ecba8e', '#ea7222', 0.32),
       workerGaster: [
-        makeGasterMat(workerG0, '#f2ab7a', '#b83c14', 0.28, 0.0),
-        makeGasterMat(workerG1, '#f4ba82', '#d87624', 0.36, 0.48),
-        makeGasterMat(workerG2, '#fae09e', '#f09e34', 0.46, 0.78),
+        makeGasterMat(workerG0, '#f0c49c', '#cc5014', 0.20, 0.0),
+        makeGasterMat(workerG1, '#f2c68e', '#dc7822', 0.26, 0.40),
+        makeGasterMat(workerG2, '#f6d892', '#ea9a30', 0.34, 0.64),
       ],
 
-      queenHead: makeChitinMat(headField, '#5e1c14', '#2e0b08', '#8a3224', 'head', '#d88c68', '#a83416', 0.26),
-      queenThorax: makeChitinMat(thoraxField, '#732419', '#3a0e09', '#9f3b28', 'thorax', '#d88c68', '#b83c1a', 0.28),
-      queenLeg: makeChitinMat(legField, '#551e14', '#2d0c08', '#7f3322', 'leg', '#ca7e5a', '#cc5022', 0.38),
+      queenHead: makeChitinMat(headField, '#c85c20', '#923c12', '#e67e38', 'head', '#f4cca2', '#e6681e', 0.26),
+      queenThorax: makeChitinMat(thoraxField, '#ce6224', '#964014', '#ea843e', 'thorax', '#f4cca2', '#e86a20', 0.26),
+      queenLeg: makeChitinMat(legField, '#c05820', '#803410', '#e0803e', 'leg', '#f0c094', '#ee7826', 0.34),
       queenGaster: [
-        makeGasterMat(queenG0, '#dca07a', '#962c12', 0.22, 0.0),
-        makeGasterMat(queenG1, '#ebb882', '#c86820', 0.32, 0.42),
-        makeGasterMat(queenG2, '#f8d288', '#ea922e', 0.42, 0.72),
+        makeGasterMat(queenG0, '#f2ca9e', '#d25618', 0.22, 0.0),
+        makeGasterMat(queenG1, '#f4ca92', '#e07c26', 0.28, 0.38),
+        makeGasterMat(queenG2, '#f8dc98', '#ee9c34', 0.36, 0.62),
       ],
 
-      callowHead: makeChitinMat(headField, '#cf8a44', '#8e5420', '#eab06a', 'head', '#fae2b4', '#f2a844', 0.42),
-      callowThorax: makeChitinMat(thoraxField, '#dc9a52', '#965d24', '#f2bf7c', 'thorax', '#fae2b4', '#f6b450', 0.44),
-      callowLeg: makeChitinMat(legField, '#b27030', '#744418', '#d99854', 'leg', '#f2c886', '#f2ac4a', 0.50),
+      callowHead: makeChitinMat(headField, '#d9954c', '#965c22', '#f0b670', 'head', '#fce5ba', '#f2ac48', 0.42),
+      callowThorax: makeChitinMat(thoraxField, '#e3a258', '#9e6426', '#f5c482', 'thorax', '#fce5ba', '#f6b450', 0.44),
+      callowLeg: makeChitinMat(legField, '#c47e38', '#824d1a', '#e4a45e', 'leg', '#f4cd8c', '#f2ae4c', 0.50),
       callowGaster: [
-        makeGasterMat(callowG0, '#fae2b4', '#eb9c3c', 0.44, 0.0),
-        makeGasterMat(callowG0, '#fae2b4', '#eb9c3c', 0.44, 0.0),
-        makeGasterMat(callowG0, '#fae2b4', '#eb9c3c', 0.44, 0.0),
+        makeGasterMat(callowG0, '#fce5ba', '#eb9e3e', 0.44, 0.0),
+        makeGasterMat(callowG0, '#fce5ba', '#eb9e3e', 0.44, 0.0),
+        makeGasterMat(callowG0, '#fce5ba', '#eb9e3e', 0.44, 0.0),
       ],
 
       eye: eyeMat,
       mandible: mandibleMat,
+      clypealRim: clypealRimMat,
+      palp: palpMat,
       beard: beardMat,
       seta: setaMat,
       wingScar: wingScarMat,
+      tegula: tegulaMat,
     },
     propMaps: createPropMaps(),
   };

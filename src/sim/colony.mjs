@@ -349,6 +349,7 @@ export class Colony {
       _trailSearchTimer: 0,
       _trailEndSearchX: null,
       _layFoodTrail: false,
+      _relocateFoodId: null,
     };
   }
 
@@ -415,10 +416,26 @@ export class Colony {
     );
   }
 
+  _getQueenHorizontalSpan(queen) {
+    if (!queen) return null;
+    const pts = this.getAntSegmentPoints(queen);
+    let minX = Math.min(queen.x - 1.5, pts.headX - 1.1, pts.gasterX - 1.8);
+    let maxX = Math.max(queen.x + 1.5, pts.headX + 1.1, pts.gasterX + 1.8);
+    for (const p of pts.gasterProbes || []) {
+      minX = Math.min(minX, p.x - 1.0);
+      maxX = Math.max(maxX, p.x + 1.0);
+    }
+    return { minX, maxX };
+  }
+
   _findChamberStorageSpot(world, chamber, type, rng = null, excludeFoodId = null, preferX = null) {
     const restOff = this._foodRestOffsetMM(type);
     const minX = chamber.x - chamber.rx * 0.68;
     const maxX = chamber.x + chamber.rx * 0.68;
+    const queen = this.getQueen();
+    const queenInChamber =
+      queen && dist(queen.x, queen.y, chamber.x, chamber.y) <= chamber.rx + 2;
+    const qSpan = queenInChamber ? this._getQueenHorizontalSpan(queen) : null;
     let best = null;
     let bestScore = Infinity;
 
@@ -478,13 +495,16 @@ export class Colony {
       if (world.isSolidMM(cx, fy)) fy = baseY;
       if (!foundOpen && localCount === 0) fy = baseY;
 
-      const queen = this.getQueen();
-      const queenInChamber =
-        queen && dist(queen.x, queen.y, chamber.x, chamber.y) <= chamber.rx + 2;
-      const queenPenalty =
-        queenInChamber && Math.abs(cx - queen.x) < 4.5
-          ? (4.5 - Math.abs(cx - queen.x)) * 5.0
-          : 0;
+      let queenPenalty = 0;
+      if (queenInChamber) {
+        if (qSpan && cx >= qSpan.minX - 1.8 && cx <= qSpan.maxX + 1.8) {
+          const overlap = Math.min(cx - (qSpan.minX - 1.8), (qSpan.maxX + 1.8) - cx);
+          queenPenalty += 45.0 + Math.max(0, overlap) * 12.0;
+        }
+        if (Math.abs(cx - queen.x) < 5.0) {
+          queenPenalty += (5.0 - Math.abs(cx - queen.x)) * 5.0;
+        }
+      }
       const ledgePenalty = floorY < chamber.floorY - 1.2 ? (chamber.floorY - floorY) * 8.0 : 0;
       const narrowFootPenalty =
         world.isSolidMM(cx - 1.4, floorY - WORKER_FOOT_MM) ||
@@ -654,6 +674,83 @@ export class Colony {
       }
     }
     ant.stateTimer = 120;
+  }
+
+  _findRoyalStrayFood(ant, world) {
+    const royal = world.chambers.find((c) => c.type === 'royal') || null;
+    if (!royal || world.chambers.length <= 1) return null;
+
+    const claimedIds = new Set();
+    for (const o of this.ants) {
+      if (
+        o.id !== ant.id &&
+        o.state === ANT_STATE.HARVEST &&
+        o._relocateFoodId !== null &&
+        o._relocateFoodId !== undefined
+      ) {
+        claimedIds.add(o._relocateFoodId);
+      }
+    }
+    if (claimedIds.size >= 3) return null;
+
+    const queen = this.getQueen();
+    let best = null;
+    let bestDest = null;
+    let bestScore = Infinity;
+
+    for (const f of this.food) {
+      if (f.spoiled || !f.portable || f.carriedBy !== null || f.mass <= 0.05) continue;
+      if (f.type !== FOOD_TYPE.SEEDS && f.type !== FOOD_TYPE.PROTEIN) continue;
+      if (claimedIds.has(f.id)) continue;
+      if (f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) continue;
+      if (dist(f.x, f.y, royal.x, royal.y) > royal.rx + 2) continue;
+
+      const carryType = f.type === FOOD_TYPE.SEEDS ? CARRY.SEED : CARRY.PROTEIN;
+      const dest = this._selectFoodStorageChamber(world, carryType);
+      if (!dest || dest.id === royal.id) continue;
+
+      const score =
+        (queen ? dist(f.x, f.y, queen.x, queen.y) * 1.5 : 0) +
+        dist(f.x, f.y, ant.x, ant.y) * 0.35;
+      if (score < bestScore) {
+        bestScore = score;
+        best = f;
+        bestDest = dest;
+      }
+    }
+
+    return best ? { food: best, destChamber: bestDest, royal } : null;
+  }
+
+  _assignRoyalFoodRelocation(ant, strayInfo, world, rng, queen) {
+    const { food: f, destChamber, royal } = strayInfo;
+    const carryType = f.type === FOOD_TYPE.SEEDS ? CARRY.SEED : CARRY.PROTEIN;
+    const fBounds = getFoodBounds(f);
+    const reachR = Math.max(2.6, fBounds ? fBounds.rx + 1.82 : 2.6);
+    if (dist(ant.x, ant.y, f.x, f.y) < reachR) {
+      f.carriedBy = ant.id;
+      f.stored = false;
+      ant.carrying = carryType;
+      ant.carryingId = f.id;
+      ant.carryingMeta = carryType === CARRY.SEED ? 1 : 2;
+      ant._relocateFoodId = null;
+      ant._layFoodTrail = false;
+      ant._lastPatchRich = false;
+      ant._approachFoodZ = null;
+      ant.pauseKind = 4;
+      ant.pauseTimer = 0.40;
+      ant.speed = 0;
+      this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+      return;
+    }
+    const standY = world.getChamberFloorYMM(royal, f.x) - WORKER_FOOT_MM;
+    ant.state = ANT_STATE.HARVEST;
+    ant._relocateFoodId = f.id;
+    ant._layFoodTrail = false;
+    ant._lastPatchRich = false;
+    ant._approachFoodZ = this._getFoodZ(f);
+    this._setDestination(ant, f.x, standY, world);
+    ant.stateTimer = Math.max(40, dist(ant.x, ant.y, f.x, f.y) / 2.2 + 24);
   }
 
   addFood(world, type, xMM, rng, wallMs = Date.now()) {
@@ -1576,6 +1673,7 @@ export class Colony {
     ant.carryingId = null;
     ant.carryingMeta = 0;
     ant._refuseFoodId = null;
+    ant._relocateFoodId = null;
   }
 
   _getEffectiveLight(env) {
@@ -1950,6 +2048,7 @@ export class Colony {
       return;
     }
     const royals = chambers.filter((c) => c.type === 'royal');
+    let curRoyal = null;
     if (royals.length === 0) {
       const candidates = chambers.filter((c) => c.type !== 'granary');
       const pool = candidates.length > 0 ? candidates : chambers;
@@ -1958,9 +2057,8 @@ export class Colony {
         if (pool[i].y > deepest.y) deepest = pool[i];
       }
       deepest.type = 'royal';
-      return;
-    }
-    if (royals.length > 1) {
+      curRoyal = deepest;
+    } else if (royals.length > 1) {
       royals.sort((a, b) => b.y - a.y);
       let hasGranary = chambers.some((c) => c.type === 'granary');
       for (let i = 1; i < royals.length; i++) {
@@ -1974,18 +2072,33 @@ export class Colony {
         }
       }
       return;
+    } else {
+      curRoyal = royals[0];
     }
-    // Single royal chamber: if shallow with no granary yet and a deeper chamber exists, swap roles
-    if (!chambers.some((c) => c.type === 'granary')) {
-      const curRoyal = royals[0];
+    // Single royal chamber: if no granary exists yet, swap with deeper chamber or promote shallowest non-royal
+    if (curRoyal && !chambers.some((c) => c.type === 'granary')) {
       const royalDepth = curRoyal.y - world.getNaturalSurfaceYMM(curRoyal.x);
       let deepest = curRoyal;
       for (const ch of chambers) {
         if (ch.y > deepest.y) deepest = ch;
       }
-      if (royalDepth < 42 && deepest.id !== curRoyal.id && deepest.y >= curRoyal.y + 12) {
+      if (royalDepth < 48 && deepest.id !== curRoyal.id && deepest.y >= curRoyal.y + 12) {
         deepest.type = 'royal';
         curRoyal.type = 'granary';
+      } else {
+        let shallowest = null;
+        let shallowestDepth = Infinity;
+        for (const ch of chambers) {
+          if (ch.type === 'royal') continue;
+          const d = ch.y - world.getNaturalSurfaceYMM(ch.x);
+          if (d < 58 && d < shallowestDepth) {
+            shallowestDepth = d;
+            shallowest = ch;
+          }
+        }
+        if (shallowest) {
+          shallowest.type = 'granary';
+        }
       }
     }
   }
@@ -2140,6 +2253,58 @@ export class Colony {
     return best;
   }
 
+  _queenFloorFoodPenalty(x, floorY) {
+    let pen = 0;
+    for (const f of this.food) {
+      if (f.carriedBy !== null || f.type === FOOD_TYPE.WATER) continue;
+      if (Math.abs(f.y - floorY) >= 4.5) continue;
+      const d = Math.abs(f.x - x);
+      if (d < 5.2) {
+        pen += (5.2 - d) * 12.0 + (d < 2.8 ? 25.0 : 0);
+      }
+    }
+    return pen;
+  }
+
+  _findQueenRestSpot(ant, world, royal, rng = null) {
+    const royalCenterFloor = world.getChamberFloorYMM(royal, royal.x);
+    const maxOff = Math.max(1.5, Math.min(royal.rx * 0.42, royal.rx - 6.8));
+    const candidates = [royal.x];
+    for (let tx = royal.x - maxOff; tx <= royal.x + maxOff + 0.001; tx += 1.0) {
+      if (Math.abs(tx - royal.x) > 0.05) candidates.push(tx);
+    }
+    let best = null;
+    let bestScore = Infinity;
+    for (const tx of candidates) {
+      const floorY = world.getChamberFloorYMM(royal, tx);
+      const ceilY = world.findCeilingYMM(tx, floorY - 1.0, royal.ry + 4.0);
+      const tight = ceilY !== null && floorY - ceilY < 4.6;
+      const sideBlocked =
+        world.isSolidMM(tx + 6.2, floorY - QUEEN_FOOT_MM) ||
+        world.isSolidMM(tx - 6.2, floorY - QUEEN_FOOT_MM) ||
+        world.isSolidMM(tx + 6.2, floorY - 2.6) ||
+        world.isSolidMM(tx - 6.2, floorY - 2.6) ||
+        world.isSolidMM(tx + 3.5, floorY - 4.0) ||
+        world.isSolidMM(tx - 3.5, floorY - 4.0);
+      if (tight || sideBlocked) continue;
+      const foodPenalty = this._queenFloorFoodPenalty(tx, floorY);
+      const score =
+        foodPenalty +
+        Math.abs(tx - royal.x) * 0.35 +
+        (rng ? rng.range(0, 1.4) : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        best = { x: tx, floorY, foodPenalty };
+      }
+    }
+    if (best) return best;
+    return {
+      x: royal.x,
+      floorY: royalCenterFloor,
+      foodPenalty: this._queenFloorFoodPenalty(royal.x, royalCenterFloor),
+    };
+  }
+
   _stepQueen(ant, world, dtSec, rng, wallMs) {
     const royal = world.chambers.find((c) => c.type === 'royal') || world.chambers[0] || null;
     const entX = world.entranceX;
@@ -2159,31 +2324,23 @@ export class Colony {
       const royalCenterFloor = world.getChamberFloorYMM(royal, royal.x);
       const distToRoyal = dist(ant.x, ant.y, royal.x, royalCenterFloor - QUEEN_FOOT_MM);
       ant.stateTimer -= dtSec;
-      if (distToRoyal < royal.rx * 0.65 && ant.stateTimer <= 0) {
-        // Settle calmly on royal chamber floor; make rare gentle shifts every 45-90s
-        const maxOff = Math.max(1.5, Math.min(royal.rx * 0.30, royal.rx - 7.5));
-        let tx = royal.x + rng.range(-maxOff, maxOff);
-        let floorY = world.getChamberFloorYMM(royal, tx);
-        const ceilY = world.findCeilingYMM(tx, floorY - 1.0, royal.ry + 4.0);
-        const tight = ceilY !== null && floorY - ceilY < 4.6;
-        const sideBlocked =
-          world.isSolidMM(tx + 6.2, floorY - QUEEN_FOOT_MM) ||
-          world.isSolidMM(tx - 6.2, floorY - QUEEN_FOOT_MM) ||
-          world.isSolidMM(tx + 6.2, floorY - 2.6) ||
-          world.isSolidMM(tx - 6.2, floorY - 2.6) ||
-          world.isSolidMM(tx + 3.5, floorY - 4.0) ||
-          world.isSolidMM(tx - 3.5, floorY - 4.0);
-        if (tight || sideBlocked) {
-          tx = royal.x;
-          floorY = royalCenterFloor;
+      if (distToRoyal < royal.rx * 0.65 && ant.speed < 0.25 && ant.turnProgress < 0 && ant.stateTimer > 1.5) {
+        const curFoodPen = this._queenFloorFoodPenalty(ant.x, world.getChamberFloorYMM(royal, ant.x));
+        if (curFoodPen > 15 && this._findQueenRestSpot(ant, world, royal, null).foodPenalty + 10 < curFoodPen) {
+          ant.stateTimer = Math.min(ant.stateTimer, 1.0);
         }
-        this._setDestination(ant, tx, floorY - QUEEN_FOOT_MM, world);
+      }
+      if (distToRoyal < royal.rx * 0.65 && ant.stateTimer <= 0) {
+        // Settle calmly on bare royal chamber floor; make rare gentle shifts every 45-90s
+        const spot = this._findQueenRestSpot(ant, world, royal, rng);
+        this._setDestination(ant, spot.x, spot.floorY - QUEEN_FOOT_MM, world);
         ant.stateTimer = rng.range(45, 90);
       } else if (
         distToRoyal >= royal.rx * 0.65 &&
         (ant.stateTimer <= 0 || dist(ant.targetX, ant.targetY, royal.x, royal.y) > royal.rx)
       ) {
-        this._setDestination(ant, royal.x, royalCenterFloor - QUEEN_FOOT_MM, world);
+        const spot = this._findQueenRestSpot(ant, world, royal, rng);
+        this._setDestination(ant, spot.x, spot.floorY - QUEEN_FOOT_MM, world);
         ant.stateTimer = rng.range(20, 35);
       }
     } else {
@@ -2447,30 +2604,16 @@ export class Colony {
         // Calm idle workers occasionally allogroom nearby nestmates (prioritizing callows)
         if (this._tryAllogrooming(ant, world, rng)) break;
         if (ant.stateTimer <= 0) {
-          // Royal-chamber housekeeping: relocate cached food items out of the queen's chamber into granary
-          if (ant.carrying === CARRY.NONE && royal && granary && granary.id !== royal.id) {
-            const stray = this.food.find(
-              (f) =>
-                !f.spoiled &&
-                f.portable &&
-                f.carriedBy === null &&
-                (f.type === FOOD_TYPE.SEEDS || f.type === FOOD_TYPE.PROTEIN) &&
-                dist(f.x, f.y, royal.x, royal.y) <= royal.rx + 2 &&
-                dist(ant.x, ant.y, f.x, f.y) < 2.4
-            );
-            if (stray && rng.chance(0.18)) {
-              stray.carriedBy = ant.id;
-              stray.stored = false;
-              ant.carrying = stray.type === FOOD_TYPE.SEEDS ? CARRY.SEED : CARRY.PROTEIN;
-              ant.carryingId = stray.id;
-              ant.carryingMeta = stray.type === FOOD_TYPE.SEEDS ? 1 : 2;
-              ant._layFoodTrail = false;
-              ant.pauseKind = 4;
-              ant.pauseTimer = 0.40;
-              ant.speed = 0;
-              const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
-              this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
-              break;
+          // Royal-chamber housekeeping: relocate cached food items out of the queen's chamber into non-royal storage
+          if (ant.carrying === CARRY.NONE && ant.energy > 0.35 && ant.hydration > 0.35) {
+            const strayInfo = this._findRoyalStrayFood(ant, world);
+            if (strayInfo) {
+              const inRoyal =
+                dist(ant.x, ant.y, strayInfo.royal.x, strayInfo.royal.y) <= strayInfo.royal.rx + 2;
+              if (rng.chance(inRoyal ? 0.85 : 0.60)) {
+                this._assignRoyalFoodRelocation(ant, strayInfo, world, rng, queen);
+                break;
+              }
             }
           }
           // Young workers sensing brood pheromone are drawn to nursing duties
@@ -3022,6 +3165,15 @@ export class Colony {
           }
         }
 
+        // Proactive royal-chamber housekeeping: relocate stray food out of the queen's chamber
+        if (ant.carrying === CARRY.NONE && ant.energy > 0.35 && ant.hydration > 0.35) {
+          const strayInfo = this._findRoyalStrayFood(ant, world);
+          if (strayInfo && rng.chance(0.75)) {
+            this._assignRoyalFoodRelocation(ant, strayInfo, world, rng, queen);
+            break;
+          }
+        }
+
         // Keep tending around brood cluster (guided by brood pheromone) or queen retinue attendance ring
         if (ant.stateTimer <= 0 || dist(ant.x, ant.y, ant.targetX, ant.targetY) < 2.2) {
           const needRetinue = queen && (this._countQueenRetinue(queen, 10) < this._desiredRetinueSize(world) || this.brood.length === 0 || rng.chance(0.55));
@@ -3250,6 +3402,69 @@ export class Colony {
         if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
           const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
           this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+          break;
+        }
+        if (ant._relocateFoodId !== null && ant._relocateFoodId !== undefined) {
+          const royalCh = world.chambers.find((c) => c.type === 'royal') || null;
+          const reloc = royalCh
+            ? this.food.find(
+                (f) =>
+                  f.id === ant._relocateFoodId &&
+                  !f.spoiled &&
+                  f.portable &&
+                  f.carriedBy === null &&
+                  f.mass > 0.05 &&
+                  (f.type === FOOD_TYPE.SEEDS || f.type === FOOD_TYPE.PROTEIN) &&
+                  dist(f.x, f.y, royalCh.x, royalCh.y) <= royalCh.rx + 2
+              )
+            : null;
+          const relocCarry = reloc
+            ? reloc.type === FOOD_TYPE.SEEDS
+              ? CARRY.SEED
+              : CARRY.PROTEIN
+            : CARRY.NONE;
+          const destChamber = reloc ? this._selectFoodStorageChamber(world, relocCarry) : null;
+          if (!reloc || !royalCh || !destChamber || destChamber.id === royalCh.id) {
+            ant._relocateFoodId = null;
+            ant._approachFoodZ = null;
+            ant.state = ANT_STATE.REST;
+            ant.stateTimer = rng.range(6, 14);
+            break;
+          }
+          ant._approachFoodZ = this._getFoodZ(reloc);
+          const fBounds = getFoodBounds(reloc);
+          const reachR = Math.max(2.6, fBounds ? fBounds.rx + 1.82 : 2.6);
+          if (dist(ant.x, ant.y, reloc.x, reloc.y) < reachR) {
+            reloc.carriedBy = ant.id;
+            reloc.stored = false;
+            ant.carrying = relocCarry;
+            ant.carryingId = reloc.id;
+            ant.carryingMeta = relocCarry === CARRY.SEED ? 1 : 2;
+            ant._relocateFoodId = null;
+            ant._layFoodTrail = false;
+            ant._lastPatchRich = false;
+            ant._approachFoodZ = null;
+            ant.pauseKind = 4;
+            ant.pauseTimer = 0.40;
+            ant.speed = 0;
+            const angTo = Math.atan2(reloc.y - ant.y, reloc.x - ant.x);
+            const candHead = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, angTo), -0.45, 0.45));
+            const pts = this.getAntSegmentPoints(ant, ant.angle, candHead, ant.gasterAngle);
+            if (!world.isSolidMM(pts.headX, pts.headY)) {
+              ant.headAngle = candHead;
+            }
+            this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+          } else if (ant.stateTimer <= 0) {
+            ant._avoidFoodId = reloc.id;
+            ant._avoidFoodTimer = 25;
+            ant._relocateFoodId = null;
+            ant._approachFoodZ = null;
+            ant.state = ANT_STATE.REST;
+            ant.stateTimer = rng.range(6, 14);
+          } else if (dist(ant.targetX, ant.targetY, reloc.x, reloc.y) > 1.8) {
+            const standY = world.getChamberFloorYMM(royalCh, reloc.x) - WORKER_FOOT_MM;
+            this._setDestination(ant, reloc.x, standY, world);
+          }
           break;
         }
         // Locate nearest edible food close to target
@@ -3510,6 +3725,14 @@ export class Colony {
             Math.abs(ant.targetY - c.y) <= c.ry + 4.0
         );
         const destChamber = targetStorageChamber || this._selectFoodStorageChamber(world, ant.carrying);
+        if (
+          destChamber &&
+          (Math.abs(ant.targetX - destChamber.x) > destChamber.rx * 0.85 ||
+            Math.abs(ant.targetY - destChamber.y) > destChamber.ry + 4.5)
+        ) {
+          this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+          break;
+        }
         if (destChamber && dist(ant.x, ant.y, ant.targetX, ant.targetY) < 18) {
           ant._approachDepositZ = ant._depositSpotZ ?? 1.75;
         }
@@ -3596,7 +3819,11 @@ export class Colony {
                 }
                 const queenInDest =
                   queen && dist(queen.x, queen.y, destChamber.x, destChamber.y) <= destChamber.rx + 2;
-                const clearOfQueen = !queenInDest || Math.abs(jawX - queen.x) >= 4.2;
+                const qSpan = queenInDest ? this._getQueenHorizontalSpan(queen) : null;
+                const isSpotClearOfQueen = (x) =>
+                  !qSpan ||
+                  ((x < qSpan.minX - 1.4 || x > qSpan.maxX + 1.4) && Math.abs(x - queen.x) >= 4.2);
+                const clearOfQueen = isSpotClearOfQueen(jawX);
                 const hitFallbackCap = (ant._retargetDropCount || 0) >= 2 || ant.stateTimer <= 4;
 
                 let placeX = null;
@@ -3607,20 +3834,39 @@ export class Colony {
                   if (world.isSolidMM(placeX, placeY)) placeY = aheadBaseY;
                 } else if (hitFallbackCap) {
                   // Place at nearest clear floor point within <= 2.5 mm of ant.x (NEVER teleport across chamber)
-                  let bestLocalDist = Infinity;
+                  let bestClearDist = Infinity;
+                  let bestClearX = null;
+                  let bestClearY = null;
+                  let furthestQDist = -1;
+                  let furthestX = null;
+                  let furthestY = null;
                   for (const dx of [0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5]) {
                     const cx = clamp(ant.x + dx, cMinX, cMaxX);
                     const cfy = world.getChamberFloorYMM(destChamber, cx) - restOff;
                     if (!world.isSolidMM(cx, cfy)) {
-                      const dJ = Math.abs(cx - jawX);
-                      if (dJ < bestLocalDist) {
-                        bestLocalDist = dJ;
-                        placeX = cx;
-                        placeY = cfy;
+                      if (isSpotClearOfQueen(cx)) {
+                        const dJ = Math.abs(cx - jawX);
+                        if (dJ < bestClearDist) {
+                          bestClearDist = dJ;
+                          bestClearX = cx;
+                          bestClearY = cfy;
+                        }
+                      }
+                      const dQ = queen ? Math.abs(cx - queen.x) : 0;
+                      if (dQ > furthestQDist) {
+                        furthestQDist = dQ;
+                        furthestX = cx;
+                        furthestY = cfy;
                       }
                     }
                   }
-                  if (placeX === null) {
+                  if (bestClearX !== null) {
+                    placeX = bestClearX;
+                    placeY = bestClearY;
+                  } else if (furthestX !== null) {
+                    placeX = furthestX;
+                    placeY = furthestY;
+                  } else {
                     placeX = clamp(ant.x, cMinX, cMaxX);
                     placeY = Math.min(aheadBaseY, ant.y);
                   }
@@ -4704,6 +4950,77 @@ export class Colony {
     return true;
   }
 
+  _spawnUpperGranaryBranch(world, rng) {
+    const candidates = world.shaftNodes.filter((n) => {
+      if (n.id === 'surface_entry') return false;
+      if (world.isSolidMM(n.x, n.y)) return false;
+      const depth = n.y - world.getNaturalSurfaceYMM(n.x);
+      if (depth < 18 || depth > 54) return false;
+      const inCh = world.chambers.some((ch) => {
+        const dx = (n.x - ch.x) / Math.max(1, ch.rx);
+        const dy = (n.y - ch.y) / Math.max(1, ch.ry);
+        return dx * dx + dy * dy <= 1.0;
+      });
+      return !inCh;
+    });
+    if (candidates.length === 0) return false;
+    candidates.sort((a, b) => {
+      const da = a.y - world.getNaturalSurfaceYMM(a.x) + rng.range(-3, 3);
+      const db = b.y - world.getNaturalSurfaceYMM(b.x) + rng.range(-3, 3);
+      return da - db;
+    });
+
+    let best = null;
+    let bestScore = -Infinity;
+    for (const node of candidates) {
+      for (const side of [1, -1]) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const rightAng = rng.range(-0.08, 0.34);
+          const ang = side > 0 ? rightAng : Math.PI - rightAng;
+          const targetLenMM = rng.range(24, 34);
+          const sx = node.x + Math.cos(ang) * 2.5;
+          const sy = node.y + Math.sin(ang) * 2.5;
+          const plan = this._isBranchPlanClear(world, sx, sy, ang, targetLenMM);
+          if (!plan) continue;
+          const estDepth = plan.estY - world.getNaturalSurfaceYMM(plan.estX);
+          if (estDepth >= 58) continue;
+          let minChamberDist = 120;
+          for (const o of world.chambers) {
+            const cd = dist(plan.estX, plan.estY, o.x, o.y) - Math.max(o.rx, o.ry);
+            if (cd < minChamberDist) minChamberDist = cd;
+          }
+          const score = minChamberDist - estDepth * 0.4 + rng.range(0, 6);
+          if (score > bestScore) {
+            bestScore = score;
+            best = { node, sx, sy, ang, targetLenMM, estX: plan.estX, estY: plan.estY };
+          }
+        }
+      }
+      if (best) break;
+    }
+    if (!best) return false;
+    this.digTips.push({
+      id: this._nextTipId++,
+      mode: 'tunnel',
+      isEntranceShaft: false,
+      x: best.sx,
+      y: best.sy,
+      angle: best.ang,
+      dugSteps: 0,
+      branchLenMM: 0,
+      targetLenMM: best.targetLenMM,
+      chamberType: 'granary',
+      chamberRx: 13.5,
+      chamberRy: 5.4,
+      makeChamber: true,
+      chamberDone: false,
+      parentNodeId: best.node.id,
+      lastNodeX: best.node.x,
+      lastNodeY: best.node.y,
+    });
+    return true;
+  }
+
   _spawnChamberEnlargement(world, rng) {
     if (world.chambers.length < 3) return false;
     const activeEnlarge = new Set(
@@ -5082,22 +5399,52 @@ export class Colony {
           tip.lastNodeX = tip.x;
           tip.lastNodeY = tip.y;
 
-          // Spawn an upper side-branch granary tunnel off the founding shaft
-          if (tip.branchLenMM >= 24 && !tip.sideGranarySpawned && world.chambers.length === 0) {
-            tip.sideGranarySpawned = true;
-            const goLeft = rng.chance(0.5);
-            const granAng = goLeft ? Math.PI - 0.12 : 0.12;
-            if (this._isSegmentClearOfHardRock(world, tip.x, tip.y, granAng, 6.5, false)) {
+          // Spawn an upper side-branch granary tunnel off the founding shaft (try both sides, retry deeper if rock-blocked)
+          if (
+            tip.branchLenMM >= 24 &&
+            !tip.sideGranarySpawned &&
+            tip.chamberType === 'royal' &&
+            !world.chambers.some((c) => c.type === 'granary') &&
+            !this.digTips.some((t) => t.chamberType === 'granary')
+          ) {
+            const sides = rng.chance(0.5) ? [-1, 1] : [1, -1];
+            const tilts = [0.12, 0.28, -0.06];
+            const granTargetLen = rng.range(24, 30);
+            let chosenAng = null;
+            for (const side of sides) {
+              for (const tilt of tilts) {
+                const candAng = side > 0 ? tilt : Math.PI - tilt;
+                if (this._isBranchPlanClear(world, tip.x, tip.y, candAng, granTargetLen)) {
+                  chosenAng = candAng;
+                  break;
+                }
+              }
+              if (chosenAng !== null) break;
+            }
+            if (chosenAng === null) {
+              for (const side of sides) {
+                for (const tilt of tilts) {
+                  const candAng = side > 0 ? tilt : Math.PI - tilt;
+                  if (this._isSegmentClearOfHardRock(world, tip.x, tip.y, candAng, 6.5, false)) {
+                    chosenAng = candAng;
+                    break;
+                  }
+                }
+                if (chosenAng !== null) break;
+              }
+            }
+            if (chosenAng !== null) {
+              tip.sideGranarySpawned = true;
               this.digTips.push({
                 id: this._nextTipId++,
                 mode: 'tunnel',
                 isEntranceShaft: false,
                 x: tip.x,
                 y: tip.y,
-                angle: granAng,
+                angle: chosenAng,
                 dugSteps: 0,
                 branchLenMM: 0,
-                targetLenMM: rng.range(24, 30),
+                targetLenMM: granTargetLen,
                 chamberType: 'granary',
                 chamberRx: 13.5,
                 chamberRy: 5.4,
@@ -5212,14 +5559,21 @@ export class Colony {
         world.chambers.length + this._countPendingNewChamberTips() < BIO.MAX_CHAMBERS;
       let spawned = false;
       if (canNewChamber) {
+        const needsFirstGranary =
+          !world.chambers.some((c) => c.type === 'granary') &&
+          !this.digTips.some((t) => t.chamberType === 'granary');
+        if (needsFirstGranary) {
+          spawned = this._spawnUpperGranaryBranch(world, rng);
+        }
         if (
+          !spawned &&
           world.chambers.length >= 3 &&
           living >= 28 &&
           (this.digTips.length > 0 || world.chambers.length >= 4) &&
           rng.chance(0.22)
         ) {
           spawned = this._spawnChamberEnlargement(world, rng);
-        } else if (world.chambers.length >= 5 && living >= 45 && rng.chance(0.15)) {
+        } else if (!spawned && world.chambers.length >= 5 && living >= 45 && rng.chance(0.15)) {
           spawned = this._spawnConnectingTunnel(world, rng);
         }
         if (!spawned) {
@@ -5924,15 +6278,25 @@ export class Colony {
       if (isQueen && !onSurfStop && (ant.surfacePlane || 0) === 0) {
         ant.targetZ = QUEEN_FORWARD_Z;
         const curZ = ant.z ?? 0;
-        const blockedFront = this.ants.some(
-          (o) =>
-            o.id !== ant.id &&
-            o.state !== ANT_STATE.DEAD &&
-            Math.abs(o.x - ant.x) < 4.5 &&
-            (o.z ?? 0) > curZ - 0.4 &&
-            (o.z ?? 0) < curZ + 2.2 &&
-            Math.abs(o.y - ant.y) < 3.5
-        );
+        const blockedFront =
+          this.ants.some(
+            (o) =>
+              o.id !== ant.id &&
+              o.state !== ANT_STATE.DEAD &&
+              Math.abs(o.x - ant.x) < 4.5 &&
+              (o.z ?? 0) > curZ - 0.4 &&
+              (o.z ?? 0) < curZ + 2.2 &&
+              Math.abs(o.y - ant.y) < 3.5
+          ) ||
+          this.food.some(
+            (f) =>
+              f.carriedBy === null &&
+              f.type !== FOOD_TYPE.WATER &&
+              Math.abs(f.x - ant.x) < 5.2 &&
+              Math.abs(f.y - ant.y) < 3.5 &&
+              this._getFoodZ(f) > curZ - 0.6 &&
+              this._getFoodZ(f) < QUEEN_FORWARD_Z + 1.8
+          );
         if (!blockedFront) {
           ant.z = clamp(curZ + clamp(QUEEN_FORWARD_Z - curZ, -1.2 * moveDt, 1.2 * moveDt), -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT);
         }
@@ -7067,16 +7431,22 @@ export class Colony {
       }
       if (isUnderground) this._nudgeToOpenCenter(ant, world);
 
-      if (ant.state === ANT_STATE.RETURN_FOOD && world.chambers.length > 1) {
-        const altCh = world.chambers.find((c) => dist(c.x, c.y, ant.targetX, ant.targetY) > c.rx + 4);
+      if (
+        ant.state === ANT_STATE.RETURN_FOOD &&
+        (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) &&
+        world.chambers.length > 1
+      ) {
+        const altCandidates = world.chambers.filter(
+          (c) => c.type !== 'royal' && dist(c.x, c.y, ant.targetX, ant.targetY) > c.rx + 4
+        );
+        const altCh =
+          altCandidates.find((c) => c.type === 'granary') || altCandidates[0] || null;
         if (altCh) {
-          this._setDestination(
-            ant,
-            altCh.x,
-            world.getChamberFloorYMM(altCh, altCh.x) - WORKER_FOOT_MM,
-            world,
-            true
-          );
+          const foodType = ant.carrying === CARRY.SEED ? FOOD_TYPE.SEEDS : FOOD_TYPE.PROTEIN;
+          const spot = this._findChamberStorageSpot(world, altCh, foodType, rng, ant.carryingId);
+          const standX = this._standXForSpot(world, spot.x, spot.floorY, altCh);
+          ant._depositSpotX = spot.x;
+          this._setDestination(ant, standX, spot.floorY - WORKER_FOOT_MM, world, true);
           return;
         }
       } else if (ant.state === ANT_STATE.CARRY_SPOIL) {
@@ -7143,6 +7513,10 @@ export class Colony {
       if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
         ant._avoidFoodId = ant.carryingId;
         ant._avoidFoodTimer = 22;
+      } else if (ant._relocateFoodId !== null && ant._relocateFoodId !== undefined) {
+        ant._avoidFoodId = ant._relocateFoodId;
+        ant._avoidFoodTimer = 22;
+        ant._relocateFoodId = null;
       }
     }
 
@@ -7883,6 +8257,8 @@ export class Colony {
             : 8,
         _trailFollowDir:
           a._trailFollowDir === -1 || a._trailFollowDir === 1 ? a._trailFollowDir : 0,
+        _relocateFoodId:
+          typeof a._relocateFoodId === 'number' ? a._relocateFoodId : null,
         _trailSearchTimer:
           typeof a._trailSearchTimer === 'number' && Number.isFinite(a._trailSearchTimer)
             ? Math.max(0, a._trailSearchTimer)
@@ -8158,6 +8534,13 @@ export class Colony {
 
     for (const ant of this.ants) {
       if (ant.state === ANT_STATE.DEAD) continue;
+      if (
+        ant._relocateFoodId !== null &&
+        ant._relocateFoodId !== undefined &&
+        (ant.state !== ANT_STATE.HARVEST || !foodById.has(ant._relocateFoodId))
+      ) {
+        ant._relocateFoodId = null;
+      }
       if (ant.digTargetX !== null && ant.digTargetY !== null && !world.isSolidMM(ant.digTargetX, ant.digTargetY)) {
         ant.digTargetX = null;
         ant.digTargetY = null;

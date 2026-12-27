@@ -1,6 +1,6 @@
 import * as THREE from './vendor/three.module.js';
-import { createLoftX, mergeGeometries, displaceGeometryNoise } from './geo-utils.js';
-import { getChitinAssets } from './chitin-materials.js';
+import { createLoftX, mergeGeometries, displaceGeometryNoise, createCurvedBristleGeometry } from './geo-utils.js';
+import { getChitinAssets, applyChitinSubsurface } from './chitin-materials.js';
 
 function createSessileDropGeometry(bulge = 1.12, capFlat = 0.0) {
   const pts = [];
@@ -24,10 +24,10 @@ function createSessileDropGeometry(bulge = 1.12, capFlat = 0.0) {
 
 function createOatGeometry() {
   const rings = [];
-  const count = 11;
+  const count = 13;
   for (let i = 0; i < count; i++) {
     const t = i / (count - 1);
-    const x = -1.0 + t * 2.0;
+    const x = -0.98 + t * 1.88; // leave room for pale apical chaff tuft within [-1, 1]
     const env = Math.sin(t * Math.PI);
     const profile = Math.pow(Math.max(0.03, env), 0.62);
     // Slightly pointed tapered oat tips + gentle curvature
@@ -42,7 +42,20 @@ function createOatGeometry() {
       u: t,
     });
   }
-  return createLoftX(rings, 20, { caps: true, capInset: 0.01 });
+  const grain = createLoftX(rings, 22, { caps: true, capInset: 0.01 });
+  const parts = [grain];
+  // Tiny apical chaff tuft staying strictly inside [-1, 1] bounds
+  for (let k = 0; k < 5; k++) {
+    const ang = (k / 5) * Math.PI * 2;
+    const tuft = new THREE.ConeGeometry(0.055, 0.14, 5);
+    tuft.rotateZ(-Math.PI * 0.5 + Math.sin(ang) * 0.25);
+    tuft.rotateX(Math.cos(ang) * 0.2);
+    tuft.translate(0.92, Math.sin(ang) * 0.04, Math.cos(ang) * 0.04);
+    parts.push(tuft);
+  }
+  const merged = mergeGeometries(parts);
+  for (const p of parts) p.dispose();
+  return merged;
 }
 
 function createMilletGeometry() {
@@ -66,8 +79,33 @@ function createMilletGeometry() {
 }
 
 function createProteinChunkGeometry(seed) {
-  const base = new THREE.IcosahedronGeometry(0.92, 2);
-  displaceGeometryNoise(base, 0.24, 1.9, seed);
+  // Sculpted segmented insect thorax/abdomen chunk with ringed chitinous tergite ridges & organic cut end
+  const segCount = seed % 3 === 0 ? 4 : seed % 2 === 0 ? 3 : 5;
+  const ringCount = 24;
+  const rings = [];
+  for (let i = 0; i < ringCount; i++) {
+    const t = i / (ringCount - 1);
+    const x = -1.0 + t * 2.0;
+    const arcY = Math.sin(t * Math.PI) * (seed === 53 ? 0.16 : 0.10);
+    const endEnv =
+      t < 0.12
+        ? 0.68 + (t / 0.12) * 0.32
+        : t > 0.88
+        ? 0.62 + ((1.0 - t) / 0.12) * 0.38
+        : 1.0;
+    const ridge = 1.0 + 0.065 * Math.sin(t * segCount * Math.PI * 2.0);
+    const baseR = endEnv * ridge * (0.94 + Math.sin(t * Math.PI) * 0.10);
+    rings.push({
+      x,
+      y: arcY,
+      ry: Math.max(0.28, baseR * 0.88),
+      rz: Math.max(0.30, baseR * 0.94),
+      flattenBot: 0.22,
+      u: t,
+    });
+  }
+  const base = createLoftX(rings, 20, { caps: true, capInset: 0.01 });
+  displaceGeometryNoise(base, 0.14, 2.2, seed);
   base.computeBoundingBox();
   const bb = base.boundingBox;
   const cx = (bb.min.x + bb.max.x) * 0.5;
@@ -83,47 +121,59 @@ function createProteinChunkGeometry(seed) {
 }
 
 function createEggGeometry() {
+  // Smooth 24-radial x 14-ring subtly asymmetrical pearly-ivory ovoid with gentle organic curve
   const rings = [];
-  const count = 10;
+  const count = 14;
   for (let i = 0; i < count; i++) {
     const t = i / (count - 1);
-    const x = -0.86 + t * 1.72;
-    const env = Math.sin(Math.pow(t, 0.90) * Math.PI);
-    const r = Math.max(0.025, Math.pow(env, 0.78) * 0.54);
-    rings.push({ x, y: 0, ry: r, rz: r, u: t });
+    const x = -0.88 + t * 1.76;
+    const env = Math.sin(Math.pow(t, 0.86) * Math.PI);
+    const r = Math.max(0.02, Math.pow(env, 0.72) * 0.54);
+    const curveY = Math.sin(t * Math.PI) * 0.045;
+    rings.push({ x, y: curveY, ry: r * 0.98, rz: r * 1.02, u: t });
   }
-  return createLoftX(rings, 18, { caps: true, capInset: 0.008 });
+  return createLoftX(rings, 24, { caps: true, capInset: 0.008 });
 }
 
 /**
- * C-curved 11-segment annulated larva grub with plump posterior & narrow anterior head.
+ * Authentic Pogonomyrmex larva: bulbous swollen posterior abdomen (ventrally slightly flattened),
+ * narrowed ventrally-curved 3-segment thoracic neck, distinct small anterior head capsule, and 13 somites.
  */
-function createLarvaGeometry() {
-  const segCount = 34;
-  const radSegs = 16;
+function buildLarvaSpineRings() {
+  const segCount = 48;
   const rings = [];
   for (let i = 0; i < segCount; i++) {
     const t = i / (segCount - 1);
-    // Sweep C-curve arc around center
-    const ang = -0.35 + t * Math.PI * 1.18;
-    const arcR = 0.72;
+    // Open gentle J/C-curve so inner bend stays completely smooth with zero self-intersection
+    const ang = -0.35 + t * Math.PI * 1.12;
+    const arcR = 0.78;
     const x = Math.cos(ang) * arcR;
-    const y = Math.sin(ang) * arcR;
-    // Sinusoidal segmental constrictions (11 body rings)
-    const segPinch = 1.0 + 0.12 * Math.cos(t * 11.0 * Math.PI * 2.0);
-    // Taper narrower anteriorly (t=0) and plump posteriorly (t=0.68..0.88)
-    const env = Math.sin(Math.pow(t, 0.72) * Math.PI);
-    const baseR = (0.14 + 0.28 * t) * Math.pow(Math.max(0.08, env), 0.45) * segPinch;
-    rings.push({
-      x,
-      y,
-      z: 0,
-      r: baseR,
-      ang,
-      u: t,
-    });
+    const y = Math.sin(ang) * arcR * 0.88;
+    // Subtle 13-somite annulations (no accordion pinching!)
+    const somite = 1.0 + 0.048 * Math.cos(t * 13.0 * Math.PI * 2.0);
+    // Small rounded head capsule -> slender curved neck -> plump smooth abdomen
+    let baseProfile;
+    if (t < 0.09) {
+      const u = t / 0.09;
+      baseProfile = 0.095 + Math.sin(u * Math.PI) * 0.045 + u * 0.03;
+    } else if (t < 0.30) {
+      const u = (t - 0.09) / 0.21;
+      baseProfile = 0.125 + u * 0.105;
+    } else {
+      const u = (t - 0.30) / 0.70;
+      baseProfile = 0.23 + Math.sin(Math.pow(u, 0.74) * Math.PI) * 0.145;
+    }
+    const endCap = t < 0.04 ? Math.max(0.28, t / 0.04) : t > 0.94 ? Math.max(0.24, (1 - t) / 0.06) : 1.0;
+    const r = baseProfile * somite * endCap;
+    rings.push({ x, y, z: 0, r, ang, u: t });
   }
+  return rings;
+}
 
+function createLarvaGeometry() {
+  const rings = buildLarvaSpineRings();
+  const segCount = rings.length;
+  const radSegs = 22;
   const stride = radSegs + 1;
   const sideVerts = segCount * stride;
   const positions = new Float32Array((sideVerts + 2) * 3);
@@ -131,14 +181,17 @@ function createLarvaGeometry() {
 
   for (let i = 0; i < segCount; i++) {
     const rg = rings[i];
-    // Radial normal in X-Y plane pointing outward from C-arc center
     const outX = Math.cos(rg.ang);
     const outY = Math.sin(rg.ang);
     for (let j = 0; j <= radSegs; j++) {
       const v = j / radSegs;
       const theta = v * Math.PI * 2;
       const cT = Math.cos(theta) * rg.r;
-      const sT = Math.sin(theta) * rg.r;
+      let sT = Math.sin(theta) * rg.r;
+      // Slightly flatten ventral inner face of abdomen for realistic grub posture
+      if (sT < 0 && rg.u > 0.35) {
+        sT *= 0.80;
+      }
       const vi = i * stride + j;
       positions[vi * 3] = rg.x + outX * sT;
       positions[vi * 3 + 1] = rg.y + outY * sT;
@@ -176,7 +229,6 @@ function createLarvaGeometry() {
     indices.push(endCenter, a1 + 1, a1);
   }
 
-  // Verify outward winding against arc ring centers
   let score = 0;
   for (let i = 0; i < (segCount - 1) * radSegs * 6; i += 3) {
     const a = indices[i], b = indices[i + 1], c = indices[i + 2];
@@ -202,68 +254,178 @@ function createLarvaGeometry() {
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   geo.setIndex(indices);
-  geo.translate(-0.08, -0.22, 0);
-  geo.scale(0.92, 0.92, 0.92);
+  geo.translate(0.06, -0.02, 0);
+  geo.scale(0.84, 0.84, 0.84);
   geo.computeVertexNormals();
   return geo;
 }
 
+function createLarvaMouthGeometry() {
+  const rings = buildLarvaSpineRings();
+  const h = rings[0];
+  const parts = [];
+  for (const side of [-1, 1]) {
+    const pt = new THREE.ConeGeometry(0.032, 0.088, 5);
+    pt.rotateZ(Math.PI * 0.62);
+    pt.rotateX(side * 0.25);
+    pt.translate(h.x - 0.04, h.y - 0.07, side * 0.042);
+    parts.push(pt);
+  }
+  const merged = mergeGeometries(parts);
+  for (const p of parts) p.dispose();
+  merged.translate(0.06, -0.02, 0);
+  merged.scale(0.84, 0.84, 0.84);
+  return merged;
+}
+
+function createLarvaSetaeGeometry() {
+  // Whisper-fine, short, sparse pale-ivory Wheeler setae fringing somite ridges
+  const rings = buildLarvaSpineRings();
+  const hairs = [];
+  const somiteCount = 10;
+  for (let s = 1; s <= somiteCount; s++) {
+    const idx = Math.min(rings.length - 2, Math.round((s / (somiteCount + 1)) * (rings.length - 1)));
+    const rg = rings[idx];
+    const outX = Math.cos(rg.ang);
+    const outY = Math.sin(rg.ang);
+    const angles = [0.0, 0.65, -0.65];
+    for (const phi of angles) {
+      const sp = Math.sin(phi);
+      const cp = Math.cos(phi);
+      const nx = outX * cp;
+      const ny = outY * cp;
+      const nz = sp;
+      hairs.push({
+        pos: [rg.x + nx * rg.r * 0.96, rg.y + ny * rg.r * 0.96, nz * rg.r * 0.96],
+        dir: [nx * 0.86, ny * 0.86, nz * 0.86],
+        bend: [-outY * 0.30, outX * 0.30, nz * 0.08],
+        len: 0.062 + (s < 4 ? 0.014 : 0),
+        baseR: 0.0048,
+        segments: 3,
+      });
+    }
+  }
+  const geo = createCurvedBristleGeometry(hairs);
+  geo.translate(0.06, -0.02, 0);
+  geo.scale(0.84, 0.84, 0.84);
+  return geo;
+}
+
 /**
- * Naked exarate ant pupa (Pogonomyrmex do not spin cocoons) with tucked head,
- * arched thorax, segmented gaster, and folded ventral legs & antennae.
+ * High-res naked exarate P. barbatus pupa (no cocoon) with deflexed cranium + folded mandibles,
+ * arched mesosoma + propodeal spine buds, distinct 2-node waist (petiole + postpetiole),
+ * 5-tergite segmented gaster, folded elbowed antennae, and 3 pairs of tapered jointed legs.
  */
 function createExaratePupaGeometry() {
   const parts = [];
 
-  // Arched ventral-curled body profile (head +X -> thorax -> waist -> gaster -X)
+  // 1. Deflexed harvester cranium
   const head = createLoftX([
-    { x: 0.62, y: -0.02, ry: 0.12, rz: 0.14 },
-    { x: 0.78, y: -0.10, ry: 0.28, rz: 0.30, flattenBot: 0.15 },
-    { x: 1.00, y: -0.16, ry: 0.32, rz: 0.32 },
-    { x: 1.18, y: -0.22, ry: 0.18, rz: 0.20 },
-  ], 14);
+    { x: 0.62, y: -0.02, ry: 0.13, rz: 0.15, u: 0.0 },
+    { x: 0.78, y: -0.10, ry: 0.30, rz: 0.31, flattenBot: 0.16, u: 0.35 },
+    { x: 1.00, y: -0.17, ry: 0.33, rz: 0.33, u: 0.72 },
+    { x: 1.18, y: -0.24, ry: 0.18, rz: 0.20, u: 1.0 },
+  ], 20, { caps: true, capInset: 0.002 });
   parts.push(head);
 
+  // Tucked folded triangular mandibles
+  for (const side of [-1, 1]) {
+    const mand = createLoftX([
+      { x: 0.88, y: -0.34, z: side * 0.16, ry: 0.08, rz: 0.05 },
+      { x: 0.74, y: -0.44, z: side * 0.09, ry: 0.075, rz: 0.045 },
+      { x: 0.60, y: -0.46, z: side * 0.02, ry: 0.04, rz: 0.03 },
+    ], 10);
+    parts.push(mand);
+  }
+
+  // 2. Arched mesosoma with pronotal shoulder & mesonotum
   const thorax = createLoftX([
-    { x: -0.20, y: 0.10, ry: 0.18, rz: 0.20 },
-    { x: 0.08, y: 0.24, ry: 0.28, rz: 0.29 },
-    { x: 0.38, y: 0.22, ry: 0.30, rz: 0.30 },
-    { x: 0.64, y: 0.08, ry: 0.20, rz: 0.22 },
-  ], 14);
+    { x: -0.18, y: 0.09, ry: 0.17, rz: 0.19, u: 0.0 },
+    { x: 0.06, y: 0.23, ry: 0.27, rz: 0.27, flattenBot: 0.18, u: 0.32 },
+    { x: 0.30, y: 0.26, ry: 0.31, rz: 0.30, flattenBot: 0.18, u: 0.62 },
+    { x: 0.52, y: 0.18, ry: 0.28, rz: 0.28, u: 0.84 },
+    { x: 0.66, y: 0.06, ry: 0.19, rz: 0.20, u: 1.0 },
+  ], 20, { caps: true, capInset: 0.002 });
   parts.push(thorax);
 
-  const waist = new THREE.SphereGeometry(0.18, 10, 8);
-  waist.scale(1.2, 0.9, 0.85);
-  waist.translate(-0.28, 0.06, 0);
-  parts.push(waist);
+  // Small paired propodeal spine buds
+  for (const side of [-1, 1]) {
+    const sp = new THREE.ConeGeometry(0.052, 0.15, 7);
+    sp.rotateZ(0.82);
+    sp.rotateX(side * 0.24);
+    sp.translate(-0.10, 0.27, side * 0.10);
+    parts.push(sp);
+  }
 
-  const gaster = createLoftX([
-    { x: -1.32, y: -0.26, ry: 0.08, rz: 0.09 },
-    { x: -1.10, y: -0.12, ry: 0.30, rz: 0.32 },
-    { x: -0.82, y: 0.04, ry: 0.44, rz: 0.46 },
-    { x: -0.52, y: 0.06, ry: 0.36, rz: 0.38 },
-    { x: -0.34, y: 0.05, ry: 0.16, rz: 0.17 },
+  // 3. Distinct 2-node waist (petiole + postpetiole)
+  const petiole = createLoftX([
+    { x: -0.34, y: 0.06, ry: 0.09, rz: 0.09 },
+    { x: -0.25, y: 0.14, ry: 0.16, rz: 0.13 },
+    { x: -0.16, y: 0.08, ry: 0.10, rz: 0.10 },
   ], 16);
+  parts.push(petiole);
+
+  const postPetiole = createLoftX([
+    { x: -0.50, y: 0.06, ry: 0.14, rz: 0.15 },
+    { x: -0.40, y: 0.11, ry: 0.18, rz: 0.17 },
+    { x: -0.31, y: 0.06, ry: 0.11, rz: 0.11 },
+  ], 16);
+  parts.push(postPetiole);
+
+  // 4. Curved 5-tergite segmented gaster
+  const gaster = createLoftX([
+    { x: -1.36, y: -0.28, ry: 0.08, rz: 0.09, u: 1.0 },
+    { x: -1.20, y: -0.18, ry: 0.25, rz: 0.26, u: 0.90 },
+    { x: -1.16, y: -0.16, ry: 0.29, rz: 0.30, u: 0.87 },
+    { x: -1.00, y: -0.06, ry: 0.39, rz: 0.40, u: 0.74 },
+    { x: -0.96, y: -0.04, ry: 0.42, rz: 0.43, u: 0.71 },
+    { x: -0.78, y: 0.05, ry: 0.46, rz: 0.47, u: 0.50 },
+    { x: -0.74, y: 0.06, ry: 0.44, rz: 0.45, u: 0.46 },
+    { x: -0.56, y: 0.07, ry: 0.34, rz: 0.35, u: 0.18 },
+    { x: -0.44, y: 0.06, ry: 0.16, rz: 0.17, u: 0.0 },
+  ], 20, { caps: true, capInset: 0.002 });
   parts.push(gaster);
 
-  // 3 pairs of folded ventral leg buds tucked tightly beneath thorax/gaster
+  // 5. Folded elbowed antennae & 3 pairs of tapered jointed legs (coxa -> femur -> knee -> tibia -> tarsus)
   for (const side of [-1, 1]) {
-    const legCurves = [
-      [[0.46, 0.04, side * 0.22], [0.34, -0.34, side * 0.28], [0.06, -0.44, side * 0.18]],
-      [[0.20, 0.02, side * 0.25], [0.06, -0.40, side * 0.30], [-0.26, -0.48, side * 0.20]],
-      [[-0.08, 0.00, side * 0.24], [-0.24, -0.38, side * 0.30], [-0.62, -0.46, side * 0.22]],
+    const legSpecs = [
+      // [coxa, femur/knee, tibia/ankle, tarsus tip]
+      [[0.48, 0.04, side * 0.20], [0.42, -0.22, side * 0.30], [0.22, -0.40, side * 0.26], [0.00, -0.44, side * 0.18]],
+      [[0.24, 0.02, side * 0.23], [0.16, -0.26, side * 0.32], [-0.08, -0.44, side * 0.28], [-0.34, -0.47, side * 0.20]],
+      [[-0.04, 0.00, side * 0.22], [-0.14, -0.26, side * 0.32], [-0.44, -0.44, side * 0.28], [-0.74, -0.46, side * 0.20]],
     ];
-    for (const pts of legCurves) {
-      const curve = new THREE.CatmullRomCurve3(pts.map((p) => new THREE.Vector3(p[0], p[1], p[2])));
-      parts.push(new THREE.TubeGeometry(curve, 8, 0.075, 7, false));
+    for (const [p0, p1, p2, p3] of legSpecs) {
+      const cA = new THREE.CatmullRomCurve3([new THREE.Vector3(...p0), new THREE.Vector3(...p1)]);
+      const cB = new THREE.CatmullRomCurve3([new THREE.Vector3(...p1), new THREE.Vector3(...p2)]);
+      const cC = new THREE.CatmullRomCurve3([new THREE.Vector3(...p2), new THREE.Vector3(...p3)]);
+      parts.push(new THREE.TubeGeometry(cA, 6, 0.082, 8, false));
+      parts.push(new THREE.TubeGeometry(cB, 6, 0.064, 8, false));
+      parts.push(new THREE.TubeGeometry(cC, 6, 0.046, 7, false));
+      const knee = new THREE.SphereGeometry(0.072, 8, 6);
+      knee.translate(...p1);
+      parts.push(knee);
     }
-    // Folded antennal loop tucked under chin
-    const antCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(0.95, -0.12, side * 0.22),
-      new THREE.Vector3(0.84, -0.38, side * 0.20),
-      new THREE.Vector3(0.56, -0.42, side * 0.12),
+    // Folded elbowed antenna: scape along cheek -> elbow -> beaded funiculus down chest
+    const scape = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.96, -0.10, side * 0.24),
+      new THREE.Vector3(0.86, -0.28, side * 0.26),
     ]);
-    parts.push(new THREE.TubeGeometry(antCurve, 8, 0.052, 6, false));
+    parts.push(new THREE.TubeGeometry(scape, 5, 0.048, 7, false));
+    const elbow = new THREE.SphereGeometry(0.052, 7, 5);
+    elbow.translate(0.86, -0.28, side * 0.26);
+    parts.push(elbow);
+    const fPts = [
+      new THREE.Vector3(0.86, -0.28, side * 0.26),
+      new THREE.Vector3(0.68, -0.40, side * 0.19),
+      new THREE.Vector3(0.46, -0.44, side * 0.13),
+    ];
+    const funCurve = new THREE.CatmullRomCurve3(fPts);
+    for (let k = 1; k <= 6; k++) {
+      const pt = funCurve.getPoint(k / 6);
+      const bead = new THREE.SphereGeometry(0.036 + (k / 6) * 0.014, 7, 5);
+      bead.translate(pt.x, pt.y, pt.z);
+      parts.push(bead);
+    }
   }
 
   const merged = mergeGeometries(parts);
@@ -294,8 +456,96 @@ export function getMacroPropAssets() {
 
   const eggGeo = createEggGeometry();
   const larvaGeo = createLarvaGeometry();
+  const larvaMouthGeo = createLarvaMouthGeometry();
+  const larvaSetaeGeo = createLarvaSetaeGeometry();
   const pupaGeo = createExaratePupaGeometry();
-  const pupaEyeGeo = new THREE.SphereGeometry(0.115, 12, 10);
+  const pupaEyeGeo = new THREE.SphereGeometry(1, 14, 10);
+
+  const eggMat = applyChitinSubsurface(
+    new THREE.MeshPhysicalMaterial({
+      map: propMaps.eggMaps.map,
+      normalMap: propMaps.eggMaps.normalMap,
+      normalScale: new THREE.Vector2(0.35, 0.35),
+      roughnessMap: propMaps.eggMaps.roughnessMap,
+      roughness: 1.0,
+      clearcoat: 0.88,
+      clearcoatRoughness: 0.10,
+      sheen: 0.22,
+      sheenColor: new THREE.Color('#fff5e0'),
+    }),
+    '#f2dfb2',
+    0.14
+  );
+
+  const larvaMat = applyChitinSubsurface(
+    new THREE.MeshPhysicalMaterial({
+      map: propMaps.larvaMaps.map,
+      normalMap: propMaps.larvaMaps.normalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: propMaps.larvaMaps.roughnessMap,
+      roughness: 1.0,
+      clearcoat: 0.28,
+      clearcoatRoughness: 0.26,
+      sheen: 0.16,
+      sheenColor: new THREE.Color('#f5e8ce'),
+    }),
+    '#edd09e',
+    0.16
+  );
+
+  const larvaMouthMat = new THREE.MeshStandardMaterial({
+    color: '#6b3818',
+    roughness: 0.42,
+    metalness: 0.04,
+  });
+
+  const larvaSetaeMat = new THREE.MeshStandardMaterial({
+    color: '#e8dcc2',
+    roughness: 0.48,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+
+  const makePupaMat = (colorHex, sheenHex, sssHex, sssStr, clearcoat, clearRough) =>
+    applyChitinSubsurface(
+      new THREE.MeshPhysicalMaterial({
+        color: colorHex,
+        normalMap: propMaps.pupaMaps.normalMap,
+        normalScale: new THREE.Vector2(0.65, 0.65),
+        roughnessMap: propMaps.pupaMaps.roughnessMap,
+        roughness: 1.0,
+        clearcoat,
+        clearcoatRoughness: clearRough,
+        sheen: 0.12,
+        sheenColor: new THREE.Color(sheenHex),
+      }),
+      sssHex,
+      sssStr
+    );
+
+  const pupaStage0 = makePupaMat('#e6dec9', '#f5ecda', '#edd8b0', 0.14, 0.24, 0.30);
+  const pupaStage1 = makePupaMat('#dec9a2', '#f2e0be', '#e8c892', 0.16, 0.30, 0.26);
+  const pupaStage2 = makePupaMat('#d2a266', '#edd0a0', '#e0a250', 0.18, 0.38, 0.24);
+  const pupaStage3 = makePupaMat('#be7234', '#eab886', '#d87e28', 0.20, 0.48, 0.20);
+
+  const pupaEyeEarly = new THREE.MeshPhysicalMaterial({
+    color: '#6e4e38',
+    roughness: 0.16,
+    clearcoat: 0.90,
+    clearcoatRoughness: 0.10,
+  });
+  const pupaEyeMid = new THREE.MeshPhysicalMaterial({
+    color: '#361e12',
+    roughness: 0.10,
+    clearcoat: 0.96,
+    clearcoatRoughness: 0.06,
+  });
+  const pupaEyeLate = new THREE.MeshPhysicalMaterial({
+    color: '#100806',
+    roughness: 0.04,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.03,
+  });
 
   const wetHaloGeo = new THREE.PlaneGeometry(2.0, 2.0);
   wetHaloGeo.rotateX(-Math.PI * 0.5);
@@ -310,6 +560,8 @@ export function getMacroPropAssets() {
       soilPellet: soilPelletGeo,
       egg: eggGeo,
       larva: larvaGeo,
+      larvaMouth: larvaMouthGeo,
+      larvaSetae: larvaSetaeGeo,
       pupa: pupaGeo,
       pupaEye: pupaEyeGeo,
       wetHalo: wetHaloGeo,
@@ -335,11 +587,11 @@ export function getMacroPropAssets() {
       protein: new THREE.MeshPhysicalMaterial({
         map: propMaps.proteinMaps.map,
         normalMap: propMaps.proteinMaps.normalMap,
-        normalScale: new THREE.Vector2(1.05, 1.05),
+        normalScale: new THREE.Vector2(1.15, 1.15),
         roughnessMap: propMaps.proteinMaps.roughnessMap,
         roughness: 1.0,
-        clearcoat: 0.32,
-        clearcoatRoughness: 0.34,
+        clearcoat: 0.42,
+        clearcoatRoughness: 0.28,
       }),
       seedSpoiled: new THREE.MeshStandardMaterial({
         map: propMaps.spoiledMaps.map,
@@ -377,51 +629,21 @@ export function getMacroPropAssets() {
         opacity: 0.48,
         depthWrite: false,
       }),
-      egg: new THREE.MeshPhysicalMaterial({
-        color: '#fcf6e8',
-        roughness: 0.18,
-        clearcoat: 0.85,
-        clearcoatRoughness: 0.14,
-        sheen: 0.35,
-        sheenColor: new THREE.Color('#fff9ee'),
-      }),
-      larva: new THREE.MeshPhysicalMaterial({
-        map: propMaps.larvaMaps.map,
-        normalMap: propMaps.larvaMaps.normalMap,
-        normalScale: new THREE.Vector2(0.75, 0.75),
-        roughness: 0.34,
-        clearcoat: 0.28,
-        clearcoatRoughness: 0.24,
-        sheen: 0.30,
-        sheenColor: new THREE.Color('#fff4d8'),
-      }),
-      pupaEarly: new THREE.MeshPhysicalMaterial({
-        color: '#f3ead6',
-        roughness: 0.38,
-        clearcoat: 0.32,
-        sheen: 0.25,
-        sheenColor: new THREE.Color('#fff6e2'),
-      }),
-      pupaMid: new THREE.MeshPhysicalMaterial({
-        color: '#e4c798',
-        roughness: 0.36,
-        clearcoat: 0.38,
-        sheen: 0.22,
-        sheenColor: new THREE.Color('#fce2b6'),
-      }),
-      pupaLate: new THREE.MeshPhysicalMaterial({
-        color: '#d4a260',
-        roughness: 0.32,
-        clearcoat: 0.48,
-        sheen: 0.20,
-        sheenColor: new THREE.Color('#f4c884'),
-      }),
-      pupaEye: new THREE.MeshPhysicalMaterial({
-        color: '#1b0b08',
-        roughness: 0.06,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
-      }),
+      egg: eggMat,
+      larva: larvaMat,
+      larvaMouth: larvaMouthMat,
+      larvaSetae: larvaSetaeMat,
+      pupaStage0,
+      pupaStage1,
+      pupaStage2,
+      pupaStage3,
+      pupaEarly: pupaStage0,
+      pupaMid: pupaStage2,
+      pupaLate: pupaStage3,
+      pupaEyeEarly,
+      pupaEyeMid,
+      pupaEyeLate,
+      pupaEye: pupaEyeLate,
     },
     cottonMaps: propMaps.cottonMaps,
   };

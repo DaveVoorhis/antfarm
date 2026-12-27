@@ -1859,32 +1859,72 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           if (antZ + zNegDelta >= minZ) zChoices.push(zNegDelta);
           zChoices.sort((a, b) => Math.abs(a) - Math.abs(b));
 
+          const isQueenVsFood =
+            isQueen && (obj.kind === FOOD_TYPE.SEEDS || obj.kind === FOOD_TYPE.PROTEIN);
           const onSurf = isAntOnSurface(ant, world);
           const minZCost = zChoices.length > 0 ? Math.abs(zChoices[0]) : Infinity;
           const canLift = !world || canLiftAntY(ant, world, ant.y + yUpDelta);
-          const liftPreferred =
-            iter >= 4 ||
-            (onSurf
-              ? Math.abs(yUpDelta) < Math.min(minZCost, 1.35)
-              : Math.abs(yUpDelta) < minZCost - 0.15);
 
-          if (canLift && liftPreferred) {
-            ant.y = clamp(ant.y + yUpDelta, 2, WORLD.HEIGHT_MM - 4);
-            movedXY.add(ant);
-            if (!antOverlapsObject(ant, obj, 0)) resolved = true;
-          } else if (zChoices.length > 0 && Math.abs(zChoices[0]) <= 2.4) {
-            const dz = zChoices[0];
-            const saved = saveAntZState(ant);
-            if (Math.abs(shiftAntZ(ant, dz, lockSurfacePlaneZ, false)) >= Math.abs(dz) - 0.02 && !antOverlapsObject(ant, obj, 0)) {
-              resolved = true;
-            } else if (antOverlapsObject(ant, obj, 0)) {
-              restoreAntZState(ant, saved);
+          if (isQueenVsFood && iter < 8) {
+            for (const dz of zChoices) {
+              if (Math.abs(dz) > 4.0) continue;
+              const saved = saveAntZState(ant);
+              if (
+                Math.abs(shiftAntZ(ant, dz, lockSurfacePlaneZ, false)) >= Math.abs(dz) - 0.02 &&
+                !antOverlapsObject(ant, obj, 0)
+              ) {
+                resolved = true;
+                break;
+              }
+              if (antOverlapsObject(ant, obj, 0)) {
+                restoreAntZState(ant, saved);
+              }
             }
-          }
-          if (!resolved && canLift) {
-            ant.y = clamp(ant.y + yUpDelta, 2, WORLD.HEIGHT_MM - 4);
-            movedXY.add(ant);
-            if (!antOverlapsObject(ant, obj, 0)) resolved = true;
+            if (!resolved) {
+              const xOrder = [xPosDelta, xNegDelta].sort((a, b) => Math.abs(a) - Math.abs(b));
+              for (const dx of xOrder) {
+                if (moveAntXYIfClear(ant, world, dx, 0)) {
+                  movedXY.add(ant);
+                  if (!antOverlapsObject(ant, obj, 0)) {
+                    resolved = true;
+                    break;
+                  }
+                }
+              }
+            }
+            if (!resolved && canLift) {
+              ant.y = clamp(ant.y + yUpDelta, 2, WORLD.HEIGHT_MM - 4);
+              movedXY.add(ant);
+              if (!antOverlapsObject(ant, obj, 0)) resolved = true;
+            }
+          } else {
+            const liftPreferred =
+              iter >= 4 ||
+              (onSurf
+                ? Math.abs(yUpDelta) < Math.min(minZCost, 1.35)
+                : Math.abs(yUpDelta) < minZCost - 0.15);
+
+            if (canLift && liftPreferred) {
+              ant.y = clamp(ant.y + yUpDelta, 2, WORLD.HEIGHT_MM - 4);
+              movedXY.add(ant);
+              if (!antOverlapsObject(ant, obj, 0)) resolved = true;
+            } else if (zChoices.length > 0 && Math.abs(zChoices[0]) <= 2.4) {
+              const dz = zChoices[0];
+              const saved = saveAntZState(ant);
+              if (
+                Math.abs(shiftAntZ(ant, dz, lockSurfacePlaneZ, false)) >= Math.abs(dz) - 0.02 &&
+                !antOverlapsObject(ant, obj, 0)
+              ) {
+                resolved = true;
+              } else if (antOverlapsObject(ant, obj, 0)) {
+                restoreAntZState(ant, saved);
+              }
+            }
+            if (!resolved && canLift) {
+              ant.y = clamp(ant.y + yUpDelta, 2, WORLD.HEIGHT_MM - 4);
+              movedXY.add(ant);
+              if (!antOverlapsObject(ant, obj, 0)) resolved = true;
+            }
           }
         }
 

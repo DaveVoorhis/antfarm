@@ -1094,6 +1094,8 @@ export class FormicariumScene {
     for (const b of broodList) {
       if (b.cb !== null && b.cb !== undefined) continue;
       alive.add(b.id);
+      const yaw = (hash2(b.id, 1, 811) - 0.5) * 0.9;
+      const pitch = (hash2(b.id, 2, 811) - 0.5) * 0.28;
       let entry = this.broodMeshes.get(b.id);
       if (!entry || entry.stage !== b.s) {
         if (entry) this.entityRoot.remove(entry.group);
@@ -1103,16 +1105,24 @@ export class FormicariumScene {
         if (b.s === 0) {
           main = new THREE.Mesh(this._props.geo.egg, this._props.mat.egg);
           main.scale.setScalar(0.95);
+          main.rotation.set(pitch, yaw, (hash2(b.id, 3, 811) - 0.5) * 0.36);
         } else if (b.s === 1) {
           main = new THREE.Mesh(this._props.geo.larva, this._props.mat.larva);
-          main.rotation.z = Math.PI * 0.28;
+          const mouth = new THREE.Mesh(this._props.geo.larvaMouth, this._props.mat.larvaMouth);
+          const setae = new THREE.Mesh(this._props.geo.larvaSetae, this._props.mat.larvaSetae);
+          main.add(mouth, setae);
+          main.rotation.set(pitch * 0.65, yaw * 0.85, Math.PI * 0.16);
         } else {
-          main = new THREE.Mesh(this._props.geo.pupa, this._props.mat.pupaEarly);
+          main = new THREE.Mesh(this._props.geo.pupa, this._props.mat.pupaStage0);
           main.scale.setScalar(1.22);
+          main.rotation.set(0, yaw * 0.72, 0);
           eyes = [];
           for (const side of [-1, 1]) {
-            const eye = new THREE.Mesh(this._props.geo.pupaEye, this._props.mat.pupaEye);
-            eye.position.set(1.06, -0.04, side * 0.27);
+            const eye = new THREE.Mesh(this._props.geo.pupaEye, this._props.mat.pupaEyeEarly);
+            eye.position.set(1.01, -0.09, side * 0.29);
+            eye.scale.set(0.085, 0.115, 0.045);
+            eye.rotation.y = side * -0.18;
+            eye.rotation.x = side * 0.16;
             main.add(eye);
             eyes.push(eye);
           }
@@ -1128,15 +1138,31 @@ export class FormicariumScene {
       entry.group.position.set(b.x - HALF_W, HALF_H - b.y, zOff);
       if (b.s === 1) {
         const sz = 0.85 + b.p * 0.45;
-        entry.group.scale.setScalar(sz);
-        entry.group.rotation.z = Math.sin(timeSec * 1.8 + b.id * 2.1) * 0.08;
+        const peristalsis = 1.0 + Math.sin(timeSec * 1.9 + b.id * 2.3) * 0.024;
+        entry.group.scale.set(sz * peristalsis, sz / Math.sqrt(peristalsis), sz);
+        entry.group.rotation.z = Math.sin(timeSec * 1.8 + b.id * 2.1) * 0.07;
       } else if (b.s === 2) {
-        // Exarate pupa matures visually from ivory -> pale amber -> golden-tan
+        // Exarate pupa progresses milky-white -> creamy-ivory -> honey-tan -> callow amber-ochre
         entry.main.material =
-          b.p > 0.68 ? this._props.mat.pupaLate : b.p > 0.34 ? this._props.mat.pupaMid : this._props.mat.pupaEarly;
+          b.p >= 0.75
+            ? this._props.mat.pupaStage3
+            : b.p >= 0.50
+            ? this._props.mat.pupaStage2
+            : b.p >= 0.25
+            ? this._props.mat.pupaStage1
+            : this._props.mat.pupaStage0;
         if (entry.eyes) {
-          const showEyes = b.p > 0.30;
-          for (const e of entry.eyes) e.visible = showEyes;
+          const showEyes = b.p > 0.25;
+          const eyeMat =
+            b.p > 0.70
+              ? this._props.mat.pupaEyeLate
+              : b.p > 0.48
+              ? this._props.mat.pupaEyeMid
+              : this._props.mat.pupaEyeEarly;
+          for (const e of entry.eyes) {
+            e.visible = showEyes;
+            e.material = eyeMat;
+          }
         }
       }
     }
@@ -1156,7 +1182,8 @@ export class FormicariumScene {
     const halfVisH = (HALF_H / Math.max(1, cs.zoom)) * 1.32;
     const viewX = cs.panX;
     const viewY = -cs.panY;
-    const macroZoom = cs.zoom >= 1.75;
+    const allowWorkerMacro =
+      cs.zoom >= 1.25 || (this.renderer.domElement.width >= 1200 && list.length <= 45);
 
     if (!isDead) {
       this._antStateById.clear();
@@ -1182,7 +1209,8 @@ export class FormicariumScene {
       const wx = a.x - HALF_W;
       const wy = HALF_H - a.y;
       const inView = Math.abs(wx - viewX) <= halfVisW && Math.abs(wy - viewY) <= halfVisH;
-      entry.rig.setDetailLevel(macroZoom && inView);
+      const isQueen = a.c === 0;
+      entry.rig.setDetailLevel(isQueen || (inView && allowWorkerMacro));
       const carriedDims = !isDead && carriedFoodDimsByAntId ? carriedFoodDimsByAntId.get(a.id) || null : null;
       entry.rig.update(
         isDead

@@ -529,26 +529,26 @@ export function createLoftY(rings, radialSegs = 14, opts = {}) {
  */
 export function createCurvedMandibleGeometry(side, isQueen = false, detail = 'macro') {
   const isMacro = detail === 'macro';
-  const len = isQueen ? 0.215 : 0.195;
-  const ringCount = isMacro ? 10 : 5;
-  const radSegs = isMacro ? 10 : 6;
+  const len = isQueen ? 0.222 : 0.200;
+  const ringCount = isMacro ? 14 : 7;
+  const radSegs = isMacro ? 12 : 8;
   const rings = [];
 
   for (let i = 0; i < ringCount; i++) {
     const t = i / (ringCount - 1);
     const x = t * len;
-    const y = -len * (0.04 * t + 0.22 * t * t);
+    const y = -len * (0.04 * t + 0.23 * t * t);
     const z = -side * len * (0.06 * t + 0.42 * t * t);
 
     // Broad triangular harvester blade: thick condyle -> wide spooned blade -> hooked apex
     const bladeProfile = t < 0.18
-      ? lerp(0.55, 0.92, t / 0.18)
+      ? lerp(0.58, 0.94, t / 0.18)
       : t < 0.72
-      ? lerp(0.92, 1.0, (t - 0.18) / 0.54)
-      : lerp(1.0, 0.14, (t - 0.72) / 0.28);
+      ? lerp(0.94, 1.0, (t - 0.18) / 0.54)
+      : lerp(1.0, 0.16, (t - 0.72) / 0.28);
 
-    const ry = len * 0.25 * bladeProfile;
-    const rz = len * 0.115 * (1 - t * 0.52);
+    const ry = len * 0.28 * bladeProfile;
+    const rz = len * 0.13 * (1 - t * 0.48);
 
     rings.push({
       x,
@@ -571,13 +571,13 @@ export function createCurvedMandibleGeometry(side, isQueen = false, detail = 'ma
       const f = k / (toothCount - 1);
       const t = 0.28 + f * 0.66;
       const bx = t * len;
-      const by = -len * (0.04 * t + 0.22 * t * t) - len * 0.05;
-      const bz = -side * len * (0.06 * t + 0.42 * t * t) - side * len * 0.06;
+      const by = -len * (0.04 * t + 0.23 * t * t) - len * 0.055;
+      const bz = -side * len * (0.06 * t + 0.42 * t * t) - side * len * 0.065;
 
       // Apical tooth largest, proximal denticles smaller
-      const tLen = len * (0.11 + 0.13 * Math.pow(f, 1.4));
-      const tBase = len * (0.048 + 0.025 * f);
-      const tooth = new THREE.ConeGeometry(tBase, tLen, 4);
+      const tLen = len * (0.115 + 0.135 * Math.pow(f, 1.4));
+      const tBase = len * (0.050 + 0.026 * f);
+      const tooth = new THREE.ConeGeometry(tBase, tLen, 6);
       tooth.translate(0, tLen * 0.5, 0);
       // Point tooth inward toward midline (-side * Z) and slightly forward/down
       const dir = new THREE.Vector3(0.28 + f * 0.35, -0.35, -side * 0.92).normalize();
@@ -588,8 +588,8 @@ export function createCurvedMandibleGeometry(side, isQueen = false, detail = 'ma
     }
   } else {
     // Simplified triangular apical fang in standard LOD
-    const tooth = new THREE.ConeGeometry(len * 0.065, len * 0.20, 4);
-    tooth.translate(0, len * 0.10, 0);
+    const tooth = new THREE.ConeGeometry(len * 0.068, len * 0.21, 5);
+    tooth.translate(0, len * 0.105, 0);
     const dir = new THREE.Vector3(0.55, -0.35, -side * 0.85).normalize();
     tooth.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir));
     tooth.translate(len * 0.86, -len * 0.22, -side * len * 0.36);
