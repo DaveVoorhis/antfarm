@@ -6,6 +6,13 @@ import { World } from '../src/sim/world.mjs';
 import { Colony } from '../src/sim/colony.mjs';
 import { SimulationEngine } from '../src/sim/engine.mjs';
 import { BIO, DAY_SEC, thermalScale } from '../src/sim/biology.mjs';
+import {
+  getAntBodySpheres,
+  antsOverlap,
+  antOverlapsObject,
+  collectSolidObjects,
+  resolvePhysicalCollisions,
+} from '../src/sim/collision.mjs';
 import { getFoodDimensionsMM, getFoodMassScale, getFoodVisualVariant, FOOD_REST_OFFSET_MM } from '../public/js/food-visuals.js';
 
 function makeStarter(seed = 12345) {
@@ -3444,4 +3451,133 @@ test('Queen stability & worker posture in crowded royal chamber: no Z ping-pong,
   }
   assert.ok(flipsZ <= 2, `expected calm stationary queen with flipsZ <= 2, got ${flipsZ}`);
   assert.ok(maxQY - minQY < 0.35, `expected queen grounded without floor popping, dy=${(maxQY - minQY).toFixed(2)}`);
+});
+
+test('Queen 3D gaster envelope: dual-sphere collision, curved-wall/ceiling clearance, and live-style royal margins', () => {
+  const { rng, world, colony } = makeStarter(14004);
+  const env = { light: 0.15, phase: 'night', tempC: 21.5 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 50, 4.0, rng, false);
+  const royal = world.carveChamber('royal', entX + 20, entY + 49, 13.5, 5.6, false);
+  world._carveTunnelSegment(entX, entY + 49, royal.x - royal.rx * 0.5, royal.y, 4.0, rng, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+  world.moisture.fill(0.7);
+
+  // 1. Dual gaster spheres scale with physogastry and reach >= 5.8 mm behind queen.x when fed
+  const queen = colony.getQueen();
+  const floorY = world.getChamberFloorYMM(royal, royal.x);
+  queen.x = royal.x - 1.15;
+  queen.y = floorY - 0.95;
+  queen.z = 2.8;
+  queen.angle = Math.PI;
+  queen.headAngle = Math.PI;
+  queen.gasterAngle = Math.PI;
+  queen.facingLeft = true;
+  queen.surfacePlane = 0;
+  queen.turnProgress = -1;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 999;
+  queen.targetX = queen.x;
+  queen.targetY = queen.y;
+  queen.cropCarbs = 0;
+  queen.cropProtein = 0;
+  const unfedSpheres = getAntBodySpheres(queen);
+  assert.equal(unfedSpheres.length, 4, 'expected 4 spheres for queen (head, thorax, gaster, gasterTip)');
+  assert.deepEqual(unfedSpheres.map((s) => s.part), ['head', 'thorax', 'gaster', 'gasterTip']);
+
+  queen.cropCarbs = 0.6;
+  queen.cropProtein = 0.5;
+  const fedSpheres = getAntBodySpheres(queen);
+  assert.equal(fedSpheres.length, 4);
+  assert.ok(fedSpheres[2].r > unfedSpheres[2].r, 'expected main gaster sphere to grow with physogastry');
+  assert.ok(fedSpheres[3].r > unfedSpheres[3].r, 'expected tip gaster sphere to grow with physogastry');
+  const rearExtent = Math.max(...fedSpheres.map((s) => s.x + s.r - queen.x));
+  assert.ok(rearExtent >= 5.8, `expected fed queen rear sphere reach >= 5.8 mm, got ${rearExtent.toFixed(2)}`);
+
+  // Turning pose also emits 4 finite spheres
+  queen.turnProgress = 0.35;
+  queen.turnFromAngle = Math.PI;
+  queen.turnToAngle = 0;
+  queen.turnFromFacingLeft = true;
+  queen.turnToFacingLeft = false;
+  queen.turnDir = 1;
+  const turnSpheres = getAntBodySpheres(queen);
+  assert.equal(turnSpheres.length, 4);
+  for (const sp of turnSpheres) {
+    assert.ok(Number.isFinite(sp.x) && Number.isFinite(sp.y) && Number.isFinite(sp.z));
+  }
+  queen.turnProgress = -1;
+
+  // 2. Place engorged queen facing left near the curved right wall (matching live slot-b.antfarm)
+  queen.x = royal.x + royal.rx - 4.2;
+  queen.y = world.getChamberFloorYMM(royal, queen.x) - 0.95;
+  queen.targetX = queen.x;
+  queen.targetY = queen.y;
+  colony.sanitizeLoadedState(world);
+  for (let i = 0; i < 40; i++) {
+    colony.step(world, 0.05, rng, env, 1_700_000_000_000 + i * 50);
+  }
+  const s = 4.45;
+  const cropFull = Math.min(1, (queen.cropCarbs || 0) + (queen.cropProtein || 0));
+  const physo = 1 + cropFull * 0.26;
+  const gRx = 0.54 * physo * s;
+  const gRy = 0.36 * physo * s;
+  const dir = queen.facingLeft ? -1 : 1;
+  const ga = queen.gasterAngle ?? queen.angle;
+  const upX = Math.sin(queen.angle) * dir;
+  const upY = -Math.cos(queen.angle) * dir;
+  const gcX = queen.x - Math.cos(ga) * (0.65 * s) + upX * (0.2665 * s);
+  const gcY = queen.y - Math.sin(ga) * (0.65 * s) + upY * (0.2665 * s);
+  let hits = 0;
+  let samples = 0;
+  for (let u = -1; u <= 1; u += 0.1) {
+    for (let v = -1; v <= 1; v += 0.1) {
+      if (u * u + v * v > 1) continue;
+      samples++;
+      if (world.isSolidMM(gcX + u * gRx, gcY + v * gRy)) hits++;
+    }
+  }
+  assert.equal(hits, 0, `expected 0 solid hits across fed queen 3D gaster ellipse (${hits}/${samples})`);
+
+  // 3. Workers and stored food placed 4.5-5.5 mm behind the queen are resolved with 0 sphere overlaps
+  queen.x = royal.x - 1.0;
+  queen.y = world.getChamberFloorYMM(royal, queen.x) - 0.95;
+  queen.z = 2.0;
+  queen.angle = Math.PI;
+  queen.headAngle = Math.PI;
+  queen.gasterAngle = Math.PI;
+  queen.facingLeft = true;
+  queen.cropCarbs = 0.6;
+  queen.cropProtein = 0.5;
+  queen.targetX = queen.x;
+  queen.targetY = queen.y;
+  const wBehind = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  wBehind.x = queen.x + 4.8;
+  wBehind.y = world.getChamberFloorYMM(royal, wBehind.x) - 0.80;
+  wBehind.z = 2.0;
+  wBehind.angle = Math.PI;
+  wBehind.facingLeft = true;
+  wBehind.state = ANT_STATE.REST;
+  wBehind.stateTimer = 999;
+  wBehind.turnProgress = -1;
+  colony.food = [{
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: queen.x + 5.2,
+    y: world.getChamberFloorYMM(royal, queen.x + 5.2) - FOOD_REST_OFFSET_MM.seeds,
+    z: 2.0,
+    mass: 1.0, maxMass: 1.0, carbs: 1.0, protein: 0.35, water: 0.05,
+    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+  }];
+  resolvePhysicalCollisions(colony, world, 0.05, { iterations: 36 });
+  assert.equal(antsOverlap(queen, wBehind, 0), false, 'worker behind queen should not overlap dual gaster spheres');
+  const seedObj = collectSolidObjects(colony).find((o) => o.ref === colony.food[0]);
+  assert.ok(seedObj, 'expected stored seed solid object');
+  assert.equal(antOverlapsObject(queen, seedObj, 0), false, 'stored food behind queen should not overlap dual gaster spheres');
 });

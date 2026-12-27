@@ -5,6 +5,7 @@ import {
   getBroodZ,
   getCorpseZ,
   getAntBodyRadiusZ,
+  getAntGasterSoilProbes,
   getFoodBounds,
   getCorpseBounds,
   getWaterDishClimbProfile,
@@ -1093,7 +1094,11 @@ export class Colony {
     const postSolidObjects = collectSolidObjects(this);
     for (const ant of this.ants) {
       if (ant.state === ANT_STATE.DEAD) continue;
+      const prevSf = ant.surfacePlane || 0;
       this._updateSurfaceAttachment(ant, world, moveDt, postSolidObjects);
+      if ((ant.surfacePlane || 0) !== prevSf && ant.caste === CASTE.QUEEN) {
+        this._constrainBodyInOpenAir(ant, world, 0);
+      }
     }
     resolvePhysicalCollisions(this, world, moveDt, {
       solidObjects: postSolidObjects,
@@ -2061,8 +2066,9 @@ export class Colony {
     const headY = neckY + Math.sin(ha) * (0.36 * s * proj);
     const waistX = ant.x - Math.cos(testAngle) * (0.14 * s * proj);
     const waistY = ant.y - Math.sin(testAngle) * (0.14 * s * proj);
-    const gasterX = waistX - Math.cos(ga) * (0.72 * s * proj);
-    const gasterY = waistY - Math.sin(ga) * (0.72 * s * proj);
+    const gasterProbes = getAntGasterSoilProbes(ant, testAngle, ga);
+    const gasterX = gasterProbes[0].x;
+    const gasterY = gasterProbes[0].y;
     return {
       s,
       neckX,
@@ -2073,7 +2079,20 @@ export class Colony {
       waistY,
       gasterX,
       gasterY,
+      gasterProbes,
     };
+  }
+
+  _isGasterSolid(pts, world) {
+    if (!world) return false;
+    const probes = pts.gasterProbes;
+    if (probes && probes.length > 0) {
+      for (const p of probes) {
+        if (world.isSolidMM(p.x, p.y)) return true;
+      }
+      return false;
+    }
+    return world.isSolidMM(pts.gasterX, pts.gasterY);
   }
 
   _syncCarriedObject(ant) {
@@ -2142,13 +2161,18 @@ export class Colony {
       ant.stateTimer -= dtSec;
       if (distToRoyal < royal.rx * 0.65 && ant.stateTimer <= 0) {
         // Settle calmly on royal chamber floor; make rare gentle shifts every 45-90s
-        let tx = royal.x + rng.range(-royal.rx * 0.35, royal.rx * 0.35);
+        const maxOff = Math.max(1.5, Math.min(royal.rx * 0.30, royal.rx - 7.5));
+        let tx = royal.x + rng.range(-maxOff, maxOff);
         let floorY = world.getChamberFloorYMM(royal, tx);
         const ceilY = world.findCeilingYMM(tx, floorY - 1.0, royal.ry + 4.0);
-        const tight = ceilY !== null && floorY - ceilY < 3.2;
+        const tight = ceilY !== null && floorY - ceilY < 4.6;
         const sideBlocked =
-          world.isSolidMM(tx + 3.0, floorY - QUEEN_FOOT_MM) ||
-          world.isSolidMM(tx - 3.0, floorY - QUEEN_FOOT_MM);
+          world.isSolidMM(tx + 6.2, floorY - QUEEN_FOOT_MM) ||
+          world.isSolidMM(tx - 6.2, floorY - QUEEN_FOOT_MM) ||
+          world.isSolidMM(tx + 6.2, floorY - 2.6) ||
+          world.isSolidMM(tx - 6.2, floorY - 2.6) ||
+          world.isSolidMM(tx + 3.5, floorY - 4.0) ||
+          world.isSolidMM(tx - 3.5, floorY - 4.0);
         if (tight || sideBlocked) {
           tx = royal.x;
           floorY = royalCenterFloor;
@@ -2216,12 +2240,12 @@ export class Colony {
       const backDirX = -Math.cos(ant.gasterAngle ?? ant.angle);
       const backDirY = -Math.sin(ant.gasterAngle ?? ant.angle);
       let eggX = royal
-        ? clamp(pts.gasterX + backDirX * 0.95, royal.x - royal.rx * 0.65, royal.x + royal.rx * 0.65)
-        : pts.gasterX + backDirX * 0.95;
+        ? clamp(pts.gasterX + backDirX * 0.45, royal.x - royal.rx * 0.72, royal.x + royal.rx * 0.72)
+        : pts.gasterX + backDirX * 0.45;
       let eggY = royal ? world.getChamberFloorYMM(royal, eggX) - 0.55 : ant.y + backDirY * 0.4 + 0.6;
       if (world.isSolidMM(eggX, eggY)) {
         eggX = royal
-          ? clamp(pts.gasterX, royal.x - royal.rx * 0.65, royal.x + royal.rx * 0.65)
+          ? clamp(pts.gasterX, royal.x - royal.rx * 0.72, royal.x + royal.rx * 0.72)
           : pts.gasterX;
         eggY = royal ? world.getChamberFloorYMM(royal, eggX) - 0.55 : ant.y + 0.6;
       }
@@ -5247,7 +5271,7 @@ export class Colony {
     const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
     const sf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
     const onSurface = Boolean(world && sf === 0 && ant.y <= world.getSurfaceYMM(ant.x) + 2.2);
-    const headReach = isQueen ? 2.1 : 1.35;
+    const headReach = isQueen ? 2.8 : 1.35;
     const dish = world?.waterDish || null;
     const dishHalfW = dish ? dish.widthMM * 0.5 : 0;
     const onDishRimNow =
@@ -5307,7 +5331,7 @@ export class Colony {
       const zDir = -turnDir;
       const zEndLim = isQueen ? 2.95 : 3.65;
       const availZ = zDir > 0 ? Math.max(0, zEndLim - curZ) : Math.max(0, curZ + zEndLim);
-      const desiredR = isQueen ? 1.95 : 2.00;
+      const desiredR = isQueen ? (curZ > 1.0 ? 2.15 : 1.95) : 2.00;
       turnRadius = clamp(availZ * 0.5, isQueen ? 1.35 : 1.30, desiredR);
       if (world) {
         const rawAhead = probeClearDist(Math.cos(fromA), Math.sin(fromA), turnRadius + headReach, onSurface);
@@ -5479,7 +5503,7 @@ export class Colony {
       if (world) {
         if (world.isSolidMM(nx, ny)) return false;
         const pts = this.getAntSegmentPoints({ ...ant, x: nx, y: ny });
-        if (world.isSolidMM(pts.headX, pts.headY) || world.isSolidMM(pts.gasterX, pts.gasterY)) {
+        if (world.isSolidMM(pts.headX, pts.headY) || this._isGasterSolid(pts, world)) {
           return false;
         }
       }
@@ -5838,10 +5862,11 @@ export class Colony {
           }
 
           const checkY = Math.min(ant.y, standY - 1.2);
-          const leftW = world.findSideWallXMM(ant.x, checkY, -1, 5.0);
-          const rightW = world.findSideWallXMM(ant.x, checkY, 1, 5.0);
-          const openWidth = (rightW ?? ant.x + 5.0) - (leftW ?? ant.x - 5.0);
-          const minRestWidth = isQueen ? 7.2 : 5.0;
+          const wallLook = isQueen ? 6.5 : 5.0;
+          const leftW = world.findSideWallXMM(ant.x, checkY, -1, wallLook);
+          const rightW = world.findSideWallXMM(ant.x, checkY, 1, wallLook);
+          const openWidth = (rightW ?? ant.x + wallLook) - (leftW ?? ant.x - wallLook);
+          const minRestWidth = isQueen ? 9.5 : 5.0;
 
           if (openWidth >= minRestWidth) {
             settledHorizontally = true;
@@ -5852,7 +5877,7 @@ export class Colony {
             const nextAng = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, targetRestAngle), -maxTurn, maxTurn));
             const testPts = this.getAntSegmentPoints(ant, nextAng, nextAng, nextAng);
             const hBlk = world.isSolidMM(testPts.headX, testPts.headY);
-            const gBlk = world.isSolidMM(testPts.gasterX, testPts.gasterY);
+            const gBlk = this._isGasterSolid(testPts, world);
             if (!hBlk && !gBlk) {
               ant.angle = nextAng;
             } else {
@@ -5862,7 +5887,7 @@ export class Colony {
                 if (!world.isSolidMM(nx, ant.y)) {
                   ant.x = nx;
                   const retryPts = this.getAntSegmentPoints(ant, nextAng, nextAng, nextAng);
-                  if (!world.isSolidMM(retryPts.headX, retryPts.headY) && !world.isSolidMM(retryPts.gasterX, retryPts.gasterY)) {
+                  if (!world.isSolidMM(retryPts.headX, retryPts.headY) && !this._isGasterSolid(retryPts, world)) {
                     ant.angle = nextAng;
                   }
                 }
@@ -5889,7 +5914,7 @@ export class Colony {
             const nx = ant.x + clamp(targetX - ant.x, -3.5 * moveDt, 3.5 * moveDt);
             if (!world.isSolidMM(nx, ant.y)) {
               const p = this.getAntSegmentPoints({ ...ant, x: nx });
-              if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+              if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
                 ant.x = nx;
               }
             }
@@ -6086,7 +6111,7 @@ export class Colony {
           // Phase 1: ease speed down smoothly to curve speed before entering the tight circular U-turn
           ant.speed = Math.max(0, ant.speed - decel * moveDt);
           const brakeStep = ant.speed * moveDt;
-          if (onDishClimb) {
+          if (inDishFootprint) {
             const nextS = clamp(dishProj.s + prevDir * brakeStep, 0, dishProf.total);
             const brk = sampleWaterDishProfile(dishProf, nextS, prevDir);
             if (!world.isSolidMM(brk.x, brk.y)) {
@@ -6766,7 +6791,7 @@ export class Colony {
         const revPts = this.getAntSegmentPoints(ant, revA, revA, revA);
         const fitsBody =
           !world.isSolidMM(ant.x, ant.y) &&
-          ((revAheadOpen && !world.isSolidMM(revPts.headX, revPts.headY) && !world.isSolidMM(revPts.gasterX, revPts.gasterY)) ||
+          ((revAheadOpen && !world.isSolidMM(revPts.headX, revPts.headY) && !this._isGasterSolid(revPts, world)) ||
             Math.abs(turnNeeded) > 2.1);
         if (fitsBody) {
           const turnEntrySpeed = isQueen ? 1.4 : 2.5;
@@ -7238,7 +7263,7 @@ export class Colony {
       }
       const candGaster = wrapAngle(ant.gasterAngle + angleDiff(ant.gasterAngle, ant.angle) * Math.min(1, moveDt * 2.0));
       const pG = this.getAntSegmentPoints(ant, ant.angle, ant.headAngle, candGaster);
-      if (!world.isSolidMM(pG.gasterX, pG.gasterY)) {
+      if (!this._isGasterSolid(pG, world)) {
         ant.gasterAngle = candGaster;
       }
     }
@@ -7251,7 +7276,7 @@ export class Colony {
     let pts = this.getAntSegmentPoints(ant);
     const bodyBlocked =
       world.isSolidMM(pts.headX, pts.headY) ||
-      world.isSolidMM(pts.gasterX, pts.gasterY) ||
+      this._isGasterSolid(pts, world) ||
       world.isSolidMM(pts.neckX, pts.neckY) ||
       world.isSolidMM(pts.waistX, pts.waistY);
 
@@ -7284,18 +7309,18 @@ export class Colony {
             }
           }
           p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
-          if (world.isSolidMM(p.gasterX, p.gasterY)) {
+          if (this._isGasterSolid(p, world)) {
             for (const off of gasterFlexOffsets) {
               const testGa = wrapAngle(ant.angle + off);
               const tp = this.getAntSegmentPoints(ant, ant.angle, bestHa, testGa);
-              if (!world.isSolidMM(tp.gasterX, tp.gasterY)) {
+              if (!this._isGasterSolid(tp, world)) {
                 bestGa = testGa;
                 break;
               }
             }
           }
           p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
-          if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+          if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
             ant.headAngle = bestHa;
             ant.gasterAngle = bestGa;
             clearedByLift = true;
@@ -7330,18 +7355,18 @@ export class Colony {
                 }
               }
               p = this.getAntSegmentPoints(ant, testA, bestHa, bestGa);
-              if (world.isSolidMM(p.gasterX, p.gasterY)) {
+              if (this._isGasterSolid(p, world)) {
                 for (const off of gasterFlexOffsets) {
                   const testGa = wrapAngle(testA + off);
                   const tp = this.getAntSegmentPoints(ant, testA, bestHa, testGa);
-                  if (!world.isSolidMM(tp.gasterX, tp.gasterY)) {
+                  if (!this._isGasterSolid(tp, world)) {
                     bestGa = testGa;
                     break;
                   }
                 }
               }
               p = this.getAntSegmentPoints(ant, testA, bestHa, bestGa);
-              if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+              if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
                 ant.angle = testA;
                 ant.headAngle = bestHa;
                 ant.gasterAngle = bestGa;
@@ -7375,18 +7400,18 @@ export class Colony {
                 }
               }
               p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
-              if (world.isSolidMM(p.gasterX, p.gasterY)) {
+              if (this._isGasterSolid(p, world)) {
                 for (const off of gasterFlexOffsets) {
                   const testGa = wrapAngle(ant.angle + off);
                   const tp = this.getAntSegmentPoints(ant, ant.angle, bestHa, testGa);
-                  if (!world.isSolidMM(tp.gasterX, tp.gasterY)) {
+                  if (!this._isGasterSolid(tp, world)) {
                     bestGa = testGa;
                     break;
                   }
                 }
               }
               p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
-              if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+              if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
                 ant.headAngle = bestHa;
                 ant.gasterAngle = bestGa;
                 clearedByLift = true;
@@ -7406,7 +7431,7 @@ export class Colony {
             if (world.isSolidMM(ant.x, ly)) continue;
             ant.y = ly;
             const p = this.getAntSegmentPoints(ant);
-            if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+            if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
               clearedByLift = true;
               break;
             }
@@ -7457,7 +7482,7 @@ export class Colony {
             ant.x = bx;
             ant.y = by;
             const p = this.getAntSegmentPoints(ant);
-            if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+            if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
               clearedByBackstep = true;
               break;
             }
@@ -7479,9 +7504,10 @@ export class Colony {
 
       // Same gentle forward nudge + waist flex if gaster touches wall behind
       pts = this.getAntSegmentPoints(ant);
-      if (world.isSolidMM(pts.gasterX, pts.gasterY)) {
+      if (this._isGasterSolid(pts, world)) {
         let clearedByForward = false;
-        for (const fwd of [0.5, 0.9, 1.4, 2.0]) {
+        const fwdDists = ant.caste === CASTE.QUEEN ? [0.5, 0.9, 1.4, 2.0, 2.8, 3.6] : [0.5, 0.9, 1.4, 2.0];
+        for (const fwd of fwdDists) {
           const fx = clamp(ant.x + Math.cos(ant.angle) * fwd, 3, WORLD.WIDTH_MM - 3);
           const fy = clamp(ant.y + Math.sin(ant.angle) * fwd, 2, WORLD.HEIGHT_MM - 4);
           if (world.isSolidMM(fx, fy)) continue;
@@ -7490,7 +7516,14 @@ export class Colony {
           ant.x = fx;
           ant.y = fy;
           const p = this.getAntSegmentPoints(ant);
-          if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+          if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
+            if (
+              ant.caste === CASTE.QUEEN &&
+              dist(prevX, prevY, ant.targetX, ant.targetY) < 2.5 &&
+              (ant.targetX - ant.x) * Math.cos(ant.angle) < 0
+            ) {
+              ant.targetX = ant.x;
+            }
             clearedByForward = true;
             break;
           }
@@ -7502,7 +7535,7 @@ export class Colony {
           for (const off of offsets) {
             const testGa = wrapAngle(ant.angle + off);
             const p = this.getAntSegmentPoints(ant, ant.angle, ant.headAngle, testGa);
-            if (!world.isSolidMM(p.gasterX, p.gasterY)) {
+            if (!this._isGasterSolid(p, world)) {
               ant.gasterAngle = testGa;
               break;
             }
@@ -7512,17 +7545,17 @@ export class Colony {
 
       // Only adjust thorax axis within +-0.48*PI (never reversing 180°!) if still clipped sideways
       pts = this.getAntSegmentPoints(ant);
-      if (world.isSolidMM(pts.headX, pts.headY) || world.isSolidMM(pts.gasterX, pts.gasterY)) {
+      if (world.isSolidMM(pts.headX, pts.headY) || this._isGasterSolid(pts, world)) {
         let clearedByOffset = false;
         if (isUnderground) {
           const prevX = ant.x;
           const prevY = ant.y;
-          for (const lift of [0.25, 0.5, 0.8, 1.2]) {
-            const ly = clamp(prevY - lift, 2, WORLD.HEIGHT_MM - 4);
+          for (const dy of [-0.25, 0.25, -0.5, 0.5, -0.8, 0.8, -1.2]) {
+            const ly = clamp(prevY + dy, 2, WORLD.HEIGHT_MM - 4);
             if (world.isSolidMM(prevX, ly)) continue;
             ant.y = ly;
             const p = this.getAntSegmentPoints(ant);
-            if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+            if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
               clearedByOffset = true;
               break;
             }
@@ -7534,7 +7567,7 @@ export class Colony {
               if (world.isSolidMM(lx, prevY)) continue;
               ant.x = lx;
               const p = this.getAntSegmentPoints(ant);
-              if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+              if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
                 clearedByOffset = true;
                 break;
               }
@@ -7552,11 +7585,11 @@ export class Colony {
           for (const off of axisOffsets) {
             const testA = wrapAngle(ant.angle + off);
             const p = this.getAntSegmentPoints(ant, testA, testA, testA);
-            if (!world.isSolidMM(p.headX, p.headY) && !world.isSolidMM(p.gasterX, p.gasterY)) {
+            if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
               // Smooth partial alignment or immediate clearance if needed
               const blend = wrapAngle(ant.angle + angleDiff(ant.angle, testA) * 0.45);
               const pb = this.getAntSegmentPoints(ant, blend, blend, blend);
-              if (!world.isSolidMM(pb.headX, pb.headY) && !world.isSolidMM(pb.gasterX, pb.gasterY)) {
+              if (!world.isSolidMM(pb.headX, pb.headY) && !this._isGasterSolid(pb, world)) {
                 ant.angle = blend;
                 ant.headAngle = blend;
                 ant.gasterAngle = blend;
@@ -8276,6 +8309,14 @@ export class Colony {
     }
     for (let i = 0; i < 15; i++) {
       if (!this._stepEntityGravity(world, 0.5)) break;
+    }
+    if (queen && queen.state !== ANT_STATE.DEAD) {
+      const wasNearTarget = dist(queen.x, queen.y, queen.targetX, queen.targetY) < 2.0;
+      this._constrainBodyInOpenAir(queen, world, 0);
+      if (wasNearTarget) {
+        queen.targetX = queen.x;
+        queen.targetY = queen.y;
+      }
     }
     resolvePhysicalCollisions(this, world, 0.1, { iterations: 6 });
   }

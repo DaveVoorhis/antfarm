@@ -47,8 +47,128 @@ export function getCorpseZ(c) {
   return -0.6;
 }
 
+export function getAntGasterGeometry(ant) {
+  const isQueen = ant?.caste === CASTE.QUEEN;
+  const s = isQueen ? 4.45 : 2.75;
+  const cropFull = clamp((ant?.cropCarbs || 0) + (ant?.cropProtein || 0), 0, 1);
+  const physo = 1.0 + cropFull * 0.26;
+  if (!isQueen) {
+    return {
+      isQueen: false,
+      s,
+      physo,
+      waistDist: 0.14 * s,
+      centerOff: 0.46 * s,
+      dorsalMM: 0.22,
+      tipDist: 0.72 * s,
+      rxMM: 0.39 * physo * s,
+      ryMM: 0.25 * physo * s,
+      rzMM: 0.27 * physo * s,
+      mainOff: 0.46 * s,
+      mainR: 0.64,
+      tipOff: 0.46 * s,
+      tipDorsalMM: 0.22,
+      tipR: 0.64,
+    };
+  }
+  return {
+    isQueen: true,
+    s,
+    physo,
+    waistDist: 0.14 * s,
+    centerOff: 0.51 * s,
+    dorsalMM: 1.15,
+    tipDist: (0.51 + 0.51 * physo) * s,
+    rxMM: 0.54 * physo * s,
+    ryMM: 0.36 * physo * s,
+    rzMM: 0.39 * physo * s,
+    mainOff: (0.51 - 0.06 * physo) * s,
+    mainR: clamp(1.38 * physo, 1.38, 1.72),
+    tipOff: (0.51 + 0.335 * physo) * s,
+    tipDorsalMM: 0.98,
+    tipR: clamp(0.98 * physo, 0.98, 1.22),
+  };
+}
+
 export function getAntBodyRadiusZ(ant) {
-  return ant?.caste === CASTE.QUEEN ? 1.15 : 0.64;
+  return ant?.caste === CASTE.QUEEN ? getAntGasterGeometry(ant).mainR : 0.64;
+}
+
+export function getAntGasterSoilProbes(
+  ant,
+  testAngle = ant.angle,
+  testGasterAngle = ant.gasterAngle,
+  overridePos = null
+) {
+  const g = getAntGasterGeometry(ant);
+  const bx = overridePos ? overridePos.x : ant.x;
+  const by = overridePos ? overridePos.y : ant.y;
+  const ang = wrapAngle(testAngle ?? ant.angle ?? 0);
+  const ga = wrapAngle(testGasterAngle ?? ang);
+  const proj =
+    ant.turnProgress >= 0 && ant.turnProgress <= 1
+      ? Math.max(0.22, Math.abs(Math.cos(ant.turnProgress * Math.PI)))
+      : 1;
+  const waistX = bx - Math.cos(ang) * (g.waistDist * proj);
+  const waistY = by - Math.sin(ang) * (g.waistDist * proj);
+  const cosG = Math.cos(ga);
+  const sinG = Math.sin(ga);
+
+  if (!g.isQueen) {
+    return [
+      {
+        x: waistX - cosG * (g.tipDist * proj),
+        y: waistY - sinG * (g.tipDist * proj),
+      },
+    ];
+  }
+
+  const rx = g.rxMM * proj;
+  const ry = g.ryMM * proj;
+  if ((ant.surfacePlane || 0) !== 0) {
+    const gcX = waistX - cosG * (g.centerOff * proj);
+    const gcY = waistY - sinG * (g.centerOff * proj);
+    const perpX = -sinG;
+    const perpY = cosG;
+    const flankR = g.mainR * 0.85 * proj;
+    return [
+      { x: gcX - cosG * (rx * 0.96), y: gcY - sinG * (rx * 0.96) },
+      { x: gcX + perpX * flankR, y: gcY + perpY * flankR },
+      { x: gcX - perpX * flankR, y: gcY - perpY * flankR },
+      { x: gcX - cosG * (rx * 0.62) + perpX * (flankR * 0.72), y: gcY - sinG * (rx * 0.62) + perpY * (flankR * 0.72) },
+      { x: gcX - cosG * (rx * 0.62) - perpX * (flankR * 0.72), y: gcY - sinG * (rx * 0.62) - perpY * (flankR * 0.72) },
+    ];
+  }
+
+  const upSign = ant.facingLeft ? -1 : 1;
+  const upX = sinG * upSign;
+  const upY = -cosG * upSign;
+  const dOff = g.dorsalMM * proj;
+  const gcX = waistX - cosG * (g.centerOff * proj) + upX * dOff;
+  const gcY = waistY - sinG * (g.centerOff * proj) + upY * dOff;
+  return [
+    { x: gcX - cosG * (rx * 0.96), y: gcY - sinG * (rx * 0.96) },
+    { x: gcX - cosG * (rx * 0.80) - upX * (ry * 0.58), y: gcY - sinG * (rx * 0.80) - upY * (ry * 0.58) },
+    { x: gcX - cosG * (rx * 0.66) - upX * (ry * 0.72), y: gcY - sinG * (rx * 0.66) - upY * (ry * 0.72) },
+    { x: gcX - cosG * (rx * 0.65) + upX * (ry * 0.62), y: gcY - sinG * (rx * 0.65) + upY * (ry * 0.62) },
+    { x: gcX + upX * (ry * 0.85), y: gcY + upY * (ry * 0.85) },
+    { x: gcX - cosG * (rx * 0.34) - upX * (ry * 0.92), y: gcY - sinG * (rx * 0.34) - upY * (ry * 0.92) },
+  ];
+}
+
+export function isAntGasterSoilBlocked(
+  ant,
+  world,
+  testAngle = ant.angle,
+  testGasterAngle = ant.gasterAngle,
+  overridePos = null
+) {
+  if (!world) return false;
+  const probes = getAntGasterSoilProbes(ant, testAngle, testGasterAngle, overridePos);
+  for (const p of probes) {
+    if (world.isSolidMM(p.x, p.y)) return true;
+  }
+  return false;
 }
 
 function isAntZLocked(ant, lockSurfacePlaneZ) {
@@ -122,16 +242,19 @@ export function getAntBodySpheres(ant, overridePos = null) {
   const isTurning = (ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1;
   const onSurfacePlane = (ant.surfacePlane || 0) !== 0;
 
+  const g = getAntGasterGeometry(ant);
   const headR = isQueen ? 0.86 : 0.50;
   const thoraxR = isQueen ? 0.86 : 0.44;
-  const gasterR = isQueen ? 1.15 : 0.64;
+  const gasterR = g.mainR;
   const dorsalMM = onSurfacePlane ? 0 : isQueen ? 0.62 : 0.22;
+  const gDorsalMM = onSurfacePlane ? 0 : g.dorsalMM;
+  const gTipDorsalMM = onSurfacePlane ? 0 : g.tipDorsalMM;
 
   const neckDist = 0.34 * s;
   const headOff = (isQueen ? 0.17 : 0.14) * s;
   const thoraxOff = 0.08 * s;
-  const waistDist = 0.14 * s;
-  const gasterOff = (isQueen ? 0.50 : 0.46) * s;
+  const waistDist = g.waistDist;
+  const gasterOff = g.mainOff;
 
   if (isTurning) {
     const tp = clamp(ant.turnProgress, 0, 1);
@@ -187,15 +310,24 @@ export function getAntBodySpheres(ant, overridePos = null) {
     const wsLZ = Math.sin(yawThorax) * waistDist;
     const gsP = toSim(
       wsLX - Math.cos(yawGaster) * gasterOff,
-      dorsalMM,
+      gDorsalMM,
       wsLZ + Math.sin(yawGaster) * gasterOff
     );
 
-    return [
+    const out = [
       { part: 'head', x: hdP.x, y: hdP.y, z: hdP.z, r: headR },
       { part: 'thorax', x: thP.x, y: thP.y, z: thP.z, r: thoraxR },
       { part: 'gaster', x: gsP.x, y: gsP.y, z: gsP.z, r: gasterR },
     ];
+    if (isQueen) {
+      const gtP = toSim(
+        wsLX - Math.cos(yawGaster) * g.tipOff,
+        gTipDorsalMM,
+        wsLZ + Math.sin(yawGaster) * g.tipOff
+      );
+      out.push({ part: 'gasterTip', x: gtP.x, y: gtP.y, z: gtP.z, r: g.tipR });
+    }
+    return out;
   }
 
   // Non-turning articulated pose
@@ -214,14 +346,22 @@ export function getAntBodySpheres(ant, overridePos = null) {
 
   const waistX = baseX - Math.cos(angle) * waistDist;
   const waistY = baseY - Math.sin(angle) * waistDist;
-  const gasterX = waistX - Math.cos(ga) * gasterOff + upX;
-  const gasterY = waistY - Math.sin(ga) * gasterOff + upY;
+  const gUpX = Math.sin(ga) * upSign;
+  const gUpY = -Math.cos(ga) * upSign;
+  const gasterX = waistX - Math.cos(ga) * gasterOff + gUpX * gDorsalMM;
+  const gasterY = waistY - Math.sin(ga) * gasterOff + gUpY * gDorsalMM;
 
-  return [
+  const out = [
     { part: 'head', x: headX, y: headY, z: baseZ, r: headR },
     { part: 'thorax', x: thX, y: thY, z: baseZ, r: thoraxR },
     { part: 'gaster', x: gasterX, y: gasterY, z: baseZ, r: gasterR },
   ];
+  if (isQueen) {
+    const gtX = waistX - Math.cos(ga) * g.tipOff + gUpX * gTipDorsalMM;
+    const gtY = waistY - Math.sin(ga) * g.tipOff + gUpY * gTipDorsalMM;
+    out.push({ part: 'gasterTip', x: gtX, y: gtY, z: baseZ, r: g.tipR });
+  }
+  return out;
 }
 
 export function getFoodBounds(f) {
@@ -759,7 +899,7 @@ export function computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, ants, w
   const zLim = isQueen ? QUEEN_Z_LIMIT : 3.8;
   const curZ = ant.z ?? 0;
   const antRadZ = getAntBodyRadiusZ(ant);
-  const antRadXY = isQueen ? 1.15 : 0.64;
+  const antRadXY = isQueen ? antRadZ : 0.64;
   const lookAhead = isQueen ? 7.5 : 9.0;
   const dLen = Math.hypot(dirX, dirY) || 1;
   const nx = dirX / dLen;
@@ -799,7 +939,7 @@ export function computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, ants, w
     const dx = other.x - ant.x;
     const dy = other.y - ant.y;
     const fwd = dx * nx + dy * ny;
-    const otherLen = other.caste === CASTE.QUEEN ? 3.5 : 2.0;
+    const otherLen = other.caste === CASTE.QUEEN ? 6.0 : 2.0;
     if (fwd < -(otherLen + 0.8) || fwd > lookAhead + otherLen) continue;
     const lat = Math.abs(dx * px + dy * py);
     const oRad = getAntBodyRadiusZ(other);
@@ -892,7 +1032,7 @@ export function clampStepAgainstObstacles(
   if (ants) {
     for (const other of ants) {
       if (other.id === ant.id || other.state === ANT_STATE.DEAD) continue;
-      if (Math.abs(other.x - prevX) > 6.0 || Math.abs(other.y - prevY) > 5.0) continue;
+      if (Math.abs(other.x - prevX) > 11.5 || Math.abs(other.y - prevY) > 9.5) continue;
       const oSpheres = getAntBodySpheres(other);
       let maxP = 0;
       for (const sp of startSpheres) {
@@ -926,7 +1066,7 @@ export function clampStepAgainstObstacles(
     if (ants) {
       for (const other of ants) {
         if (other.id === ant.id || other.state === ANT_STATE.DEAD) continue;
-        if (Math.abs(other.x - tx) > 5.0 || Math.abs(other.y - ty) > 4.0) continue;
+        if (Math.abs(other.x - tx) > 11.5 || Math.abs(other.y - ty) > 9.5) continue;
         if (
           (ant.turnProgress ?? -1) < 0 &&
           (other.turnProgress ?? -1) < 0 &&
@@ -1009,7 +1149,7 @@ export function isStepPoseBlocked(
     const startSpheres = getAntBodySpheres(ant, { x: prevX, y: prevY, z: prevZ });
     for (const other of ants) {
       if (other.id === ant.id || other.state === ANT_STATE.DEAD) continue;
-      if (Math.abs(other.x - tx) > 5.0 || Math.abs(other.y - ty) > 4.0) continue;
+      if (Math.abs(other.x - tx) > 11.5 || Math.abs(other.y - ty) > 9.5) continue;
       if (
         (ant.turnProgress ?? -1) < 0 &&
         (other.turnProgress ?? -1) < 0 &&
@@ -1050,8 +1190,8 @@ export function resolveFallingObjectAgainstAnts(item, bounds, colony, world) {
   for (const ant of colony.ants) {
     if (ant.state === ANT_STATE.DEAD) continue;
     if (item.carriedBy === ant.id) continue;
-    if (Math.abs(ant.x - bounds.x) > bounds.rx + 4.5) continue;
-    if (Math.abs(ant.y - bounds.y) > bounds.ry + 3.5) continue;
+    if (Math.abs(ant.x - bounds.x) > bounds.rx + 6.8) continue;
+    if (Math.abs(ant.y - bounds.y) > bounds.ry + 6.5) continue;
     const spheres = getAntBodySpheres(ant);
     for (const sp of spheres) {
       const hit = sphereEllipsoidOverlap(sp, bounds, 0.02);
@@ -1149,11 +1289,7 @@ function hasSegmentPointsClearOfSoil(ant, world, x, y) {
   const neckY = y + Math.sin(angle) * (0.34 * s * proj);
   const headX = neckX + Math.cos(ha) * (0.36 * s * proj);
   const headY = neckY + Math.sin(ha) * (0.36 * s * proj);
-  const waistX = x - Math.cos(angle) * (0.14 * s * proj);
-  const waistY = y - Math.sin(angle) * (0.14 * s * proj);
-  const gasterX = waistX - Math.cos(ga) * (0.72 * s * proj);
-  const gasterY = waistY - Math.sin(ga) * (0.72 * s * proj);
-  return !world.isSolidMM(headX, headY) && !world.isSolidMM(gasterX, gasterY);
+  return !world.isSolidMM(headX, headY) && !isAntGasterSoilBlocked(ant, world, angle, ga, { x, y });
 }
 
 function hasAllSpheresClearOfSoil(ant, world, x, y, z) {
@@ -1270,7 +1406,7 @@ function reseatSurfaceAntY(ant, world, solidObjects, dishBox, ants) {
   if (ants && ants.length > 0) {
     for (const other of ants) {
       if (other.id === ant.id || other.state === ANT_STATE.DEAD) continue;
-      if (Math.abs(other.x - ant.x) > 9.5 || Math.abs(other.y - nextY) > 7.5) continue;
+      if (Math.abs(other.x - ant.x) > 11.5 || Math.abs(other.y - nextY) > 9.5) continue;
       const oSpheres = getAntBodySpheres(other);
       for (const sp of testSpheres) {
         for (const osp of oSpheres) {
@@ -1391,7 +1527,7 @@ function findClearZSlotForAnt(ant, world, ants, solidObjects, dishBox, lockSurfa
       if (clear && solidObjects) {
         for (const obj of solidObjects) {
           if (obj.ref?.carriedBy === ant.id) continue;
-          if (Math.abs(ant.x - obj.x) > obj.rx + 4.5 || Math.abs(ant.y - obj.y) > obj.ry + 4.0) continue;
+          if (Math.abs(ant.x - obj.x) > obj.rx + 6.8 || Math.abs(ant.y - obj.y) > obj.ry + 6.5) continue;
           if (antOverlapsObject(ant, obj, 0.01)) {
             clear = false;
             break;
@@ -1401,7 +1537,7 @@ function findClearZSlotForAnt(ant, world, ants, solidObjects, dishBox, lockSurfa
       if (clear && ants) {
         for (const other of ants) {
           if (other.id === ant.id || other.state === ANT_STATE.DEAD) continue;
-          if (Math.abs(other.x - ant.x) > 9.5 || Math.abs(other.y - ant.y) > 7.5) continue;
+          if (Math.abs(other.x - ant.x) > 11.5 || Math.abs(other.y - ant.y) > 9.5) continue;
           if (antsOverlap(ant, other, 0.01)) {
             clear = false;
             break;
@@ -1461,7 +1597,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
       let hitsAnt = false;
       for (const other of ants) {
         if (other.id === ant.id) continue;
-        if (Math.abs(other.x - ant.x) > 9.5 || Math.abs(other.y - ant.y) > 7.5) continue;
+        if (Math.abs(other.x - ant.x) > 11.5 || Math.abs(other.y - ant.y) > 9.5) continue;
         if (antsOverlap(ant, other, 0)) {
           hitsAnt = true;
           break;
@@ -1495,7 +1631,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         let blocked = false;
         for (const obj of solidObjects) {
           if (obj.ref?.carriedBy === ant.id) continue;
-          if (Math.abs(nx - obj.x) > obj.rx + 4.5 || Math.abs(ny - obj.y) > obj.ry + 4.0) continue;
+          if (Math.abs(nx - obj.x) > obj.rx + 6.8 || Math.abs(ny - obj.y) > obj.ry + 6.5) continue;
           if (antOverlapsObject(ant, obj, 0.01)) {
             blocked = true;
             break;
@@ -1504,7 +1640,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         if (blocked) continue;
         for (const other of ants) {
           if (other.id === ant.id) continue;
-          if (Math.abs(other.x - nx) > 9.5 || Math.abs(other.y - ny) > 7.5) continue;
+          if (Math.abs(other.x - nx) > 11.5 || Math.abs(other.y - ny) > 9.5) continue;
           if (antsOverlap(ant, other, 0.01)) {
             blocked = true;
             break;
@@ -1608,7 +1744,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
       for (const obj of solidObjects) {
         if (obj.ref?.carriedBy === ant.id) continue;
         // Quick broadphase check
-        const maxReach = isQueen ? 5.6 : 4.0;
+        const maxReach = isQueen ? 6.8 : 4.0;
         if (Math.abs(ant.x - obj.x) > obj.rx + maxReach) continue;
         if (Math.abs(ant.y - obj.y) > obj.ry + maxReach) continue;
         if (Math.abs((ant.z ?? 0) - obj.z) > obj.rz + maxReach) continue;
@@ -1806,7 +1942,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
       const a = ants[i];
       for (let j = i + 1; j < ants.length; j++) {
         const b = ants[j];
-        if (Math.abs(a.x - b.x) > 9.5 || Math.abs(a.y - b.y) > 7.5) continue;
+        if (Math.abs(a.x - b.x) > 11.5 || Math.abs(a.y - b.y) > 9.5) continue;
 
         const sA = getAntBodySpheres(a);
         const sB = getAntBodySpheres(b);
@@ -2024,7 +2160,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
 
           let waX = wa;
           let wbX = wb;
-          if (bothSurface && iter < 16) {
+          if (bothSurface && iter < 30) {
             const activeA = a.state !== ANT_STATE.REST && (a.turnProgress ?? -1) < 0 && a.caste !== CASTE.QUEEN;
             const activeB = b.state !== ANT_STATE.REST && (b.turnProgress ?? -1) < 0 && b.caste !== CASTE.QUEEN;
             const oppA = activeA && Math.cos(a.angle || 0) * sepNx < -0.3;
@@ -2053,7 +2189,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
               return Math.min(dx, Math.max(0, allowedX - ant.x));
             }
             if ((ant.turnProgress ?? -1) >= 0) {
-              const lim = iter < 18 ? 0.42 : 1.25;
+              const lim = iter < 18 ? 0.42 : iter < 26 ? 1.25 : 2.0;
               const lo = ant._stepStart.x - lim;
               const hi = ant._stepStart.x + lim;
               return clamp(ant.x + dx, lo, hi) - ant.x;
@@ -2064,7 +2200,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             if (fwd > 0) return Math.max(dx, Math.min(0, allowedX - ant.x));
             return Math.min(dx, Math.max(0, allowedX - ant.x));
           };
-          if (bothSurface && iter < 26) {
+          if (bothSurface && iter < 30) {
             const origDxa = dxa;
             const origDxb = dxb;
             dxa = clampBack(a, dxa);
@@ -2117,7 +2253,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           const remBx = dxb - (b.x - prevBx);
           const remBy = dyb - (b.y - prevBy);
           if (Math.hypot(remAx, remAy) > 1e-4 && (wb > 0 || iter >= 28)) {
-            const pushBx = bothSurface && iter < 26 ? clampBack(b, -remAx) : -remAx;
+            const pushBx = bothSurface && iter < 30 ? clampBack(b, -remAx) : -remAx;
             let pushBy = bothSurface ? 0 : (world && iter < 26 ? clampNearSurfY(b, -remAy) : -remAy);
             if (groundedQueenB && !bothSurface && pushBy < 0) pushBy = 0;
             if (Math.hypot(pushBx, pushBy) > 1e-4 && moveAntXYIfClear(b, world, pushBx, pushBy, keepSoilB)) {
@@ -2125,7 +2261,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             }
           }
           if (Math.hypot(remBx, remBy) > 1e-4 && (wa > 0 || iter >= 28)) {
-            const pushAx = bothSurface && iter < 26 ? clampBack(a, -remBx) : -remBx;
+            const pushAx = bothSurface && iter < 30 ? clampBack(a, -remBx) : -remBx;
             let pushAy = bothSurface ? 0 : (world && iter < 26 ? clampNearSurfY(a, -remBy) : -remBy);
             if (groundedQueenA && !bothSurface && pushAy < 0) pushAy = 0;
             if (Math.hypot(pushAx, pushAy) > 1e-4 && moveAntXYIfClear(a, world, pushAx, pushAy, keepSoilA)) {
