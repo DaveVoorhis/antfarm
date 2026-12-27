@@ -42,6 +42,8 @@ export const FOOD_TYPE = Object.freeze({
   PROTEIN: 'protein',
   HONEY: 'honey',
   WATER: 'water',
+  BREAD: 'bread',
+  CHAFF: 'chaff',
 });
 
 export const ANT_STATE = Object.freeze({
@@ -69,6 +71,8 @@ export const CARRY = Object.freeze({
   LARVA: 5,
   PUPA: 6,
   CORPSE: 7,
+  BREAD: 8,
+  CHAFF: 9,
 });
 
 export const SIM_DEFAULTS = Object.freeze({

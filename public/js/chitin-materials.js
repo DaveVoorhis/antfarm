@@ -259,7 +259,6 @@ function createGasterPBRMaps(palette, physoLevel) {
       for (let p = 0; p < 5; p++) {
         const s0 = plateStarts[p];
         const e0 = plateEnds[p];
-        const span = e0 - s0;
         // Shrink plate slightly anteriorly when physogastric to expose translucent amber membrane
         const memGap = p === 0 ? 0 : (physoLevel * (p <= 2 ? 0.085 : 0.055));
         const plateStartShifted = s0 + memGap * 0.5;
@@ -305,8 +304,7 @@ function createGasterPBRMaps(palette, physoLevel) {
         // Imbricated step: plate rises slightly toward posterior lip, drops sharply at border
         const edgeStep = plateLocalU > 0.90 ? 1.0 - (plateLocalU - 0.90) * 2.5 : 0.82 + plateLocalU * 0.18;
         const frontCrease = plateLocalU < 0.06 ? 0.55 + (plateLocalU / 0.06) * 0.45 : 1.0;
-        const hVal = clamp01(0.55 + edgeStep * 0.28 * frontCrease + ret);
-        hData[row + x] = hVal;
+        hData[row + x] = clamp01(0.55 + edgeStep * 0.28 * frontCrease + ret);
 
         // Darken posterior plate margins & apical tergites naturally
         const apDark = 1.0 - plateIdx * 0.085;
@@ -643,7 +641,79 @@ function createPropMaps() {
     }
   }
 
-  // 9. Smooth radial Gaussian wet halo alpha map (128x128)
+  // 9. Ant bread dough bolus (256x256 warm creamy-tan masticated seed paste + fine bran flecks + damp sheen)
+  const brSize = 256;
+  const brH = new Float32Array(brSize * brSize);
+  const brA = new Uint8Array(brSize * brSize * 4);
+  const brR = new Uint8Array(brSize * brSize * 4);
+  for (let y = 0; y < brSize; y++) {
+    const v = y / brSize;
+    for (let x = 0; x < brSize; x++) {
+      const u = x / brSize;
+      const knead = valueNoise2(u * 10, v * 10, 911, 10, 10);
+      const crumb = valueNoise2(u * 26, v * 26, 929, 26, 26);
+      const pore = valueNoise2(u * 44, v * 44, 947, 44, 44);
+      const fleckNoise = valueNoise2(u * 42, v * 42, 971, 42, 42);
+      const isBran = fleckNoise > 0.90;
+      const isLightStarch = pore > 0.78 && !isBran;
+      const h = clamp01(0.45 + knead * 0.24 + crumb * 0.18 - (pore < 0.24 ? 0.16 : 0) + (isBran ? 0.05 : 0));
+      const idx = y * brSize + x;
+      brH[idx] = h;
+      let rr = lerp(196, 226, knead * 0.6 + crumb * 0.4);
+      let gg = lerp(168, 206, knead * 0.6 + crumb * 0.4);
+      let bb = lerp(118, 162, knead * 0.6 + crumb * 0.4);
+      if (isBran) {
+        rr = 148 + (crumb - 0.5) * 20;
+        gg = 114 + (crumb - 0.5) * 16;
+        bb = 72 + (crumb - 0.5) * 12;
+      } else if (isLightStarch) {
+        rr = Math.min(242, rr + 12);
+        gg = Math.min(224, gg + 10);
+        bb = Math.min(184, bb + 8);
+      } else if (pore < 0.24) {
+        rr *= 0.89;
+        gg *= 0.87;
+        bb *= 0.83;
+      }
+      brA[idx * 4] = clampByte(rr);
+      brA[idx * 4 + 1] = clampByte(gg);
+      brA[idx * 4 + 2] = clampByte(bb);
+      brA[idx * 4 + 3] = 255;
+      const rough = isBran ? 0.64 : clamp01(0.40 + (1.0 - knead) * 0.15 + (pore < 0.24 ? 0.12 : 0) + (crumb - 0.5) * 0.08);
+      const rb = clampByte(rough * 255);
+      brR[idx * 4] = rb; brR[idx * 4 + 1] = rb; brR[idx * 4 + 2] = rb; brR[idx * 4 + 3] = 255;
+    }
+  }
+
+  // 10. Seed chaff husk (256x256 dry papery pale straw-parchment with longitudinal veins)
+  const chSize = 256;
+  const chH = new Float32Array(chSize * chSize);
+  const chA = new Uint8Array(chSize * chSize * 4);
+  const chR = new Uint8Array(chSize * chSize * 4);
+  for (let y = 0; y < chSize; y++) {
+    const v = y / chSize;
+    for (let x = 0; x < chSize; x++) {
+      const u = x / chSize;
+      const warp = (valueNoise2(u * 8, v * 8, 991, 8, 8) - 0.5) * 0.9;
+      const vein = Math.sin((v * 22 + warp * 0.7) * Math.PI * 2) * 0.5 + 0.5;
+      const fineFiber = (valueNoise2(u * 14, v * 46, 1009, 14, 46) - 0.5) * 0.12;
+      const dryMottle = (valueNoise2(u * 12, v * 12, 1021, 12, 12) - 0.5) * 0.14;
+      const edgeFade = Math.sin(u * Math.PI);
+      const h = clamp01(0.45 + vein * 0.18 + fineFiber + dryMottle * 0.3);
+      const idx = y * chSize + x;
+      chH[idx] = h;
+      const tCol = clamp01(vein * 0.38 + dryMottle * 0.5 + 0.28);
+      const tipTone = 0.84 + edgeFade * 0.18;
+      chA[idx * 4] = clampByte(lerp(181, 224, tCol) * tipTone);
+      chA[idx * 4 + 1] = clampByte(lerp(159, 208, tCol) * tipTone);
+      chA[idx * 4 + 2] = clampByte(lerp(118, 174, tCol) * tipTone);
+      chA[idx * 4 + 3] = 255;
+      const rb = clampByte(clamp01(0.84 + (1.0 - vein) * 0.10 + fineFiber * 0.12) * 255);
+      chR[idx * 4] = rb; chR[idx * 4 + 1] = rb; chR[idx * 4 + 2] = rb; chR[idx * 4 + 3] = 255;
+    }
+  }
+
+  // 11. Smooth radial Gaussian wet halo alpha map (128x128)
   const hSize = 128;
   const wetData = new Uint8Array(hSize * hSize * 4);
   for (let y = 0; y < hSize; y++) {
@@ -697,6 +767,16 @@ function createPropMaps() {
     cottonMaps: {
       map: makeDataTex(cotA, cotSize, cotSize, true),
       normalMap: buildNormalFromHeight(cotH, cotSize, cotSize, 0.90, true, true),
+    },
+    breadMaps: {
+      map: makeDataTex(brA, brSize, brSize, true),
+      normalMap: buildNormalFromHeight(brH, brSize, brSize, 1.05, true, true),
+      roughnessMap: makeDataTex(brR, brSize, brSize, false),
+    },
+    chaffMaps: {
+      map: makeDataTex(chA, chSize, chSize, true, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
+      normalMap: buildNormalFromHeight(chH, chSize, chSize, 0.52, false, true),
+      roughnessMap: makeDataTex(chR, chSize, chSize, false, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping),
     },
     wetHaloTex: makeDataTex(wetData, hSize, hSize, true, THREE.ClampToEdgeWrapping, THREE.ClampToEdgeWrapping),
   };

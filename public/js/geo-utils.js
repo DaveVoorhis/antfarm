@@ -61,8 +61,7 @@ export function mergeGeometries(geometries) {
     const posAttr = raw.attributes.position;
     if (!posAttr || posAttr.count === 0) return null;
     if (raw.attributes.color) hasColor = true;
-    const normAttr = raw.attributes.normal;
-    let normals = normAttr;
+    let normals = raw.attributes.normal;
     if (!normals) {
       const clone = raw.clone();
       clone.computeVertexNormals();
@@ -146,41 +145,6 @@ export function mergeGeometries(geometries) {
   }
   out.setIndex(new THREE.BufferAttribute(indices, 1));
   return out;
-}
-
-/**
- * Ensures indexed BufferGeometry triangle winding points outward from provided per-vertex centers.
- */
-function ensureOutwardWinding(positions, indices, refCenters) {
-  let score = 0;
-  for (let i = 0; i < indices.length; i += 3) {
-    const a = indices[i];
-    const b = indices[i + 1];
-    const c = indices[i + 2];
-
-    const ax = positions[a * 3], ay = positions[a * 3 + 1], az = positions[a * 3 + 2];
-    const bx = positions[b * 3], by = positions[b * 3 + 1], bz = positions[b * 3 + 2];
-    const cx = positions[c * 3], cy = positions[c * 3 + 1], cz = positions[c * 3 + 2];
-
-    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
-    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
-    const nx = e1y * e2z - e1z * e2y;
-    const ny = e1z * e2x - e1x * e2z;
-    const nz = e1x * e2y - e1y * e2x;
-
-    const mx = (ax + bx + cx) / 3 - refCenters[a * 3];
-    const my = (ay + by + cy) / 3 - refCenters[a * 3 + 1];
-    const mz = (az + bz + cz) / 3 - refCenters[a * 3 + 2];
-
-    score += nx * mx + ny * my + nz * mz;
-  }
-  if (score < 0) {
-    for (let i = 0; i < indices.length; i += 3) {
-      const tmp = indices[i + 1];
-      indices[i + 1] = indices[i + 2];
-      indices[i + 2] = tmp;
-    }
-  }
 }
 
 /**
@@ -606,7 +570,6 @@ export function createCurvedMandibleGeometry(side, isQueen = false, detail = 'ma
  * Placement: { pos:[x,y,z], dir:[dx,dy,dz], bend:[bx,by,bz], len, baseR, segments=3 }
  */
 export function createCurvedBristleGeometry(placements) {
-  const parts = [];
   const upRef = new THREE.Vector3(0, 1, 0);
   const altRef = new THREE.Vector3(1, 0, 0);
 

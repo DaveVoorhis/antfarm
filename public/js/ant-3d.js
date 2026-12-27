@@ -20,6 +20,8 @@ const CARRY = {
   LARVA: 5,
   PUPA: 6,
   CORPSE: 7,
+  BREAD: 8,
+  CHAFF: 9,
 };
 
 // Orientation hysteresis & continuous turn framing per ant (zero pop across 0/0.5/1.0)
@@ -655,6 +657,8 @@ function getSharedAssets() {
       soilPellet: props.geo.soilPellet,
       cargoSeed: props.geo.millet,
       cargoProtein: props.geo.protein[0],
+      cargoBread: props.geo.bread[0],
+      cargoChaff: props.geo.chaff[0],
       cargoEgg: props.geo.egg,
       cargoLarva: props.geo.larva,
       cargoPupa: props.geo.pupa,
@@ -673,6 +677,8 @@ function getSharedAssets() {
       }),
       cargoSeed: props.mat.millet,
       cargoProtein: props.mat.protein,
+      cargoBread: props.mat.bread,
+      cargoChaff: props.mat.chaff,
       cargoEgg: props.mat.egg,
       cargoLarva: props.mat.larva,
       cargoPupa: props.mat.pupaMid,
@@ -953,6 +959,8 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     [CARRY.SOIL]: mkPart(assets.geo.soilPellet, cargoSoilMat),
     [CARRY.SEED]: mkPart(assets.geo.cargoSeed, assets.mat.cargoSeed),
     [CARRY.PROTEIN]: mkPart(assets.geo.cargoProtein, assets.mat.cargoProtein),
+    [CARRY.BREAD]: mkPart(assets.geo.cargoBread, assets.mat.cargoBread),
+    [CARRY.CHAFF]: mkPart(assets.geo.cargoChaff, assets.mat.cargoChaff),
     [CARRY.EGG]: mkPart(assets.geo.cargoEgg, assets.mat.cargoEgg),
     [CARRY.LARVA]: mkPart(assets.geo.cargoLarva, assets.mat.cargoLarva),
     [CARRY.PUPA]: mkPart(assets.geo.cargoPupa, assets.mat.cargoPupa),
@@ -960,8 +968,12 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
   };
   const fallbackSeedDims = getFoodDimensionsMM('seeds', 1, 1, 1);
   const fallbackProtDims = getFoodDimensionsMM('protein', 1, 1, 1);
+  const fallbackBreadDims = getFoodDimensionsMM('bread', 1, 1, 1);
+  const fallbackChaffDims = getFoodDimensionsMM('chaff', 1, 1, 1);
   const seedRxLocal = fallbackSeedDims.rx / sizeMM;
   const protRxLocal = fallbackProtDims.rx / sizeMM;
+  const breadRxLocal = fallbackBreadDims.rx / sizeMM;
+  const chaffRxLocal = fallbackChaffDims.rx / sizeMM;
   cargoMeshes[CARRY.SOIL].scale.setScalar(1.0);
   cargoMeshes[CARRY.SEED].scale.set(
     seedRxLocal,
@@ -980,6 +992,26 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
   );
   cargoMeshes[CARRY.PROTEIN].position.set(
     Math.max(hRx * 1.24, hRx * 0.96 + protRxLocal) - hRx * 1.24,
+    0.06 * hRy,
+    0
+  );
+  cargoMeshes[CARRY.BREAD].scale.set(
+    breadRxLocal,
+    fallbackBreadDims.ry / sizeMM,
+    fallbackBreadDims.rz / sizeMM
+  );
+  cargoMeshes[CARRY.BREAD].position.set(
+    Math.max(hRx * 1.24, hRx * 0.96 + breadRxLocal) - hRx * 1.24,
+    0.06 * hRy,
+    0
+  );
+  cargoMeshes[CARRY.CHAFF].scale.set(
+    chaffRxLocal,
+    fallbackChaffDims.ry / sizeMM,
+    fallbackChaffDims.rz / sizeMM
+  );
+  cargoMeshes[CARRY.CHAFF].position.set(
+    Math.max(hRx * 1.24, hRx * 0.96 + chaffRxLocal) - hRx * 1.24,
     0.06 * hRy,
     0
   );
@@ -1278,7 +1310,11 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     const groomStroke = isGrooming ? (Math.sin(timeSec * 2.4 * Math.PI * 2 + ant.id) * 0.5 + 0.5) : 0;
     const groomSide = legs[groomIdx].def.side;
 
-    const carryingFoodPiece = ant.ca === CARRY.SEED || ant.ca === CARRY.PROTEIN;
+    const carryingFoodPiece =
+      ant.ca === CARRY.SEED ||
+      ant.ca === CARRY.PROTEIN ||
+      ant.ca === CARRY.BREAD ||
+      ant.ca === CARRY.CHAFF;
     const rzLocal = carriedFoodDims ? carriedFoodDims.rz / sizeMM : 0.21;
     const gripAperture = clamp(-(rzLocal * 2.85 + 0.16), -0.92, -0.40);
     let animMandOpen = null;
@@ -1331,6 +1367,10 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
       } else if (pa === 7) {
         // Being groomed: calm, slightly lowered head, still body
         headBend = clamp(headBend * 0.5 + 0.03, -0.35, 0.25);
+      } else if (pa === 8) {
+        // Seed husking & ant-bread milling: dipped head with subtle lateral kneading
+        headBend = clamp(headBend * 0.35 + 0.24 + Math.sin(timeSec * 6.5 + ant.id) * 0.05, -0.45, 0.42);
+        yawHead += Math.sin(timeSec * 8.2 + ant.id) * 0.10;
       } else if (ant.st === 'HARVEST' || ant.st === 'DRINK') {
         headBend = clamp(headBend + Math.sin(timeSec * 3.8 + ant.id) * 0.06 + 0.12, -0.62, 0.62);
       } else if (pa === 1) {
@@ -1457,6 +1497,8 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         ? -0.34
         : ant.st === 'TROPHALLAXIS'
         ? -0.28
+        : pa === 8
+        ? -0.22 + Math.sin(timeSec * 18.0 + ant.id) * 0.24
         : pa === 6
         ? -0.16 + Math.sin(timeSec * 9.0 + ant.id) * 0.09
         : alarmed
@@ -1482,6 +1524,11 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
           pA.set(0.14 * antScale, 0.08 * antScale, a.side * 0.065 * antScale);
           pB.set(0.32 * antScale, (0.28 - groomStroke * 0.12) * antScale, a.side * 0.20 * antScale);
           pC.set(0.50 * antScale, (0.04 - groomStroke * 0.16) * antScale, a.side * 0.24 * antScale);
+        } else if (pa === 8) {
+          const w = Math.sin(timeSec * 12.0 + seed) * 0.035;
+          pA.set(0.14 * antScale, 0.08 * antScale, a.side * 0.065 * antScale);
+          pB.set(0.34 * antScale, (0.22 + w) * antScale, a.side * 0.19 * antScale);
+          pC.set(0.56 * antScale, (-0.06 + w * 1.4) * antScale, a.side * 0.21 * antScale);
         } else if (isDigging) {
           const j = Math.sin(timeSec * 9.0 + seed) * 0.025;
           pA.set(0.14 * antScale, 0.08 * antScale, a.side * 0.065 * antScale);
@@ -1534,7 +1581,12 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     // 3D Carried cargo & trophallaxis droplet
     for (const [key, mesh] of Object.entries(cargoMeshes)) {
       const kNum = Number(key);
-      const suppressed = hasExternalFoodCargo && (kNum === CARRY.SEED || kNum === CARRY.PROTEIN);
+      const suppressed =
+        hasExternalFoodCargo &&
+        (kNum === CARRY.SEED ||
+          kNum === CARRY.PROTEIN ||
+          kNum === CARRY.BREAD ||
+          kNum === CARRY.CHAFF);
       mesh.visible = !isDead && !suppressed && kNum === (ant.ca || CARRY.NONE);
     }
     if (!isDead && ant.ca === CARRY.SOIL) {

@@ -389,7 +389,12 @@ export function getFoodBounds(f) {
       ref: f,
     };
   }
-  if (f.type === FOOD_TYPE.SEEDS || f.type === FOOD_TYPE.PROTEIN) {
+  if (
+    f.type === FOOD_TYPE.SEEDS ||
+    f.type === FOOD_TYPE.PROTEIN ||
+    f.type === FOOD_TYPE.BREAD ||
+    f.type === FOOD_TYPE.CHAFF
+  ) {
     const dims = getFoodDimensionsMM(f.type, f.id, f.mass, f.maxMass);
     const restOff = FOOD_REST_OFFSET_MM[f.type] ?? 0.56;
     const seatShift = (f.stored ? dims.ry + 0.08 : dims.ry - 0.04) - restOff;
@@ -868,7 +873,7 @@ function getActiveTargetRef(ant, colony) {
     let bestD = 3.6;
     if (ant.state === ANT_STATE.HARVEST) {
       for (const f of colony.food || []) {
-        if (f.carriedBy !== null || f.spoiled || f.type === FOOD_TYPE.WATER) continue;
+        if (f.carriedBy !== null || f.spoiled || f.type === FOOD_TYPE.WATER || f.type === FOOD_TYPE.CHAFF) continue;
         const d = Math.hypot(f.x - ant.targetX, f.y - ant.targetY);
         if (d < bestD) {
           bestD = d;
@@ -882,6 +887,15 @@ function getActiveTargetRef(ant, colony) {
         if (d < bestD) {
           bestD = d;
           best = c;
+        }
+      }
+      for (const f of colony.food || []) {
+        if (f.carriedBy !== null || !f.portable || f.onMidden) continue;
+        if (!(f.spoiled || f.type === FOOD_TYPE.CHAFF)) continue;
+        const d = Math.hypot(f.x - ant.targetX, f.y - ant.targetY);
+        if (d < bestD) {
+          bestD = d;
+          best = f;
         }
       }
     }
@@ -1860,7 +1874,11 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           zChoices.sort((a, b) => Math.abs(a) - Math.abs(b));
 
           const isQueenVsFood =
-            isQueen && (obj.kind === FOOD_TYPE.SEEDS || obj.kind === FOOD_TYPE.PROTEIN);
+            isQueen &&
+            (obj.kind === FOOD_TYPE.SEEDS ||
+              obj.kind === FOOD_TYPE.PROTEIN ||
+              obj.kind === FOOD_TYPE.BREAD ||
+              obj.kind === FOOD_TYPE.CHAFF);
           const onSurf = isAntOnSurface(ant, world);
           const minZCost = zChoices.length > 0 ? Math.abs(zChoices[0]) : Infinity;
           const canLift = !world || canLiftAntY(ant, world, ant.y + yUpDelta);

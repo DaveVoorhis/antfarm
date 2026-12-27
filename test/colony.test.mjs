@@ -3921,3 +3921,274 @@ test('Granary separation: side-branch retry, upper-granary priority, role promot
     assert.ok(fbSeed.x >= dropper.x + 2.0, `expected hitFallbackCap drop to push away from queen (${queen.x.toFixed(1)}), dropped at ${fbSeed.x.toFixed(2)} (dropper=${dropper.x.toFixed(2)})`);
   }
 });
+
+test('Ant bread milling, nursery routing, chaff midden disposal, spoilage, dehydrated fallback, and checkpoint round-trip', () => {
+  const { rng, world, colony } = makeStarter(202607);
+  const env = { light: 0.9, tempC: 24.0, phase: 'day', hour: 13 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 54, 4.2, rng, false);
+  const granary = world.carveChamber('granary', entX + 20, entY + 34, 13, 5.4, false);
+  const nursery = world.carveChamber('nursery', entX - 20, entY + 46, 13, 5.4, false);
+  const royal = world.carveChamber('royal', entX, entY + 60, 14, 5.6, false);
+  world._carveTunnelSegment(entX, entY + 34, granary.x, granary.y, 4.0, rng, false);
+  world._carveTunnelSegment(entX, entY + 46, nursery.x, nursery.y, 4.0, rng, false);
+  world._carveTunnelSegment(entX, entY + 60, royal.x, royal.y, 4.0, rng, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_g', x: granary.x, y: granary.y, parentId: 'surface_entry' },
+    { id: 'node_n', x: nursery.x, y: nursery.y, parentId: 'surface_entry' },
+    { id: 'node_r', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  const queen = colony.getQueen();
+  queen.x = royal.x;
+  queen.y = world.getChamberFloorYMM(royal, royal.x) - 0.95;
+  queen.z = 2.0;
+  queen.energy = 0.85;
+  queen.cropProtein = 0.80;
+  queen.hydration = 0.90;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 999;
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  for (const w of workers) {
+    w.x = entX + 70;
+    w.y = world.getSurfaceYMM(entX + 70) - 0.8;
+    w.state = ANT_STATE.REST;
+    w.stateTimer = 999;
+    w.energy = 0.9;
+    w.hydration = 0.9;
+  }
+
+  // Place a larva in the nursery
+  colony.brood = [{
+    id: colony._nextBroodId++,
+    stage: BROOD_STAGE.LARVA,
+    x: nursery.x,
+    y: world.getChamberFloorYMM(nursery, nursery.x) - 0.55,
+    z: 1.5,
+    progress: 0.25,
+    nutrition: 0.45,
+    drySec: 0,
+    carriedBy: null,
+  }];
+
+  // Place a stored dry seed in granary
+  const granaryFloor = world.getChamberFloorYMM(granary, granary.x);
+  const seed = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: granary.x,
+    y: granaryFloor - FOOD_REST_OFFSET_MM.seeds,
+    z: 1.6,
+    mass: 1.0,
+    maxMass: 1.0,
+    carbs: 1.0,
+    protein: 0.35,
+    water: 0.05,
+    ageSec: 0,
+    spoilSec: 21 * DAY_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored: true,
+    onMidden: false,
+    husked: false,
+    middenAgeSec: 0,
+    portable: true,
+    carriedBy: null,
+  };
+  colony.food = [seed];
+
+  // 1. Storage routing: bread goes to nursery with larvae, granary when nursery full or no larvae
+  assert.equal(colony._selectFoodStorageChamber(world, CARRY.BREAD).id, nursery.id, 'bread should route to nursery with larvae');
+  assert.equal(colony._selectFoodStorageChamber(world, CARRY.SEED).id, granary.id, 'raw seeds should route to granary');
+
+  // 2. Hydrated worker mills seed into bread + chaff and spends hydration
+  const miller = workers[0];
+  miller.x = granary.x - 1.6;
+  miller.y = granaryFloor - 0.80;
+  miller.z = 1.6;
+  miller.hydration = 0.85;
+  miller.energy = 0.85;
+  colony._assignSeedMilling(miller, seed, world);
+  const hydBefore = miller.hydration;
+  for (let i = 0; i < 12; i++) {
+    colony.step(world, 0.25, rng, env);
+    if (colony.stats.breadMilled >= 1) break;
+  }
+  assert.equal(colony.stats.breadMilled, 1, 'hydrated worker should complete milling a stored seed into ant bread');
+  assert.ok(miller.hydration <= hydBefore - BIO.MILL_HYDRATION_COST + 0.002, 'milling should consume worker hydration (saliva)');
+  assert.equal(seed.husked, true, 'milled seed should be marked husked');
+  assert.equal(miller.carrying, CARRY.BREAD, 'miller should carry freshly kneaded bread bolus');
+
+  const bread = colony.food.find((f) => f.type === FOOD_TYPE.BREAD);
+  const chaff = colony.food.find((f) => f.type === FOOD_TYPE.CHAFF);
+  assert.ok(bread, 'ant bread food item should exist');
+  assert.ok(chaff, 'seed chaff refuse item should exist');
+  assert.equal(bread.carriedBy, miller.id);
+  assert.equal(chaff.onMidden, false);
+  assert.equal(chaff.stored, false);
+
+  // 3. Chaff is excluded from edible summary counts and _findBestFood
+  const summaryWithChaff = colony.getSummary(world);
+  assert.equal(summaryWithChaff.storedFood, 1, 'only the raw stored seed counts as storedFood (not chaff)');
+  assert.equal(summaryWithChaff.surfaceFood, 1, 'bread counts as non-stored edible food while carried, chaff does not');
+  const seeker = workers[1];
+  seeker.x = chaff.x;
+  seeker.y = chaff.y;
+  assert.equal(colony._findBestFood(seeker, world), null, 'chaff must not be selected as edible food');
+  assert.equal(colony._findNearestFoodNear(chaff.x, chaff.y, 0.8, false), null, 'chaff must not be harvested as food');
+  assert.notEqual(colony._findNearestFoodNear(chaff.x, chaff.y, 10, false)?.type, FOOD_TYPE.CHAFF, 'chaff must be skipped even when nearby seed exists');
+
+  // 4. NECROPHORESIS carries chaff to surface midden and updates chaffCleared + midden cap
+  const undertaker = workers[2];
+  undertaker.x = chaff.x;
+  undertaker.y = granaryFloor - 0.80;
+  undertaker.z = chaff.z;
+  undertaker.state = ANT_STATE.NECROPHORESIS;
+  undertaker.carrying = CARRY.NONE;
+  undertaker._refuseFoodId = chaff.id;
+  undertaker.stateTimer = 80;
+  for (let i = 0; i < 600; i++) {
+    colony.step(world, 0.25, rng, env);
+    if (chaff.onMidden) break;
+  }
+  assert.equal(chaff.onMidden, true, 'undertaker should carry chaff to surface midden');
+  assert.ok(colony.stats.chaffCleared >= 1, 'stats.chaffCleared should increment on midden drop');
+
+  // Midden chaff cap pruning
+  for (let i = 0; i < BIO.MAX_MIDDEN_CHAFF + 5; i++) {
+    colony.food.push({
+      id: colony._nextFoodId++,
+      type: FOOD_TYPE.CHAFF,
+      x: world.middenX + (i % 5) * 0.4,
+      y: world.getSurfaceYMM(world.middenX) - FOOD_REST_OFFSET_MM.chaff,
+      z: 0,
+      mass: 0.45,
+      maxMass: 0.45,
+      carbs: 0,
+      protein: 0,
+      water: 0,
+      ageSec: 100 + i,
+      spoilSec: null,
+      evapSec: null,
+      spoiled: false,
+      stored: false,
+      onMidden: true,
+      middenAgeSec: 1000 - i * 10,
+      portable: true,
+      carriedBy: null,
+    });
+  }
+  colony._pruneMiddenChaff();
+  const middenChaffCount = colony.food.filter((f) => f.type === FOOD_TYPE.CHAFF && f.onMidden).length;
+  assert.equal(middenChaffCount, BIO.MAX_MIDDEN_CHAFF, 'midden chaff should be capped at BIO.MAX_MIDDEN_CHAFF');
+
+  // 5. Bread spoils faster than stored dry seeds; chaff decays on midden
+  bread.carriedBy = null;
+  bread.stored = true;
+  miller.carrying = CARRY.NONE;
+  miller.carryingId = null;
+  colony._stepFood(2.6 * DAY_SEC, world, rng, Date.now());
+  assert.equal(bread.spoiled, true, 'stored ant bread should spoil after ~2.5 days');
+  assert.equal(seed.spoiled, false, 'stored dry seed should still be unspoiled at 2.6 days');
+  colony._stepFood(BIO.CHAFF_MIDDEN_DECAY_SEC + 60, world, rng, Date.now());
+  assert.equal(
+    colony.food.filter((f) => f.type === FOOD_TYPE.CHAFF && f.onMidden).length,
+    0,
+    'midden chaff should decay after BIO.CHAFF_MIDDEN_DECAY_SEC'
+  );
+
+  // 6. Dehydrated fallback: hungry worker with hydration < MILL_MIN_HYDRATION still eats raw stored seed
+  const dryWorker = workers[3];
+  dryWorker.x = granary.x;
+  dryWorker.y = granaryFloor - 0.80;
+  dryWorker.z = 1.6;
+  dryWorker.hydration = 0.20;
+  dryWorker.energy = 0.25;
+  dryWorker.cropCarbs = 0;
+  dryWorker.carrying = CARRY.NONE;
+  dryWorker.state = ANT_STATE.REST;
+  dryWorker.stateTimer = 0;
+  const seedMassBefore = seed.mass;
+  for (let i = 0; i < 20; i++) {
+    colony.step(world, 0.2, rng, env);
+    if (dryWorker.energy > 0.30 || seed.mass < seedMassBefore) break;
+  }
+  assert.ok(
+    dryWorker.energy > 0.30 || seed.mass < seedMassBefore,
+    'dehydrated hungry worker must still be able to eat raw stored seed without starvation deadlock'
+  );
+  assert.equal(dryWorker._millSeedId, null, 'dehydrated worker must not initiate milling');
+
+  // 7. Checkpoint serialize / deserialize round-trip preserves bread, chaff, husked, middenAgeSec, stats
+  const rtBread = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.BREAD,
+    x: nursery.x,
+    y: world.getChamberFloorYMM(nursery, nursery.x) - FOOD_REST_OFFSET_MM.bread,
+    z: 1.5,
+    mass: 0.75,
+    maxMass: 0.75,
+    carbs: 1.25,
+    protein: 0.55,
+    water: 0.32,
+    ageSec: 120,
+    spoilSec: BIO.BREAD_SPOIL_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored: true,
+    onMidden: false,
+    husked: false,
+    middenAgeSec: 0,
+    portable: true,
+    carriedBy: null,
+  };
+  const rtChaff = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.CHAFF,
+    x: world.middenX,
+    y: world.getSurfaceYMM(world.middenX) - FOOD_REST_OFFSET_MM.chaff,
+    z: 0,
+    mass: 0.45,
+    maxMass: 0.45,
+    carbs: 0,
+    protein: 0,
+    water: 0,
+    ageSec: 300,
+    spoilSec: null,
+    evapSec: null,
+    spoiled: false,
+    stored: false,
+    onMidden: true,
+    husked: false,
+    middenAgeSec: 45,
+    portable: true,
+    carriedBy: null,
+  };
+  colony.food.push(rtBread, rtChaff);
+  workers[4].carrying = CARRY.BREAD;
+  workers[4].carryingId = rtBread.id;
+  workers[4].carryingMeta = 3;
+  workers[4].state = ANT_STATE.RETURN_FOOD;
+  rtBread.carriedBy = workers[4].id;
+  workers[5].carrying = CARRY.CHAFF;
+  workers[5].carryingId = rtChaff.id;
+  workers[5].carryingMeta = 4;
+  workers[5].state = ANT_STATE.NECROPHORESIS;
+  rtChaff.carriedBy = workers[5].id;
+
+  const saved = JSON.parse(JSON.stringify(colony.serialize()));
+  const restored = new Colony();
+  restored.deserialize(saved);
+  restored.sanitizeLoadedState(world);
+  assert.ok(restored.stats.breadMilled >= 1, 'breadMilled stat should survive checkpoint round-trip');
+  assert.ok(restored.stats.chaffCleared >= 1, 'chaffCleared stat should survive checkpoint round-trip');
+  assert.equal(restored.food.find((f) => f.id === seed.id)?.husked, true, 'husked flag should survive round-trip');
+  assert.equal(restored.food.find((f) => f.id === rtChaff.id)?.middenAgeSec, 45, 'middenAgeSec should survive round-trip');
+  assert.equal(restored.ants.find((a) => a.id === workers[4].id)?.carrying, CARRY.BREAD);
+  assert.equal(restored.ants.find((a) => a.id === workers[5].id)?.carrying, CARRY.CHAFF);
+});

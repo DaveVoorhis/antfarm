@@ -22,7 +22,12 @@ const MIME_TYPES = Object.freeze({
   '.ico': 'image/x-icon',
 });
 
-const VALID_FOOD_TYPES = new Set(Object.values(FOOD_TYPE));
+const VALID_FOOD_TYPES = new Set([
+  FOOD_TYPE.SEEDS,
+  FOOD_TYPE.PROTEIN,
+  FOOD_TYPE.HONEY,
+  FOOD_TYPE.WATER,
+]);
 const VALID_LIGHT_MODES = new Set(['auto', 'on', 'red', 'off']);
 const vendorGzipCache = new Map();
 
@@ -64,7 +69,7 @@ export function createApp(options = {}) {
   const persistence = new PersistenceManager(config.dataDir);
   const engine = new SimulationEngine({ timeScale: config.timeScale });
 
-  /** @type {Set<{res: http.ServerResponse, lastTerrainVersion: number, lastEventId: number}>} */
+  /** @type {Set<{res: {destroyed: boolean, writableEnded: boolean, write: (chunk: string) => boolean, end: () => void}, lastTerrainVersion: number, lastEventId: number}>} */
   const sseClients = new Set();
   let tickTimer = null;
   let streamTimer = null;
@@ -131,6 +136,15 @@ export function createApp(options = {}) {
       } catch {
         sseClients.delete(client);
       }
+    }
+  }
+
+  function handleRequestError(res, err) {
+    console.error('[server] Request error:', err);
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: 'Internal server error' });
+    } else {
+      res.end();
     }
   }
 
@@ -354,15 +368,10 @@ export function createApp(options = {}) {
           res.end('Not Found');
           return;
         }
-        throw err;
+        handleRequestError(res, err);
       }
     } catch (err) {
-      console.error('[server] Request error:', err);
-      if (!res.headersSent) {
-        sendJson(res, 500, { error: 'Internal server error' });
-      } else {
-        res.end();
-      }
+      handleRequestError(res, err);
     }
   });
 

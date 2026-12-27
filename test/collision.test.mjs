@@ -848,3 +848,119 @@ test('Queen vs food resolves in Z/X on chamber floor with 0 overlaps instead of 
     `expected queen grounded on chamber floor (y=${(floorY - 0.95).toFixed(2)}), got y=${queen.y.toFixed(2)}`
   );
 });
+
+test('Ant bread and chaff collision bounds, queen avoidance, and live milling zero-overlap invariant', () => {
+  const { rng, world, colony } = makeStarter(202608);
+  const env = { light: 0.9, tempC: 24.0, phase: 'day', hour: 13 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 52, 4.2, rng, false);
+  const granary = world.carveChamber('granary', entX + 18, entY + 34, 13, 5.4, false);
+  const royal = world.carveChamber('royal', entX, entY + 52, 14, 5.6, false);
+  world._carveTunnelSegment(entX, entY + 34, granary.x, granary.y, 4.0, rng, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_g', x: granary.x, y: granary.y, parentId: 'surface_entry' },
+    { id: 'node_r', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  const royalFloor = world.getChamberFloorYMM(royal, royal.x);
+  const granaryFloor = world.getChamberFloorYMM(granary, granary.x);
+  const queen = colony.getQueen();
+  queen.x = royal.x;
+  queen.y = royalFloor - 0.95;
+  queen.z = 1.6;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 999;
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const miller = workers[0];
+  parkUnused(colony, world, [queen.id, miller.id]);
+
+  // 1. Bread and chaff return valid climbable bounds & queen resolves off them in Z/X without climbing
+  const bread = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.BREAD,
+    x: royal.x + 0.1,
+    y: royalFloor - FOOD_REST_OFFSET_MM.bread,
+    z: 1.6,
+    mass: 0.75,
+    maxMass: 0.75,
+    carbs: 1.25,
+    protein: 0.55,
+    water: 0.32,
+    ageSec: 0,
+    spoilSec: 2.5 * DAY_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored: true,
+    onMidden: false,
+    portable: true,
+    carriedBy: null,
+  };
+  const chaff = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.CHAFF,
+    x: royal.x - 0.7,
+    y: royalFloor - FOOD_REST_OFFSET_MM.chaff,
+    z: 1.6,
+    mass: 0.45,
+    maxMass: 0.45,
+    carbs: 0,
+    protein: 0,
+    water: 0,
+    ageSec: 0,
+    spoilSec: null,
+    evapSec: null,
+    spoiled: false,
+    stored: false,
+    onMidden: false,
+    portable: true,
+    carriedBy: null,
+  };
+  assert.equal(getFoodBounds(bread)?.kind, FOOD_TYPE.BREAD);
+  assert.equal(getFoodBounds(chaff)?.kind, FOOD_TYPE.CHAFF);
+  colony.food = [bread, chaff];
+  resolvePhysicalCollisions(colony, world, 0.05, { iterations: 36 });
+  assert.equal(checkAllOverlaps(colony, world, 0, 'queen-vs-bread-chaff'), null);
+  assert.ok(Math.abs(queen.y - (royalFloor - 0.95)) < 0.25, 'queen should stay grounded rather than climbing onto bread/chaff');
+
+  // 2. Live milling -> carry -> deposit maintains zero physical overlaps
+  const seed = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: granary.x,
+    y: granaryFloor - FOOD_REST_OFFSET_MM.seeds,
+    z: 1.6,
+    mass: 1.0,
+    maxMass: 1.0,
+    carbs: 1.0,
+    protein: 0.35,
+    water: 0.05,
+    ageSec: 0,
+    spoilSec: 21 * DAY_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored: true,
+    onMidden: false,
+    husked: false,
+    middenAgeSec: 0,
+    portable: true,
+    carriedBy: null,
+  };
+  colony.food = [seed];
+  miller.x = granary.x - 1.8;
+  miller.y = granaryFloor - 0.80;
+  miller.z = 1.6;
+  miller.hydration = 0.9;
+  miller.energy = 0.9;
+  colony._assignSeedMilling(miller, seed, world);
+  for (let i = 0; i < 40; i++) {
+    colony.step(world, 0.2, rng, env);
+    const err = checkAllOverlaps(colony, world, i, 'live-milling');
+    assert.equal(err, null, err || '');
+  }
+  assert.ok(colony.stats.breadMilled >= 1, 'live milling step should produce ant bread');
+});

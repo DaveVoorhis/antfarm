@@ -36,7 +36,7 @@ function createOatGeometry() {
       x,
       y: yCurve,
       ry: Math.max(0.05, profile * 1.02),
-      rz: Math.max(0.05, profile * 1.0),
+      rz: Math.max(0.05, profile),
       grooveBot: 0.36 * env,
       flattenTop: 0.12 * env,
       u: t,
@@ -118,6 +118,114 @@ function createProteinChunkGeometry(seed) {
   base.scale(sx, sy, sz);
   base.computeVertexNormals();
   return base;
+}
+
+function createAntBreadGeometry(seed) {
+  // Soft lumpy kneaded dough bolus using indexed smooth spheres + gentle displacement, normalized to [-1, 1]
+  const lobeCount = seed % 2 === 0 ? 4 : 3;
+  const parts = [];
+  for (let i = 0; i < lobeCount; i++) {
+    const ang = (i / lobeCount) * Math.PI * 2 + (seed % 7) * 0.42;
+    const rad = i === 0 ? 0.60 : 0.44 + ((seed * (i + 3)) % 9) * 0.012;
+    const sp = new THREE.SphereGeometry(rad, 20, 14);
+    const ox = i === 0 ? 0 : Math.cos(ang) * 0.30;
+    const oz = i === 0 ? 0 : Math.sin(ang) * 0.25;
+    const oy = i === 0 ? 0.01 : (i % 2 === 0 ? 0.04 : -0.04);
+    sp.scale(1.12, 0.78, 0.95);
+    sp.translate(ox, oy, oz);
+    parts.push(sp);
+  }
+  const merged = mergeGeometries(parts);
+  for (const p of parts) p.dispose();
+  displaceGeometryNoise(merged, 0.075, 2.1, seed);
+
+  // Softly flatten underside where moist dough rests on chamber floor
+  const pos = merged.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);
+    if (y < -0.22) {
+      pos.setY(i, -0.22 + (y + 0.22) * 0.35);
+    }
+  }
+  pos.needsUpdate = true;
+
+  merged.computeBoundingBox();
+  const bb = merged.boundingBox;
+  const cx = (bb.min.x + bb.max.x) * 0.5;
+  const cy = (bb.min.y + bb.max.y) * 0.5;
+  const cz = (bb.min.z + bb.max.z) * 0.5;
+  const sx = 2.0 / Math.max(0.1, bb.max.x - bb.min.x);
+  const sy = 2.0 / Math.max(0.1, bb.max.y - bb.min.y);
+  const sz = 2.0 / Math.max(0.1, bb.max.z - bb.min.z);
+  merged.translate(-cx, -cy, -cz);
+  merged.scale(sx, sy, sz);
+  merged.computeVertexNormals();
+  return merged;
+}
+
+function createChaffGeometry(seed) {
+  // Thin curved boat-shaped split seed husk tapering to pointed lemma/palea tips, normalized to [-1, 1]
+  const uSegs = 16;
+  const vSegs = 10;
+  const twistAmp = seed === 71 ? -0.34 : 0.26;
+  const curlDepth = seed === 71 ? 0.44 : 0.38;
+  const positions = new Float32Array((uSegs + 1) * (vSegs + 1) * 3);
+  const uvs = new Float32Array((uSegs + 1) * (vSegs + 1) * 2);
+  const indices = [];
+
+  for (let i = 0; i <= uSegs; i++) {
+    const u = i / uSegs;
+    const x = -1.0 + u * 2.0;
+    const env = Math.pow(Math.max(0.0, Math.sin(u * Math.PI)), 0.72);
+    const width = Math.max(0.03, env * 0.96);
+    const twist = (u - 0.5) * twistAmp;
+    const archY = Math.sin(u * Math.PI) * 0.14;
+    const ct = Math.cos(twist);
+    const st = Math.sin(twist);
+
+    for (let j = 0; j <= vSegs; j++) {
+      const v = j / vSegs;
+      const s = v * 2.0 - 1.0; // -1..1 across open boat husk
+      const zLocal = s * width;
+      const cupY = (s * s - 0.35) * curlDepth * env + Math.sin(u * Math.PI * 2 + seed) * 0.03;
+      const ry = cupY * ct - zLocal * st + archY;
+      const rz = cupY * st + zLocal * ct;
+      const idx = i * (vSegs + 1) + j;
+      positions[idx * 3] = x;
+      positions[idx * 3 + 1] = ry;
+      positions[idx * 3 + 2] = rz;
+      uvs[idx * 2] = u;
+      uvs[idx * 2 + 1] = v;
+    }
+  }
+
+  for (let i = 0; i < uSegs; i++) {
+    for (let j = 0; j < vSegs; j++) {
+      const a = i * (vSegs + 1) + j;
+      const b = (i + 1) * (vSegs + 1) + j;
+      const c = (i + 1) * (vSegs + 1) + (j + 1);
+      const d = i * (vSegs + 1) + (j + 1);
+      indices.push(a, b, d);
+      indices.push(b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeBoundingBox();
+  const bb = geo.boundingBox;
+  const cx = (bb.min.x + bb.max.x) * 0.5;
+  const cy = (bb.min.y + bb.max.y) * 0.5;
+  const cz = (bb.min.z + bb.max.z) * 0.5;
+  const sx = 2.0 / Math.max(0.05, bb.max.x - bb.min.x);
+  const sy = 2.0 / Math.max(0.05, bb.max.y - bb.min.y);
+  const sz = 2.0 / Math.max(0.05, bb.max.z - bb.min.z);
+  geo.translate(-cx, -cy, -cz);
+  geo.scale(sx, sy, sz);
+  geo.computeVertexNormals();
+  return geo;
 }
 
 function createEggGeometry() {
@@ -450,6 +558,14 @@ export function getMacroPropAssets() {
     createProteinChunkGeometry(53),
     createProteinChunkGeometry(97),
   ];
+  const breadGeos = [
+    createAntBreadGeometry(23),
+    createAntBreadGeometry(67),
+  ];
+  const chaffGeos = [
+    createChaffGeometry(19),
+    createChaffGeometry(71),
+  ];
   const honeyGeo = createSessileDropGeometry(1.16, 0.28);
   const waterDropGeo = createSessileDropGeometry(1.22, 0.58);
   const soilPelletGeo = displaceGeometryNoise(new THREE.IcosahedronGeometry(0.165, 1), 0.042, 9.5, 31);
@@ -555,6 +671,8 @@ export function getMacroPropAssets() {
       oat: oatGeo,
       millet: milletGeo,
       protein: proteinGeos,
+      bread: breadGeos,
+      chaff: chaffGeos,
       honey: honeyGeo,
       waterDrop: waterDropGeo,
       soilPellet: soilPelletGeo,
@@ -602,6 +720,38 @@ export function getMacroPropAssets() {
         map: propMaps.spoiledMaps.map,
         color: '#7d7a64',
         roughness: 0.96,
+      }),
+      bread: applyChitinSubsurface(
+        new THREE.MeshPhysicalMaterial({
+          map: propMaps.breadMaps.map,
+          normalMap: propMaps.breadMaps.normalMap,
+          normalScale: new THREE.Vector2(0.58, 0.58),
+          roughnessMap: propMaps.breadMaps.roughnessMap,
+          roughness: 1.0,
+          metalness: 0.0,
+          clearcoat: 0.22,
+          clearcoatRoughness: 0.42,
+          sheen: 0.14,
+          sheenColor: new THREE.Color('#f0e2c0'),
+        }),
+        '#e8d0a0',
+        0.10
+      ),
+      breadSpoiled: new THREE.MeshStandardMaterial({
+        map: propMaps.spoiledMaps.map,
+        normalMap: propMaps.breadMaps.normalMap,
+        normalScale: new THREE.Vector2(0.52, 0.52),
+        color: '#ece6cc',
+        roughness: 0.96,
+      }),
+      chaff: new THREE.MeshStandardMaterial({
+        map: propMaps.chaffMaps.map,
+        normalMap: propMaps.chaffMaps.normalMap,
+        normalScale: new THREE.Vector2(0.45, 0.45),
+        roughnessMap: propMaps.chaffMaps.roughnessMap,
+        roughness: 1.0,
+        metalness: 0.0,
+        side: THREE.DoubleSide,
       }),
       honey: new THREE.MeshPhysicalMaterial({
         color: '#f0a020',

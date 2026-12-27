@@ -76,13 +76,15 @@ test('Server runs continuously with zero browsers, streams SSE, feeds, and prese
         }
       }
 
-      // Invalid feed rejected cleanly
-      const badFeed = await fetch(`${url1}/api/feed`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'pizza', x: 145 }),
-      });
-      assert.equal(badFeed.status, 400);
+      // Invalid and simulation-only food types rejected cleanly
+      for (const rejectedType of ['pizza', 'bread', 'chaff']) {
+        const badFeed = await fetch(`${url1}/api/feed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: rejectedType, x: 145 }),
+        });
+        assert.equal(badFeed.status, 400, `expected ${rejectedType} to be rejected by /api/feed`);
+      }
 
       // Reset requires confirm: true
       const badReset = await fetch(`${url1}/api/colony/reset`, {

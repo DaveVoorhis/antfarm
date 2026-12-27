@@ -75,6 +75,15 @@ export const BIO = Object.freeze({
   NECROMONE_ONSET_SEC: 4 * 3600, // 4 hours: cuticular life-cue fade & oleic acid buildup
   CORPSE_DECAY_SEC: 14 * DAY_SEC,
   SPOILED_FOOD_DECAY_SEC: 7 * DAY_SEC,
+  BREAD_SPOIL_SEC: 2.5 * DAY_SEC,
+  CHAFF_MIDDEN_DECAY_SEC: 5 * DAY_SEC,
+  MAX_MIDDEN_CHAFF: 18,
+
+  // Demand-driven seed husking & salivary ant-bread milling
+  MILL_SEED_CHUNK: 0.50,
+  MILL_HYDRATION_COST: 0.045,
+  MILL_MIN_HYDRATION: 0.35,
+  MILL_DURATION_SEC: 2.2,
 
   // Collective foraging regulation & site fidelity (Gordon 1983, 2002; Greene & Gordon 2003, 2007; Beverly et al. 2009; Prabhakar et al. 2012)
   FORAGE_STIMULUS_DECAY_SEC: 210,
@@ -171,6 +180,32 @@ export const FOOD_PRESETS = Object.freeze({
     portable: false,
     odorRangeMM: 18,
     label: 'fresh water',
+  },
+  [FOOD_TYPE.BREAD]: {
+    count: 1,
+    spreadMM: 0,
+    carbs: 1.25,
+    protein: 0.55,
+    water: 0.32,
+    mass: 0.75,
+    spoilSec: 2.5 * DAY_SEC,
+    evapSec: null,
+    portable: true,
+    odorRangeMM: 16,
+    label: 'ant bread',
+  },
+  [FOOD_TYPE.CHAFF]: {
+    count: 1,
+    spreadMM: 0,
+    carbs: 0.0,
+    protein: 0.0,
+    water: 0.0,
+    mass: 0.45,
+    spoilSec: null,
+    evapSec: null,
+    portable: true,
+    odorRangeMM: 0,
+    label: 'seed chaff',
   },
 });
 

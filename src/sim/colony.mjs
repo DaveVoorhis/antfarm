@@ -69,6 +69,8 @@ export class Colony {
       lastWateredWallMs: null,
       pelletsExcavated: 0,
       seedsStored: 0,
+      breadMilled: 0,
+      chaffCleared: 0,
       trophallaxisCount: 0,
       corpsesMoved: 0,
       refuseCleared: 0,
@@ -136,6 +138,8 @@ export class Colony {
       lastWateredWallMs: wallMs,
       pelletsExcavated: 0,
       seedsStored: 0,
+      breadMilled: 0,
+      chaffCleared: 0,
       trophallaxisCount: 0,
       corpsesMoved: 0,
       refuseCleared: 0,
@@ -350,6 +354,8 @@ export class Colony {
       _trailEndSearchX: null,
       _layFoodTrail: false,
       _relocateFoodId: null,
+      _millSeedId: null,
+      _millProgress: 0,
     };
   }
 
@@ -366,9 +372,75 @@ export class Colony {
     return clamp(x, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
   }
 
+  _isSolidFoodType(type) {
+    return (
+      type === FOOD_TYPE.SEEDS ||
+      type === FOOD_TYPE.PROTEIN ||
+      type === FOOD_TYPE.BREAD ||
+      type === FOOD_TYPE.CHAFF
+    );
+  }
+
+  _isEdibleFoodType(type) {
+    return (
+      type === FOOD_TYPE.SEEDS ||
+      type === FOOD_TYPE.PROTEIN ||
+      type === FOOD_TYPE.HONEY ||
+      type === FOOD_TYPE.BREAD
+    );
+  }
+
+  _isFoodCarry(carry) {
+    return (
+      carry === CARRY.SEED ||
+      carry === CARRY.PROTEIN ||
+      carry === CARRY.BREAD ||
+      carry === CARRY.CHAFF
+    );
+  }
+
+  _isEdibleFoodCarry(carry) {
+    return carry === CARRY.SEED || carry === CARRY.PROTEIN || carry === CARRY.BREAD;
+  }
+
+  _foodTypeToCarry(type) {
+    if (type === FOOD_TYPE.SEEDS) return CARRY.SEED;
+    if (type === FOOD_TYPE.PROTEIN) return CARRY.PROTEIN;
+    if (type === FOOD_TYPE.BREAD) return CARRY.BREAD;
+    if (type === FOOD_TYPE.CHAFF) return CARRY.CHAFF;
+    return CARRY.NONE;
+  }
+
+  _carryToFoodType(carry) {
+    if (carry === CARRY.SEED) return FOOD_TYPE.SEEDS;
+    if (carry === CARRY.PROTEIN) return FOOD_TYPE.PROTEIN;
+    if (carry === CARRY.BREAD) return FOOD_TYPE.BREAD;
+    if (carry === CARRY.CHAFF) return FOOD_TYPE.CHAFF;
+    return null;
+  }
+
+  _foodCarryMeta(type) {
+    if (type === FOOD_TYPE.SEEDS) return 1;
+    if (type === FOOD_TYPE.PROTEIN) return 2;
+    if (type === FOOD_TYPE.BREAD) return 3;
+    if (type === FOOD_TYPE.CHAFF) return 4;
+    return 0;
+  }
+
+  _isRefuseFood(f) {
+    return Boolean(
+      f &&
+        f.portable &&
+        !f.onMidden &&
+        (f.spoiled || f.type === FOOD_TYPE.CHAFF)
+    );
+  }
+
   _foodRestOffsetMM(type) {
     if (type === FOOD_TYPE.SEEDS) return 0.56;
     if (type === FOOD_TYPE.PROTEIN) return 0.60;
+    if (type === FOOD_TYPE.BREAD) return 0.48;
+    if (type === FOOD_TYPE.CHAFF) return 0.24;
     return 0.80;
   }
 
@@ -564,7 +636,14 @@ export class Colony {
     const countStoredIn = (ch, onlyType = null) => {
       let n = 0;
       for (const f of this.food) {
-        if (!f.stored || f.carriedBy !== null || f.type === FOOD_TYPE.WATER) continue;
+        if (
+          !f.stored ||
+          f.carriedBy !== null ||
+          f.type === FOOD_TYPE.WATER ||
+          f.type === FOOD_TYPE.CHAFF
+        ) {
+          continue;
+        }
         if (onlyType && f.type !== onlyType) continue;
         if (dist(f.x, f.y, ch.x, ch.y) <= ch.rx + 3.0) n++;
       }
@@ -592,6 +671,26 @@ export class Colony {
       if (granaries.length > 0) return leastCrowded(granaries);
       if (livings.length > 0) return leastCrowded(livings);
       if (nurseries.length > 0) return leastCrowded(nurseries);
+      return royals[0] || chambers[0];
+    }
+
+    if (carryType === CARRY.BREAD) {
+      const hasLarvae = this.brood.some((b) => b.stage === BROOD_STAGE.LARVA);
+      if (hasLarvae && nurseries.length > 0) {
+        let bestNursery = nurseries[0];
+        let bestBread = countStoredIn(bestNursery, FOOD_TYPE.BREAD);
+        for (let i = 1; i < nurseries.length; i++) {
+          const b = countStoredIn(nurseries[i], FOOD_TYPE.BREAD);
+          if (b < bestBread) {
+            bestBread = b;
+            bestNursery = nurseries[i];
+          }
+        }
+        if (bestBread < 6) return bestNursery;
+      }
+      if (granaries.length > 0) return leastCrowded(granaries);
+      if (nurseries.length > 0) return leastCrowded(nurseries);
+      if (livings.length > 0) return leastCrowded(livings);
       return royals[0] || chambers[0];
     }
 
@@ -655,7 +754,7 @@ export class Colony {
       return;
     }
     if (destChamber) {
-      const foodType = ant.carrying === CARRY.SEED ? FOOD_TYPE.SEEDS : FOOD_TYPE.PROTEIN;
+      const foodType = this._carryToFoodType(ant.carrying) || FOOD_TYPE.PROTEIN;
       const spot = this._findChamberStorageSpot(world, destChamber, foodType, rng, ant.carryingId);
       const standX = this._standXForSpot(world, spot.x, spot.floorY, destChamber);
       ant._depositSpotX = spot.x;
@@ -700,12 +799,18 @@ export class Colony {
 
     for (const f of this.food) {
       if (f.spoiled || !f.portable || f.carriedBy !== null || f.mass <= 0.05) continue;
-      if (f.type !== FOOD_TYPE.SEEDS && f.type !== FOOD_TYPE.PROTEIN) continue;
+      if (
+        f.type !== FOOD_TYPE.SEEDS &&
+        f.type !== FOOD_TYPE.PROTEIN &&
+        f.type !== FOOD_TYPE.BREAD
+      ) {
+        continue;
+      }
       if (claimedIds.has(f.id)) continue;
       if (f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) continue;
       if (dist(f.x, f.y, royal.x, royal.y) > royal.rx + 2) continue;
 
-      const carryType = f.type === FOOD_TYPE.SEEDS ? CARRY.SEED : CARRY.PROTEIN;
+      const carryType = this._foodTypeToCarry(f.type);
       const dest = this._selectFoodStorageChamber(world, carryType);
       if (!dest || dest.id === royal.id) continue;
 
@@ -724,7 +829,7 @@ export class Colony {
 
   _assignRoyalFoodRelocation(ant, strayInfo, world, rng, queen) {
     const { food: f, destChamber, royal } = strayInfo;
-    const carryType = f.type === FOOD_TYPE.SEEDS ? CARRY.SEED : CARRY.PROTEIN;
+    const carryType = this._foodTypeToCarry(f.type);
     const fBounds = getFoodBounds(f);
     const reachR = Math.max(2.6, fBounds ? fBounds.rx + 1.82 : 2.6);
     if (dist(ant.x, ant.y, f.x, f.y) < reachR) {
@@ -732,7 +837,7 @@ export class Colony {
       f.stored = false;
       ant.carrying = carryType;
       ant.carryingId = f.id;
-      ant.carryingMeta = carryType === CARRY.SEED ? 1 : 2;
+      ant.carryingMeta = this._foodCarryMeta(f.type);
       ant._relocateFoodId = null;
       ant._layFoodTrail = false;
       ant._lastPatchRich = false;
@@ -751,6 +856,270 @@ export class Colony {
     ant._approachFoodZ = this._getFoodZ(f);
     this._setDestination(ant, f.x, standY, world);
     ant.stateTimer = Math.max(40, dist(ant.x, ant.y, f.x, f.y) / 2.2 + 24);
+  }
+
+  _getTargetBreadCount(queen) {
+    let livingWorkers = 0;
+    for (const a of this.ants) {
+      if (a.state !== ANT_STATE.DEAD && a.caste === CASTE.WORKER) livingWorkers++;
+    }
+    let larvae = 0;
+    let hungryLarvae = false;
+    for (const b of this.brood) {
+      if (b.stage === BROOD_STAGE.LARVA) {
+        larvae++;
+        if (b.nutrition < 0.72) hungryLarvae = true;
+      }
+    }
+    const queenNeedsFood = Boolean(queen && (queen.cropProtein < 0.62 || queen.energy < 0.72));
+    return clamp(
+      Math.ceil((livingWorkers + larvae * 2) / 10) + (hungryLarvae ? 1 : 0) + (queenNeedsFood ? 1 : 0),
+      1,
+      6
+    );
+  }
+
+  _needsAntBread(world, queen) {
+    if (!world.chambers || world.chambers.length === 0) return false;
+    const hasSeed = this.food.some(
+      (f) => f.stored && !f.spoiled && f.type === FOOD_TYPE.SEEDS && f.mass > 0.05 && f.carriedBy === null
+    );
+    if (!hasSeed) return false;
+    let existingBread = 0;
+    for (const f of this.food) {
+      if (f.type === FOOD_TYPE.BREAD && !f.spoiled && !f.onMidden && f.mass > 0.05) {
+        existingBread++;
+      }
+    }
+    let activeMillers = 0;
+    for (const o of this.ants) {
+      if (
+        o.state === ANT_STATE.HARVEST &&
+        o._millSeedId !== null &&
+        o._millSeedId !== undefined
+      ) {
+        activeMillers++;
+      }
+    }
+    const targetBread = this._getTargetBreadCount(queen);
+    const deficit = targetBread - existingBread;
+    if (deficit <= 0) return false;
+    return activeMillers < Math.min(2, deficit);
+  }
+
+  _findMillableSeed(ant, world) {
+    const claimedIds = new Set();
+    for (const o of this.ants) {
+      if (
+        o.id !== ant.id &&
+        o.state === ANT_STATE.HARVEST &&
+        o._millSeedId !== null &&
+        o._millSeedId !== undefined
+      ) {
+        claimedIds.add(o._millSeedId);
+      }
+    }
+    const granaries = world.chambers.filter((c) => c.type === 'granary');
+    let best = null;
+    let bestScore = Infinity;
+    for (const f of this.food) {
+      if (!f.stored || f.spoiled || f.type !== FOOD_TYPE.SEEDS || f.carriedBy !== null || f.mass <= 0.05) continue;
+      if (claimedIds.has(f.id)) continue;
+      if (f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) continue;
+      const inGranary = granaries.some((g) => dist(f.x, f.y, g.x, g.y) <= g.rx + 3.0);
+      const score = dist(ant.x, ant.y, f.x, f.y) + (inGranary ? 0 : 40);
+      if (score < bestScore) {
+        bestScore = score;
+        best = f;
+      }
+    }
+    return best;
+  }
+
+  _assignSeedMilling(ant, seed, world) {
+    const ch = world.chambers.find((c) => dist(seed.x, seed.y, c.x, c.y) <= c.rx + 3.0) || null;
+    const standY = ch ? world.getChamberFloorYMM(ch, seed.x) - WORKER_FOOT_MM : seed.y;
+    ant.state = ANT_STATE.HARVEST;
+    ant._millSeedId = seed.id;
+    ant._millProgress = 0;
+    ant._relocateFoodId = null;
+    ant._layFoodTrail = false;
+    ant._lastPatchRich = false;
+    ant._approachFoodZ = this._getFoodZ(seed);
+    this._setDestination(ant, seed.x, standY, world);
+    ant.stateTimer = Math.max(40, dist(ant.x, ant.y, seed.x, seed.y) / 2.2 + 24);
+  }
+
+  _findChaffDropSpot(world, seedX, seedY, seedZ, seedRemoved, seedId = null) {
+    const restOff = this._foodRestOffsetMM(FOOD_TYPE.CHAFF);
+    const ch = world.chambers.find((c) => dist(seedX, seedY, c.x, c.y) <= c.rx + 3.0) || null;
+    const minX = ch ? ch.x - ch.rx * 0.72 : WORLD.WALL_MARGIN_MM + 3;
+    const maxX = ch ? ch.x + ch.rx * 0.72 : WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 3;
+    const floorAt = (x) =>
+      ch ? world.getChamberFloorYMM(ch, x) : (world.findFloorYMM(x, seedY, 12) ?? seedY + restOff);
+
+    if (seedRemoved) {
+      const fx = clamp(seedX, minX, maxX);
+      const fy = floorAt(fx) - restOff;
+      if (!world.isSolidMM(fx, fy)) {
+        return { x: fx, y: fy, z: clamp(seedZ, -2.8, 2.8) };
+      }
+    }
+
+    const dxs = [1.8, -1.8, 2.5, -2.5, 3.2, -3.2, 0];
+    const dzs = [0, 1.3, -1.3];
+    for (const dx of dxs) {
+      const cx = clamp(seedX + dx, minX, maxX);
+      const fy = floorAt(cx) - restOff;
+      if (world.isSolidMM(cx, fy)) continue;
+      for (const dz of dzs) {
+        const cz = clamp(seedZ + dz, -2.8, 2.8);
+        const cand = {
+          id: this._nextFoodId,
+          type: FOOD_TYPE.CHAFF,
+          x: cx,
+          y: fy,
+          z: cz,
+          mass: FOOD_PRESETS[FOOD_TYPE.CHAFF].mass,
+          maxMass: FOOD_PRESETS[FOOD_TYPE.CHAFF].mass,
+          stored: false,
+        };
+        const cBounds = getFoodBounds(cand);
+        if (!cBounds) continue;
+        let blocked = false;
+        for (const q of this.ants) {
+          if (q.caste === CASTE.QUEEN && q.state !== ANT_STATE.DEAD) {
+            if (Math.abs(cx - q.x) < 3.6 && Math.abs(fy - q.y) < 3.5) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+        if (blocked) continue;
+        for (const f of this.food) {
+          if (seedRemoved && f.id === seedId) continue;
+          if (f.carriedBy !== null || f.type === FOOD_TYPE.WATER) continue;
+          const fb = getFoodBounds(f);
+          if (!fb) continue;
+          const ox = Math.abs(cBounds.x - fb.x) < cBounds.rx + fb.rx + 0.08;
+          const oy = Math.abs(cBounds.y - fb.y) < cBounds.ry + fb.ry + 0.04;
+          const oz = Math.abs(cBounds.z - fb.z) < cBounds.rz + fb.rz + 0.08;
+          if (ox && oy && oz) {
+            blocked = true;
+            break;
+          }
+        }
+        if (!blocked) {
+          return { x: cx, y: fy, z: cz };
+        }
+      }
+    }
+    const fx = clamp(seedX + 2.0, minX, maxX);
+    return { x: fx, y: floorAt(fx) - restOff, z: clamp(seedZ, -2.8, 2.8) };
+  }
+
+  _pruneMiddenChaff() {
+    const middenChaff = this.food
+      .filter((f) => f.type === FOOD_TYPE.CHAFF && f.onMidden && f.carriedBy === null)
+      .sort((a, b) => (b.middenAgeSec || 0) - (a.middenAgeSec || 0) || b.ageSec - a.ageSec);
+    if (middenChaff.length <= BIO.MAX_MIDDEN_CHAFF) return;
+    const dropIds = new Set(
+      middenChaff.slice(0, middenChaff.length - BIO.MAX_MIDDEN_CHAFF).map((f) => f.id)
+    );
+    this.food = this.food.filter((f) => !dropIds.has(f.id));
+  }
+
+  _completeSeedMilling(ant, seed, world, rng, queen, wallMs) {
+    const breadPreset = FOOD_PRESETS[FOOD_TYPE.BREAD];
+    const chaffPreset = FOOD_PRESETS[FOOD_TYPE.CHAFF];
+    const seedX = seed.x;
+    const seedY = seed.y;
+    const seedZ = this._getFoodZ(seed);
+    const seedId = seed.id;
+    const wasUnhusked = !seed.husked;
+
+    ant.hydration = Math.max(0.05, ant.hydration - BIO.MILL_HYDRATION_COST);
+    const chunk = Math.min(seed.mass, BIO.MILL_SEED_CHUNK);
+    seed.mass -= chunk;
+    seed.husked = true;
+    const seedRemoved = seed.mass <= 0.05;
+    if (seedRemoved) {
+      this.food = this.food.filter((f) => f.id !== seedId);
+    }
+
+    if (wasUnhusked) {
+      const unmiddenChaff = this.food.filter(
+        (f) => f.type === FOOD_TYPE.CHAFF && !f.onMidden
+      ).length;
+      if (unmiddenChaff < 12) {
+        const spot = this._findChaffDropSpot(world, seedX, seedY, seedZ, seedRemoved, seedId);
+        this.food.push({
+          id: this._nextFoodId++,
+          type: FOOD_TYPE.CHAFF,
+          x: spot.x,
+          y: spot.y,
+          z: spot.z,
+          mass: chaffPreset.mass,
+          maxMass: chaffPreset.mass,
+          carbs: chaffPreset.carbs,
+          protein: chaffPreset.protein,
+          water: chaffPreset.water,
+          ageSec: 0,
+          spoilSec: null,
+          evapSec: null,
+          spoiled: false,
+          stored: false,
+          onMidden: false,
+          middenAgeSec: 0,
+          portable: true,
+          carriedBy: null,
+        });
+      }
+    }
+
+    const breadMass = breadPreset.mass * clamp(chunk / BIO.MILL_SEED_CHUNK, 0.4, 1.0);
+    const bread = {
+      id: this._nextFoodId++,
+      type: FOOD_TYPE.BREAD,
+      x: seedX,
+      y: seedY,
+      z: clamp(ant.z ?? seedZ, -3.2, 3.2),
+      mass: breadMass,
+      maxMass: breadPreset.mass,
+      carbs: breadPreset.carbs,
+      protein: breadPreset.protein,
+      water: breadPreset.water,
+      ageSec: 0,
+      spoilSec: breadPreset.spoilSec,
+      evapSec: null,
+      spoiled: false,
+      stored: false,
+      onMidden: false,
+      middenAgeSec: 0,
+      portable: true,
+      carriedBy: ant.id,
+    };
+    this.food.push(bread);
+
+    ant.carrying = CARRY.BREAD;
+    ant.carryingId = bread.id;
+    ant.carryingMeta = this._foodCarryMeta(FOOD_TYPE.BREAD);
+    ant._millSeedId = null;
+    ant._millProgress = 0;
+    ant._layFoodTrail = false;
+    ant._lastPatchRich = false;
+    ant._approachFoodZ = null;
+    ant.pauseKind = 4;
+    ant.pauseTimer = 0.36;
+    ant.speed = 0;
+
+    this.stats.breadMilled = (this.stats.breadMilled || 0) + 1;
+    if (this.stats.breadMilled === 1) {
+      this.logEvent('colony', 'Workers husked a stored seed and kneaded fresh ant bread.', wallMs);
+    }
+
+    const destChamber = this._selectFoodStorageChamber(world, CARRY.BREAD);
+    this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
   }
 
   addFood(world, type, xMM, rng, wallMs = Date.now()) {
@@ -899,7 +1268,7 @@ export class Colony {
       else pupae++;
     }
     for (const f of this.food) {
-      if (f.type === FOOD_TYPE.WATER || f.spoiled) continue;
+      if (f.type === FOOD_TYPE.WATER || f.type === FOOD_TYPE.CHAFF || f.spoiled) continue;
       if (f.stored) storedFood++;
       else surfaceFood++;
     }
@@ -1131,7 +1500,9 @@ export class Colony {
     const toRemove = new Set();
     const queen = this.getQueen();
     const avgEnergy = this._computeAvgEnergy();
-    const hasEdibleFood = this.food.some((f) => f.type !== FOOD_TYPE.WATER && !f.spoiled && f.mass > 0.05);
+    const hasEdibleFood = this.food.some(
+      (f) => f.type !== FOOD_TYPE.WATER && f.type !== FOOD_TYPE.CHAFF && !f.spoiled && f.mass > 0.05
+    );
     const solidObjects = collectSolidObjects(this);
 
     for (const ant of this.ants) {
@@ -1262,7 +1633,7 @@ export class Colony {
       .filter((f) => (f.carriedBy === null || f.carriedBy === undefined) && f.type !== FOOD_TYPE.WATER)
       .sort((a, b) => b.y - a.y);
 
-    const isGranular = (t) => t === FOOD_TYPE.SEEDS || t === FOOD_TYPE.PROTEIN;
+    const isGranular = (t) => this._isSolidFoodType(t);
     const groundedSolids = [];
 
     for (const f of uncarriedFood) {
@@ -1399,6 +1770,21 @@ export class Colony {
         f.mass = Math.max(0, f.maxMass * (1 - f.ageSec / evap));
         if (world) world.addWater(f.x, soakFrac * 0.65);
         if (f.mass <= 0.01) {
+          clearCarrier(f);
+          continue;
+        }
+        keep.push(f);
+        continue;
+      }
+
+      if (f.type === FOOD_TYPE.CHAFF) {
+        if (f.onMidden) {
+          f.middenAgeSec = (f.middenAgeSec || 0) + dtSec;
+          if (f.middenAgeSec >= BIO.CHAFF_MIDDEN_DECAY_SEC) {
+            clearCarrier(f);
+            continue;
+          }
+        } else if (f.carriedBy === null && f.ageSec >= 10 * DAY_SEC) {
           clearCarrier(f);
           continue;
         }
@@ -1616,7 +2002,7 @@ export class Colony {
   _dropCarriedObject(ant, world) {
     if (ant.carrying === CARRY.NONE) return;
     const onSurface = world && ant.y <= world.getSurfaceYMM(ant.x) + 3.0;
-    if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+    if (this._isFoodCarry(ant.carrying)) {
       const f = this.food.find((it) => it.id === ant.carryingId);
       if (f) {
         f.carriedBy = null;
@@ -1674,6 +2060,8 @@ export class Colony {
     ant.carryingMeta = 0;
     ant._refuseFoodId = null;
     ant._relocateFoodId = null;
+    ant._millSeedId = null;
+    ant._millProgress = 0;
   }
 
   _getEffectiveLight(env) {
@@ -1787,7 +2175,13 @@ export class Colony {
     for (const other of this.ants) {
       if (other.id === ant.id || other.caste !== CASTE.WORKER || other.state === ANT_STATE.DEAD) continue;
       if (other.state === ANT_STATE.EXCAVATE_DIG || other.state === ANT_STATE.TROPHALLAXIS) continue;
-      if (other.carrying === CARRY.SOIL || other.carrying === CARRY.CORPSE) continue;
+      if (
+        other.carrying === CARRY.SOIL ||
+        other.carrying === CARRY.CORPSE ||
+        other.carrying === CARRY.CHAFF
+      ) {
+        continue;
+      }
       if ((other.pauseTimer || 0) > 0 || other.turnProgress >= 0 || other.speed >= 0.4) continue;
       if ((other.alarmTimer || 0) > 0.1) continue;
       if (Math.abs(az - (other.z ?? 0)) > 3.2) continue;
@@ -1837,6 +2231,7 @@ export class Colony {
       ant.caste !== CASTE.WORKER ||
       ant.carrying === CARRY.SOIL ||
       ant.carrying === CARRY.CORPSE ||
+      ant.carrying === CARRY.CHAFF ||
       ant.turnProgress >= 0 ||
       (ant.pauseTimer || 0) > 0
     ) {
@@ -1910,7 +2305,13 @@ export class Colony {
     for (const other of this.ants) {
       if (other.id === ant.id || other.caste !== CASTE.WORKER || other.state === ANT_STATE.DEAD) continue;
       if (other.state === ANT_STATE.EXCAVATE_DIG || other.state === ANT_STATE.TROPHALLAXIS) continue;
-      if (other.carrying === CARRY.SOIL || other.carrying === CARRY.CORPSE) continue;
+      if (
+        other.carrying === CARRY.SOIL ||
+        other.carrying === CARRY.CORPSE ||
+        other.carrying === CARRY.CHAFF
+      ) {
+        continue;
+      }
       if ((other.greetCooldown || 0) > 0 || other.turnProgress >= 0 || (other.pauseTimer || 0) > 0) continue;
       if (Math.abs(Math.sin(other.angle)) >= 0.72) continue;
       if (Math.abs(az - (other.z ?? 0)) > 3.6) continue;
@@ -2214,7 +2615,7 @@ export class Colony {
     const ha = ant.headAngle ?? ant.angle;
     const fx = pts.headX + Math.cos(ha) * (ant.caste === CASTE.QUEEN ? 1.15 : 1.05);
     const fy = pts.headY + Math.sin(ha) * (ant.caste === CASTE.QUEEN ? 1.15 : 1.05);
-    if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+    if (this._isFoodCarry(ant.carrying)) {
       const f = this.food.find((it) => it.id === ant.carryingId);
       if (f) {
         f.x = fx;
@@ -2504,9 +2905,24 @@ export class Colony {
       ant.state !== ANT_STATE.HARVEST &&
       ant.state !== ANT_STATE.DRINK
     ) {
-      const granaryFood = this.food.find(
-        (f) => f.stored && !f.spoiled && f.type !== FOOD_TYPE.WATER && f.mass > 0.05 && f.carriedBy === null
-      );
+      const granaryFood =
+        this.food.find(
+          (f) =>
+            f.stored &&
+            !f.spoiled &&
+            f.type === FOOD_TYPE.BREAD &&
+            f.mass > 0.05 &&
+            f.carriedBy === null
+        ) ||
+        this.food.find(
+          (f) =>
+            f.stored &&
+            !f.spoiled &&
+            f.type !== FOOD_TYPE.WATER &&
+            f.type !== FOOD_TYPE.CHAFF &&
+            f.mass > 0.05 &&
+            f.carriedBy === null
+        );
       if (granaryFood && granary) {
         ant.state = ANT_STATE.HARVEST;
         this._setDestination(ant, granaryFood.x, granaryFood.y, world);
@@ -2520,7 +2936,7 @@ export class Colony {
       }
     }
 
-    // 4. Hygienic refuse & necrophoresis check (aged corpses & spoiled portable food)
+    // 4. Hygienic refuse & necrophoresis check (aged corpses, spoiled food & seed chaff)
     if (
       ant.carrying === CARRY.NONE &&
       ant.state !== ANT_STATE.RETURN_FOOD &&
@@ -2537,21 +2953,19 @@ export class Colony {
           (ant.ageSec >= BIO.NURSE_MAX_AGE_SEC || isInterior(c)) &&
           dist(ant.x, ant.y, c.x, c.y) < BIO.CORPSE_SENSE_DIST_MM
       );
-      const spoiledFood = !corpse
+      const refuseFood = !corpse
         ? this.food.find(
             (f) =>
-              f.spoiled &&
-              f.portable &&
-              !f.onMidden &&
+              this._isRefuseFood(f) &&
               f.carriedBy === null &&
               !(f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) &&
               dist(ant.x, ant.y, f.x, f.y) < BIO.CORPSE_SENSE_DIST_MM
           )
         : null;
-      if ((corpse || spoiledFood) && rng.chance(0.22)) {
+      if ((corpse || refuseFood) && rng.chance(0.22)) {
         ant.state = ANT_STATE.NECROPHORESIS;
-        const tgt = corpse || spoiledFood;
-        ant._refuseFoodId = spoiledFood ? spoiledFood.id : null;
+        const tgt = corpse || refuseFood;
+        ant._refuseFoodId = refuseFood ? refuseFood.id : null;
         this._setDestination(ant, tgt.x, tgt.y, world);
         ant.stateTimer = 60;
         return;
@@ -2612,6 +3026,24 @@ export class Colony {
                 dist(ant.x, ant.y, strayInfo.royal.x, strayInfo.royal.y) <= strayInfo.royal.rx + 2;
               if (rng.chance(inRoyal ? 0.85 : 0.60)) {
                 this._assignRoyalFoodRelocation(ant, strayInfo, world, rng, queen);
+                break;
+              }
+            }
+          }
+          // Demand-driven seed husking & salivary milling into ant bread
+          if (
+            ant.carrying === CARRY.NONE &&
+            ant.energy > 0.30 &&
+            ant.hydration >= BIO.MILL_MIN_HYDRATION &&
+            this._needsAntBread(world, queen)
+          ) {
+            const millSeed = this._findMillableSeed(ant, world);
+            if (millSeed) {
+              const urgent =
+                this.brood.some((b) => b.stage === BROOD_STAGE.LARVA && b.nutrition < 0.72) ||
+                Boolean(queen && (queen.cropProtein < 0.62 || queen.energy < 0.72));
+              if (rng.chance(urgent ? 0.80 : 0.55)) {
+                this._assignSeedMilling(ant, millSeed, world);
                 break;
               }
             }
@@ -2869,21 +3301,57 @@ export class Colony {
             }
             break;
           }
-          // Fetch stored solid food (protein preferred over seeds) to feed larvae
+          // Fetch stored solid food (protein -> ant bread -> edible fallback) to feed larvae
+          const storedProtein = this.food.find(
+            (f) =>
+              f.stored &&
+              !f.spoiled &&
+              !f.onMidden &&
+              f.type === FOOD_TYPE.PROTEIN &&
+              f.mass > 0.05 &&
+              f.carriedBy === null
+          );
+          const storedBread = !storedProtein
+            ? this.food.find(
+                (f) =>
+                  f.stored &&
+                  !f.spoiled &&
+                  !f.onMidden &&
+                  f.type === FOOD_TYPE.BREAD &&
+                  f.mass > 0.05 &&
+                  f.carriedBy === null
+              )
+            : null;
+          if (
+            !storedProtein &&
+            !storedBread &&
+            hungryLarva.nutrition > 0.25 &&
+            ant.hydration >= BIO.MILL_MIN_HYDRATION &&
+            ant.energy > 0.35 &&
+            !this.ants.some(
+              (o) =>
+                o.id !== ant.id &&
+                o.state === ANT_STATE.HARVEST &&
+                o._millSeedId !== null &&
+                o._millSeedId !== undefined
+            )
+          ) {
+            const millSeed = this._findMillableSeed(ant, world);
+            if (millSeed && rng.chance(0.45)) {
+              this._assignSeedMilling(ant, millSeed, world);
+              break;
+            }
+          }
           const storedFood =
+            storedProtein ||
+            storedBread ||
             this.food.find(
               (f) =>
                 f.stored &&
                 !f.spoiled &&
-                f.type === FOOD_TYPE.PROTEIN &&
-                f.mass > 0.05 &&
-                f.carriedBy === null
-            ) ||
-            this.food.find(
-              (f) =>
-                f.stored &&
-                !f.spoiled &&
+                !f.onMidden &&
                 f.type !== FOOD_TYPE.WATER &&
+                f.type !== FOOD_TYPE.CHAFF &&
                 f.protein > 0.1 &&
                 f.mass > 0.05 &&
                 f.carriedBy === null
@@ -2938,6 +3406,7 @@ export class Colony {
                     (f) =>
                       f.stored &&
                       !f.spoiled &&
+                      !f.onMidden &&
                       f.type === FOOD_TYPE.PROTEIN &&
                       f.mass > 0.05 &&
                       f.carriedBy === null
@@ -2947,7 +3416,18 @@ export class Colony {
                 (f) =>
                   f.stored &&
                   !f.spoiled &&
+                  !f.onMidden &&
+                  f.type === FOOD_TYPE.BREAD &&
+                  f.mass > 0.05 &&
+                  f.carriedBy === null
+              ) ||
+              this.food.find(
+                (f) =>
+                  f.stored &&
+                  !f.spoiled &&
+                  !f.onMidden &&
                   f.type !== FOOD_TYPE.WATER &&
+                  f.type !== FOOD_TYPE.CHAFF &&
                   (queen.cropProtein < 0.62 ? f.protein > 0.1 : f.carbs > 0.1) &&
                   f.mass > 0.05 &&
                   f.carriedBy === null
@@ -3260,9 +3740,17 @@ export class Colony {
         }
 
         // Never lose track of carried food while foraging (prevents double-pickup leaks)
-        if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+        if (this._isEdibleFoodCarry(ant.carrying)) {
           const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
           this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+          break;
+        }
+        if (ant.carrying === CARRY.CHAFF) {
+          const mx = clamp(world.middenX + rng.range(-7, 7), WORLD.WIDTH_MM - 48, WORLD.WIDTH_MM - 10);
+          ant.state = ANT_STATE.NECROPHORESIS;
+          ant._refuseFoodId = ant.carryingId;
+          this._setDestination(ant, mx, world.getSurfaceYMM(mx) - 0.8, world);
+          ant.stateTimer = 110;
           break;
         }
 
@@ -3399,9 +3887,68 @@ export class Colony {
       }
 
       case ANT_STATE.HARVEST: {
-        if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+        if (this._isEdibleFoodCarry(ant.carrying)) {
           const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
           this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+          break;
+        }
+        if (ant.carrying === CARRY.CHAFF) {
+          const mx = clamp(world.middenX + rng.range(-7, 7), WORLD.WIDTH_MM - 48, WORLD.WIDTH_MM - 10);
+          ant.state = ANT_STATE.NECROPHORESIS;
+          ant._refuseFoodId = ant.carryingId;
+          this._setDestination(ant, mx, world.getSurfaceYMM(mx) - 0.8, world);
+          ant.stateTimer = 110;
+          break;
+        }
+        if (ant._millSeedId !== null && ant._millSeedId !== undefined) {
+          const seed = this.food.find(
+            (f) =>
+              f.id === ant._millSeedId &&
+              f.stored &&
+              !f.spoiled &&
+              f.type === FOOD_TYPE.SEEDS &&
+              f.carriedBy === null &&
+              f.mass > 0.05
+          );
+          if (
+            !seed ||
+            (ant.alarmTimer || 0) > 0.1 ||
+            ant.hydration < BIO.MILL_MIN_HYDRATION * 0.75
+          ) {
+            ant._millSeedId = null;
+            ant._millProgress = 0;
+            ant._approachFoodZ = null;
+            ant.state = ANT_STATE.REST;
+            ant.stateTimer = rng.range(4, 10);
+            break;
+          }
+          ant._approachFoodZ = this._getFoodZ(seed);
+          const fBounds = getFoodBounds(seed);
+          const reachR = Math.max(2.8, fBounds ? fBounds.rx + 1.85 : 2.8);
+          if (dist(ant.x, ant.y, seed.x, seed.y) < reachR) {
+            this._aimHeadToward(ant, seed.x, seed.y, world, 0.45);
+            ant._millProgress = (ant._millProgress || 0) + dtSec;
+            if (ant._millProgress >= BIO.MILL_DURATION_SEC) {
+              this._completeSeedMilling(ant, seed, world, rng, queen, wallMs);
+            } else {
+              ant.pauseKind = 8;
+              ant.pauseTimer = clamp(BIO.MILL_DURATION_SEC - ant._millProgress, 0.15, 0.45);
+              ant.speed = 0;
+              ant.stateTimer = Math.max(ant.stateTimer, 10);
+            }
+          } else if (ant.stateTimer <= 0) {
+            ant._avoidFoodId = seed.id;
+            ant._avoidFoodTimer = 25;
+            ant._millSeedId = null;
+            ant._millProgress = 0;
+            ant._approachFoodZ = null;
+            ant.state = ANT_STATE.REST;
+            ant.stateTimer = rng.range(6, 12);
+          } else if (dist(ant.targetX, ant.targetY, seed.x, seed.y) > 1.8) {
+            const ch = world.chambers.find((c) => dist(seed.x, seed.y, c.x, c.y) <= c.rx + 3.0) || null;
+            const standY = ch ? world.getChamberFloorYMM(ch, seed.x) - WORKER_FOOT_MM : seed.y;
+            this._setDestination(ant, seed.x, standY, world);
+          }
           break;
         }
         if (ant._relocateFoodId !== null && ant._relocateFoodId !== undefined) {
@@ -3414,15 +3961,13 @@ export class Colony {
                   f.portable &&
                   f.carriedBy === null &&
                   f.mass > 0.05 &&
-                  (f.type === FOOD_TYPE.SEEDS || f.type === FOOD_TYPE.PROTEIN) &&
+                  (f.type === FOOD_TYPE.SEEDS ||
+                    f.type === FOOD_TYPE.PROTEIN ||
+                    f.type === FOOD_TYPE.BREAD) &&
                   dist(f.x, f.y, royalCh.x, royalCh.y) <= royalCh.rx + 2
               )
             : null;
-          const relocCarry = reloc
-            ? reloc.type === FOOD_TYPE.SEEDS
-              ? CARRY.SEED
-              : CARRY.PROTEIN
-            : CARRY.NONE;
+          const relocCarry = reloc ? this._foodTypeToCarry(reloc.type) : CARRY.NONE;
           const destChamber = reloc ? this._selectFoodStorageChamber(world, relocCarry) : null;
           if (!reloc || !royalCh || !destChamber || destChamber.id === royalCh.id) {
             ant._relocateFoodId = null;
@@ -3439,7 +3984,7 @@ export class Colony {
             reloc.stored = false;
             ant.carrying = relocCarry;
             ant.carryingId = reloc.id;
-            ant.carryingMeta = relocCarry === CARRY.SEED ? 1 : 2;
+            ant.carryingMeta = this._foodCarryMeta(reloc.type);
             ant._relocateFoodId = null;
             ant._layFoodTrail = false;
             ant._lastPatchRich = false;
@@ -3501,7 +4046,9 @@ export class Colony {
               f.id !== food.id &&
               !f.stored &&
               !f.spoiled &&
+              !f.onMidden &&
               f.type !== FOOD_TYPE.WATER &&
+              f.type !== FOOD_TYPE.CHAFF &&
               f.carriedBy === null &&
               dist(f.x, f.y, food.x, food.y) < 14
           ).length;
@@ -3541,9 +4088,9 @@ export class Colony {
             }
             if (ant.carrying === CARRY.NONE && food.carriedBy === null && food.mass > 0.05) {
               food.carriedBy = ant.id;
-              ant.carrying = food.type === FOOD_TYPE.SEEDS ? CARRY.SEED : CARRY.PROTEIN;
+              ant.carrying = this._foodTypeToCarry(food.type);
               ant.carryingId = food.id;
-              ant.carryingMeta = food.type === FOOD_TYPE.SEEDS ? 1 : 2;
+              ant.carryingMeta = this._foodCarryMeta(food.type);
               ant._approachFoodZ = null;
               ant.pauseKind = 4;
               ant.pauseTimer = 0.40;
@@ -3780,7 +4327,7 @@ export class Colony {
             (queen && dist(ant.x, ant.y, queen.x, queen.y) < 5.0));
 
         if (arrivedChamber || arrivedFallback) {
-          if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+          if (this._isEdibleFoodCarry(ant.carrying)) {
             const f = this.food.find((it) => it.id === ant.carryingId);
             if (f) {
               const restOff = this._foodRestOffsetMM(f.type);
@@ -3975,7 +4522,7 @@ export class Colony {
             }
           }
         } else if (ant.stateTimer <= 0) {
-          if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+          if (this._isFoodCarry(ant.carrying)) {
             ant._avoidFoodId = ant.carryingId;
             ant._avoidFoodTimer = 20;
             this._dropCarriedObject(ant, world);
@@ -3992,9 +4539,17 @@ export class Colony {
 
       case ANT_STATE.EXCAVATE_SEEK: {
         // Never hold onto food/soil while seeking a new wall face to excavate
-        if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+        if (this._isEdibleFoodCarry(ant.carrying)) {
           const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
           this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
+          break;
+        }
+        if (ant.carrying === CARRY.CHAFF) {
+          const mx = clamp(world.middenX + rng.range(-7, 7), WORLD.WIDTH_MM - 48, WORLD.WIDTH_MM - 10);
+          ant.state = ANT_STATE.NECROPHORESIS;
+          ant._refuseFoodId = ant.carryingId;
+          this._setDestination(ant, mx, world.getSurfaceYMM(mx) - 0.8, world);
+          ant.stateTimer = 110;
           break;
         }
         if (ant.carrying === CARRY.SOIL) {
@@ -4232,9 +4787,7 @@ export class Colony {
             const sf = this.food.find(
               (f) =>
                 f.id === ant._refuseFoodId &&
-                f.spoiled &&
-                f.portable &&
-                !f.onMidden &&
+                this._isRefuseFood(f) &&
                 f.carriedBy === null &&
                 dist(ant.x, ant.y, f.x, f.y) < 30
             );
@@ -4255,9 +4808,7 @@ export class Colony {
           if (!targetItem) {
             const sf = this.food.find(
               (f) =>
-                f.spoiled &&
-                f.portable &&
-                !f.onMidden &&
+                this._isRefuseFood(f) &&
                 f.carriedBy === null &&
                 !(f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) &&
                 dist(ant.x, ant.y, f.x, f.y) < 30
@@ -4289,9 +4840,9 @@ export class Colony {
             targetItem.carriedBy = ant.id;
             if (targetIsFood) {
               targetItem.stored = false;
-              ant.carrying = targetItem.type === FOOD_TYPE.SEEDS ? CARRY.SEED : CARRY.PROTEIN;
+              ant.carrying = this._foodTypeToCarry(targetItem.type);
               ant.carryingId = targetItem.id;
-              ant.carryingMeta = targetItem.type === FOOD_TYPE.SEEDS ? 1 : 2;
+              ant.carryingMeta = this._foodCarryMeta(targetItem.type);
               ant._refuseFoodId = targetItem.id;
               ant._approachFoodZ = null;
               ant.pauseKind = 4;
@@ -4324,7 +4875,7 @@ export class Colony {
             this._setDestination(ant, targetItem.x, targetItem.y, world);
           }
         } else {
-          // Carrying corpse or spoiled refuse to surface midden
+          // Carrying corpse or spoiled/chaff refuse to surface midden
           const onSurface = ant.y <= world.getSurfaceYMM(ant.x) + 2.6;
           if (onSurface && Math.abs(ant.x - ant.targetX) < 5.0) {
             const dropX = this._keepClearOfWaterDishX(ant.x, world, 2.2);
@@ -4351,9 +4902,14 @@ export class Colony {
                 sf.carriedBy = null;
                 sf.stored = false;
                 sf.onMidden = true;
+                sf.middenAgeSec = 0;
                 sf.x = aheadX;
                 sf.y = world.getSurfaceYMM(aheadX) - this._foodRestOffsetMM(sf.type);
                 sf.z = clamp(ant.z ?? 0, -3.2, 3.2);
+                if (sf.type === FOOD_TYPE.CHAFF) {
+                  this.stats.chaffCleared = (this.stats.chaffCleared || 0) + 1;
+                  this._pruneMiddenChaff();
+                }
               }
               this.stats.refuseCleared = (this.stats.refuseCleared || 0) + 1;
             }
@@ -4570,7 +5126,8 @@ export class Colony {
     let bestScore = -Infinity;
     const onSurface = ant.y <= world.getSurfaceYMM(ant.x) + 3.0;
     for (const f of this.food) {
-      if (f.stored || f.spoiled || f.carriedBy !== null || f.mass <= 0.05) continue;
+      if (f.stored || f.spoiled || f.onMidden || f.carriedBy !== null || f.mass <= 0.05) continue;
+      if (f.type === FOOD_TYPE.CHAFF) continue;
       if (f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) continue;
       if (f.type === FOOD_TYPE.WATER && ant.hydration > 0.75) continue;
       if (
@@ -4615,7 +5172,8 @@ export class Colony {
     let best = null;
     let bestD = radius;
     for (const f of this.food) {
-      if (f.spoiled || f.carriedBy !== null || f.mass <= 0.05) continue;
+      if (f.spoiled || f.onMidden || f.carriedBy !== null || f.mass <= 0.05) continue;
+      if (f.type === FOOD_TYPE.CHAFF) continue;
       if (wantWater ? f.type !== FOOD_TYPE.WATER : f.type === FOOD_TYPE.WATER) continue;
       const d = dist(x, y, f.x, f.y);
       if (d < bestD) {
@@ -5066,7 +5624,12 @@ export class Colony {
         if (dist(b.x, b.y, ch.x, ch.y) <= ch.rx + 3) occupancy++;
       }
       for (const f of this.food) {
-        if (f.stored && f.type !== FOOD_TYPE.WATER && dist(f.x, f.y, ch.x, ch.y) <= ch.rx + 3) {
+        if (
+          f.stored &&
+          f.type !== FOOD_TYPE.WATER &&
+          f.type !== FOOD_TYPE.CHAFF &&
+          dist(f.x, f.y, ch.x, ch.y) <= ch.rx + 3
+        ) {
           occupancy++;
         }
       }
@@ -5975,6 +6538,11 @@ export class Colony {
             if (br) {
               this._aimHeadToward(ant, br.x, br.y, world, 0.52);
             }
+          }
+        } else if (ant.pauseKind === 8 && ant._millSeedId != null) {
+          const seed = this.food.find((f) => f.id === ant._millSeedId);
+          if (seed) {
+            this._aimHeadToward(ant, seed.x, seed.y, world, 0.48);
           }
         }
         // pauseKind 4 (pickup grasp), 5 (deposit put-down), and 7 (calmly being groomed): hold body still.
@@ -6892,9 +7460,17 @@ export class Colony {
           const oz = other.z ?? 0;
           if (Math.abs(oz) > 0.6) {
             passTargetZ = -Math.sign(oz) * 3.1;
-          } else if (ant.carrying === CARRY.SOIL || ant.carrying === CARRY.CORPSE) {
+          } else if (
+            ant.carrying === CARRY.SOIL ||
+            ant.carrying === CARRY.CORPSE ||
+            ant.carrying === CARRY.CHAFF
+          ) {
             passTargetZ = -3.1;
-          } else if (other.carrying === CARRY.SOIL || other.carrying === CARRY.CORPSE) {
+          } else if (
+            other.carrying === CARRY.SOIL ||
+            other.carrying === CARRY.CORPSE ||
+            other.carrying === CARRY.CHAFF
+          ) {
             passTargetZ = 3.1;
           } else {
             passTargetZ = ant.id > other.id ? 3.1 : -3.1;
@@ -6911,7 +7487,8 @@ export class Colony {
               other.surfacePlane === 1 ||
               oz < -2.5 ||
               other.carrying === CARRY.SOIL ||
-              other.carrying === CARRY.CORPSE;
+              other.carrying === CARRY.CORPSE ||
+              other.carrying === CARRY.CHAFF;
           }
           break;
         }
@@ -7433,7 +8010,7 @@ export class Colony {
 
       if (
         ant.state === ANT_STATE.RETURN_FOOD &&
-        (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) &&
+        this._isEdibleFoodCarry(ant.carrying) &&
         world.chambers.length > 1
       ) {
         const altCandidates = world.chambers.filter(
@@ -7442,7 +8019,7 @@ export class Colony {
         const altCh =
           altCandidates.find((c) => c.type === 'granary') || altCandidates[0] || null;
         if (altCh) {
-          const foodType = ant.carrying === CARRY.SEED ? FOOD_TYPE.SEEDS : FOOD_TYPE.PROTEIN;
+          const foodType = this._carryToFoodType(ant.carrying) || FOOD_TYPE.PROTEIN;
           const spot = this._findChamberStorageSpot(world, altCh, foodType, rng, ant.carryingId);
           const standX = this._standXForSpot(world, spot.x, spot.floorY, altCh);
           ant._depositSpotX = spot.x;
@@ -7510,13 +8087,18 @@ export class Colony {
         ant._avoidFoodTimer = 22;
       }
     } else if (ant.state === ANT_STATE.HARVEST || ant.state === ANT_STATE.RETURN_FOOD) {
-      if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+      if (this._isFoodCarry(ant.carrying)) {
         ant._avoidFoodId = ant.carryingId;
         ant._avoidFoodTimer = 22;
       } else if (ant._relocateFoodId !== null && ant._relocateFoodId !== undefined) {
         ant._avoidFoodId = ant._relocateFoodId;
         ant._avoidFoodTimer = 22;
         ant._relocateFoodId = null;
+      } else if (ant._millSeedId !== null && ant._millSeedId !== undefined) {
+        ant._avoidFoodId = ant._millSeedId;
+        ant._avoidFoodTimer = 22;
+        ant._millSeedId = null;
+        ant._millProgress = 0;
       }
     }
 
@@ -8034,6 +8616,7 @@ export class Colony {
         } else if (
           ant.carrying !== CARRY.SOIL &&
           ant.carrying !== CARRY.CORPSE &&
+          ant.carrying !== CARRY.CHAFF &&
           (curZ > 1.2 ||
             (ant.carrying === CARRY.NONE &&
               Math.sin(ant.angle) > 0.65 &&
@@ -8259,6 +8842,12 @@ export class Colony {
           a._trailFollowDir === -1 || a._trailFollowDir === 1 ? a._trailFollowDir : 0,
         _relocateFoodId:
           typeof a._relocateFoodId === 'number' ? a._relocateFoodId : null,
+        _millSeedId:
+          typeof a._millSeedId === 'number' ? a._millSeedId : null,
+        _millProgress:
+          typeof a._millProgress === 'number' && Number.isFinite(a._millProgress)
+            ? Math.max(0, a._millProgress)
+            : 0,
         _trailSearchTimer:
           typeof a._trailSearchTimer === 'number' && Number.isFinite(a._trailSearchTimer)
             ? Math.max(0, a._trailSearchTimer)
@@ -8272,7 +8861,15 @@ export class Colony {
     });
     this.brood = data.brood || [];
     this.food = (data.food || []).map((f) => {
-      const normalized = { ...f, onMidden: Boolean(f.onMidden) };
+      const normalized = {
+        ...f,
+        onMidden: Boolean(f.onMidden),
+        husked: Boolean(f.husked),
+        middenAgeSec:
+          typeof f.middenAgeSec === 'number' && Number.isFinite(f.middenAgeSec)
+            ? Math.max(0, f.middenAgeSec)
+            : 0,
+      };
       if (normalized.type === FOOD_TYPE.WATER && (normalized.evapSec ?? 0) > 60) {
         return { ...normalized, evapSec: 28, ageSec: 0, maxMass: 1.0, mass: Math.min(normalized.mass ?? 1.0, 1.0) };
       }
@@ -8284,6 +8881,8 @@ export class Colony {
     this.stats = {
       ...this.stats,
       ...(data.stats || {}),
+      breadMilled: data.stats?.breadMilled ?? 0,
+      chaffCleared: data.stats?.chaffCleared ?? 0,
       refuseCleared: data.stats?.refuseCleared ?? 0,
       broodRelocated: data.stats?.broodRelocated ?? 0,
       antennationCount: data.stats?.antennationCount ?? 0,
@@ -8439,7 +9038,7 @@ export class Colony {
 
     for (const ant of this.ants) {
       if (ant.state === ANT_STATE.DEAD || ant.carrying === CARRY.NONE) continue;
-      if (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) {
+      if (this._isFoodCarry(ant.carrying)) {
         if (ant.carryingId !== null && foodById.has(ant.carryingId)) {
           foodCarrierById.set(ant.carryingId, ant.id);
         } else {
@@ -8478,6 +9077,7 @@ export class Colony {
         !f.stored &&
         !f.spoiled &&
         f.type !== FOOD_TYPE.WATER &&
+        f.type !== FOOD_TYPE.CHAFF &&
         (f.carriedBy === null || f.carriedBy === undefined) &&
         f.y > world.getNaturalSurfaceYMM(f.x) + 10 &&
         world.chambers.some((c) => c.type !== 'royal' && dist(f.x, f.y, c.x, c.y) <= c.rx + 2)
@@ -8541,6 +9141,14 @@ export class Colony {
       ) {
         ant._relocateFoodId = null;
       }
+      if (
+        ant._millSeedId !== null &&
+        ant._millSeedId !== undefined &&
+        (ant.state !== ANT_STATE.HARVEST || !foodById.has(ant._millSeedId))
+      ) {
+        ant._millSeedId = null;
+        ant._millProgress = 0;
+      }
       if (ant.digTargetX !== null && ant.digTargetY !== null && !world.isSolidMM(ant.digTargetX, ant.digTargetY)) {
         ant.digTargetX = null;
         ant.digTargetY = null;
@@ -8576,12 +9184,20 @@ export class Colony {
         placedSurfaceWorkers.push({ x: ant.x, y: ant.y });
       }
       if (
-        (ant.carrying === CARRY.SEED || ant.carrying === CARRY.PROTEIN) &&
+        this._isEdibleFoodCarry(ant.carrying) &&
         ant.state !== ANT_STATE.RETURN_FOOD &&
         ant.state !== ANT_STATE.NECROPHORESIS
       ) {
         const destChamber = this._selectFoodStorageChamber(world, ant.carrying);
         this._routeReturnFoodToChamber(ant, world, destChamber, null, queen);
+        continue;
+      }
+      if (ant.carrying === CARRY.CHAFF && ant.state !== ANT_STATE.NECROPHORESIS) {
+        ant.state = ANT_STATE.NECROPHORESIS;
+        ant._refuseFoodId = ant.carryingId;
+        const mx = clamp(world.middenX, WORLD.WIDTH_MM - 48, WORLD.WIDTH_MM - 10);
+        this._setDestination(ant, mx, world.getSurfaceYMM(mx) - 0.8, world);
+        ant.stateTimer = 110;
         continue;
       }
 
@@ -8652,9 +9268,9 @@ export class Colony {
       const restOff = this._foodRestOffsetMM(f.type);
       settleItem(f, restOff);
       const isSurface = !f.stored && f.y <= world.getSurfaceYMM(f.x) + 3.0;
-      if (isSurface && (f.type === FOOD_TYPE.SEEDS || f.type === FOOD_TYPE.PROTEIN)) {
+      if (isSurface && this._isSolidFoodType(f.type)) {
         f.y = world.getSurfaceYMM(f.x) - restOff;
-      } else if (f.type === FOOD_TYPE.SEEDS || f.type === FOOD_TYPE.PROTEIN) {
+      } else if (this._isSolidFoodType(f.type)) {
         const floorY = world.findFloorYMM(f.x, f.y, WORLD.HEIGHT_MM);
         if (floorY !== null && floorY - f.y > restOff + 0.15) {
           const hasSupportBelow = this.food.some(
@@ -8677,7 +9293,13 @@ export class Colony {
     if (world.chambers && world.chambers.length > 0) {
       for (const f of this.food) {
         if (!f.stored || (f.carriedBy !== null && f.carriedBy !== undefined)) continue;
-        if (f.type !== FOOD_TYPE.SEEDS && f.type !== FOOD_TYPE.PROTEIN) continue;
+        if (
+          f.type !== FOOD_TYPE.SEEDS &&
+          f.type !== FOOD_TYPE.PROTEIN &&
+          f.type !== FOOD_TYPE.BREAD
+        ) {
+          continue;
+        }
         const ch = world.chambers.find((c) => dist(f.x, f.y, c.x, c.y) <= c.rx + 4);
         if (!ch) continue;
         if (!this._isClearChamberFloorSpot(world, f.x, f.y)) {

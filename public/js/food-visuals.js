@@ -14,6 +14,8 @@ export const FOOD_REST_OFFSET_MM = Object.freeze({
   protein: 0.60,
   honey: 0.80,
   water: 0.80,
+  bread: 0.48,
+  chaff: 0.24,
 });
 
 export function getFoodMassScale(mass, maxMass) {
@@ -66,6 +68,32 @@ export function getFoodVisualVariant(type, id = 0) {
       restRotZ: -0.13 + u4 * 0.26,
       zOff: -1.2 + u5 * 3.2,
       storedZOff: 1.3 + u5 * 1.0,
+    };
+  }
+
+  if (type === 'bread') {
+    return {
+      subtype: 'bread',
+      baseRx: 0.78 + u0 * 0.16,
+      baseRy: 0.44 + u1 * 0.08,
+      baseRz: 0.54 + u2 * 0.10,
+      restRotY: -0.9 + u3 * 1.8,
+      restRotZ: -0.10 + u4 * 0.20,
+      zOff: -1.0 + u5 * 2.8,
+      storedZOff: 1.3 + u5 * 1.0,
+    };
+  }
+
+  if (type === 'chaff') {
+    return {
+      subtype: 'chaff',
+      baseRx: 0.86 + u0 * 0.20,
+      baseRy: 0.22 + u1 * 0.06,
+      baseRz: 0.44 + u2 * 0.12,
+      restRotY: -1.4 + u3 * 2.8,
+      restRotZ: -0.16 + u4 * 0.32,
+      zOff: -1.4 + u5 * 3.4,
+      storedZOff: 1.2 + u5 * 1.2,
     };
   }
 

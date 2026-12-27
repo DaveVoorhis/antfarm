@@ -807,7 +807,8 @@ export class FormicariumScene {
     const alive = new Set();
     let newDropIdx = 0;
     for (const f of foodList) {
-      const isSolidPiece = f.t === 'seeds' || f.t === 'protein';
+      const isSolidPiece =
+        f.t === 'seeds' || f.t === 'protein' || f.t === 'bread' || f.t === 'chaff';
       const isCarried = f.cb !== null && f.cb !== undefined;
       if (isCarried && !isSolidPiece) continue;
       alive.add(f.id);
@@ -828,6 +829,16 @@ export class FormicariumScene {
         } else if (f.t === 'protein') {
           const chunkGeo = this._props.geo.protein[Math.abs(f.id | 0) % this._props.geo.protein.length];
           main = new THREE.Mesh(chunkGeo, this._props.mat.protein);
+          main.castShadow = true;
+          main.receiveShadow = true;
+        } else if (f.t === 'bread') {
+          const breadGeo = this._props.geo.bread[Math.abs(f.id | 0) % this._props.geo.bread.length];
+          main = new THREE.Mesh(breadGeo, this._props.mat.bread);
+          main.castShadow = true;
+          main.receiveShadow = true;
+        } else if (f.t === 'chaff') {
+          const chaffGeo = this._props.geo.chaff[Math.abs(f.id | 0) % this._props.geo.chaff.length];
+          main = new THREE.Mesh(chaffGeo, this._props.mat.chaff);
           main.castShadow = true;
           main.receiveShadow = true;
         } else if (f.t === 'honey') {
@@ -892,6 +903,10 @@ export class FormicariumScene {
         if (f.t === 'seeds') {
           const freshMat = entry.variant.subtype === 'oat' ? this._props.mat.oat : this._props.mat.millet;
           entry.main.material = f.sp ? this._props.mat.seedSpoiled : freshMat;
+        } else if (f.t === 'bread') {
+          entry.main.material = f.sp ? this._props.mat.breadSpoiled : this._props.mat.bread;
+        } else if (f.t === 'chaff') {
+          entry.main.material = this._props.mat.chaff;
         } else {
           entry.main.material = f.sp ? this._props.mat.proteinSpoiled : this._props.mat.protein;
         }
@@ -1387,7 +1402,11 @@ export class FormicariumScene {
     this._carriedFoodAntIds.clear();
     this._carriedFoodDimsByAntId.clear();
     for (const f of food) {
-      if (f.cb !== null && f.cb !== undefined && (f.t === 'seeds' || f.t === 'protein')) {
+      if (
+        f.cb !== null &&
+        f.cb !== undefined &&
+        (f.t === 'seeds' || f.t === 'protein' || f.t === 'bread' || f.t === 'chaff')
+      ) {
         this._carriedFoodAntIds.add(f.cb);
         this._carriedFoodDimsByAntId.set(f.cb, getFoodDimensionsMM(f.t, f.id, f.m, f.mm));
       }
