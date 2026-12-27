@@ -296,9 +296,21 @@ async function bootstrap() {
     window.addEventListener('resize', resizeCanvas);
   }
 
+  const handleBootstrapFailure = (err) => {
+    console.error('[antfarm] Bootstrap failed:', err);
+    if (camConfig.ingestUrl) {
+      postIngestEvent('/error', { message: String(err?.message || err) });
+    }
+    setConnected(false);
+    setTimeout(bootstrap, 2000);
+  };
+
   try {
     const res = await fetch('/api/state', { cache: 'no-store' });
-    if (!res.ok) throw new Error(`State fetch failed: ${res.status}`);
+    if (!res.ok) {
+      handleBootstrapFailure(new Error(`State fetch failed: ${res.status}`));
+      return;
+    }
     const snap = await res.json();
     state.world = snap.world || state.world;
     state.terrainVersion = snap.terrainVersion || 0;
@@ -363,12 +375,7 @@ async function bootstrap() {
       });
     }
   } catch (err) {
-    console.error('[antfarm] Bootstrap failed:', err);
-    if (camConfig.ingestUrl) {
-      postIngestEvent('/error', { message: String(err?.message || err) });
-    }
-    setConnected(false);
-    setTimeout(bootstrap, 2000);
+    handleBootstrapFailure(err);
   }
 }
 
@@ -609,6 +616,7 @@ function getInterpolatedAnt(curr, alpha) {
   let tt = curr.tt;
   let tfl = curr.tfl;
   let ta = curr.ta;
+  let tr = curr.tr;
   if (prevTp >= 0 && currTp >= prevTp) {
     tp = prevTp + (currTp - prevTp) * alpha;
   } else if (prevTp >= 0.5 && currTp < 0) {
@@ -618,6 +626,7 @@ function getInterpolatedAnt(curr, alpha) {
     tt = prev.tt;
     tfl = prev.tfl;
     ta = prev.ta;
+    tr = prev.tr;
   } else if (prevTp < 0 && currTp >= 0) {
     tp = currTp * alpha;
   }
@@ -640,6 +649,7 @@ function getInterpolatedAnt(curr, alpha) {
     out.tt = tt;
     out.tfl = tfl;
     out.ta = ta;
+    out.tr = tr;
   }
   return out;
 }
@@ -775,7 +785,7 @@ if (!camConfig.cameraMode) {
         const rect = canvas.getBoundingClientRect();
         const nx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
         const ny = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 - 1;
-        sceneWorld.setViewTarget({ hoverTiltX: nx * 1.5, hoverTiltY: -ny * 1.0 });
+        sceneWorld.setViewTarget({ hoverTiltX: nx * 1.5, hoverTiltY: -ny });
       }
     }
     if (!state.dragging) return;

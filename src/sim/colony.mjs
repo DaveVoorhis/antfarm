@@ -22,11 +22,16 @@ import {
 
 const WORKER_FOOT_MM = 0.80;
 const QUEEN_FOOT_MM = 0.95;
-const QUEEN_FORWARD_Z = 2.8;
+const QUEEN_FORWARD_Z = 2.45;
 const QUEEN_Z_LIMIT = 3.0;
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function turnEase(tp) {
+  const c = clamp(tp, 0, 1);
+  return 0.70 * c + 0.30 * (c * c * (3 - 2 * c));
 }
 
 function wrapAngle(a) {
@@ -304,6 +309,10 @@ export class Colony {
       turnFromFacingLeft: Math.cos(wrapAngle(angle)) < 0,
       turnToFacingLeft: Math.cos(wrapAngle(angle)) < 0,
       turnArcScale: 1.0,
+      turnRadius: isQueen ? 2.2 : 2.0,
+      turnFwdRadius: isQueen ? 2.2 : 2.0,
+      turnOnSurface: false,
+      turnSurfacePlane: 0,
       turnStartZ: 0,
       turnEndZ: 0,
       turnFlipped: false,
@@ -1624,9 +1633,33 @@ export class Colony {
     return count;
   }
 
+  _workerQueenTargetZ(worker, queen, fallbackZ = 0) {
+    if (!queen) return clamp(fallbackZ, -3.2, 3.2);
+    const qz = queen.z ?? QUEEN_FORWARD_Z;
+    if (Math.abs(worker.x - queen.x) < 3.8) {
+      return clamp(qz - 2.2, -3.2, 3.2);
+    }
+    return clamp(qz + (worker.id % 2 === 0 ? 0.35 : -0.35), -3.2, 3.2);
+  }
+
   _aimHeadToward(ant, tx, ty, world, maxFlex = 0.52) {
     const angTo = Math.atan2(ty - ant.y, tx - ant.x);
-    const candHead = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, angTo), -maxFlex, maxFlex));
+    const rawDiff = angleDiff(ant.angle, angTo);
+    // Never slam head into floor/ceiling when target is behind the ant
+    if (Math.abs(rawDiff) > 1.25) {
+      const relax = wrapAngle((ant.headAngle ?? ant.angle) + angleDiff(ant.headAngle ?? ant.angle, ant.angle) * 0.35);
+      const pts = this.getAntSegmentPoints(ant, ant.angle, relax, ant.gasterAngle);
+      if (!world || !world.isSolidMM(pts.headX, pts.headY)) {
+        ant.headAngle = relax;
+      }
+      return;
+    }
+    const nearHoriz = Math.abs(Math.sin(ant.angle)) < 0.55;
+    const effFlex = nearHoriz ? Math.min(maxFlex, 0.34) : maxFlex;
+    const targetHead = wrapAngle(ant.angle + clamp(rawDiff, -effFlex, effFlex));
+    const candHead = wrapAngle(
+      (ant.headAngle ?? ant.angle) + clamp(angleDiff(ant.headAngle ?? ant.angle, targetHead), -0.22, 0.22)
+    );
     const pts = this.getAntSegmentPoints(ant, ant.angle, candHead, ant.gasterAngle);
     if (!world || !world.isSolidMM(pts.headX, pts.headY)) {
       ant.headAngle = candHead;
@@ -1655,6 +1688,8 @@ export class Colony {
       if ((other.pauseTimer || 0) > 0 || other.turnProgress >= 0 || other.speed >= 0.4) continue;
       if ((other.alarmTimer || 0) > 0.1) continue;
       if (Math.abs(az - (other.z ?? 0)) > 3.2) continue;
+      const dxO = other.x - ant.x;
+      if (Math.abs(dxO) >= 0.8 && dxO * (ant.facingLeft ? -1 : 1) < -0.3) continue;
       if (dist(ant.x, ant.y, other.x, other.y) > BIO.ALLOGROOM_DIST_MM) continue;
       if (!world.hasClearLine(ant.x, ant.y, other.x, other.y)) continue;
       const isCallow = other.ageSec < BIO.CALLOW_HARDEN_SEC;
@@ -1749,12 +1784,14 @@ export class Colony {
         ant.pauseKind = 2;
         ant.greetCooldown = rng.range(8, 14);
         ant._greetPartnerId = queen.id;
-        ant.targetZ = clamp(queen.z ?? az, -3.2, 3.2);
+        ant.targetZ = this._workerQueenTargetZ(ant, queen, az);
         ant.queenContactAgeSec = 0;
         this._aimHeadToward(ant, queen.x, queen.y, world, 0.52);
-        if (queen.speed < 0.25 && (queen.pauseTimer || 0) <= 0) {
+        const inFrontOfQueen = (ant.x - queen.x) * (queen.facingLeft ? -1 : 1) > 0.5;
+        if (queen.speed < 0.25 && (queen.pauseTimer || 0) <= 0 && (queen.greetCooldown || 0) <= 0 && inFrontOfQueen) {
           queen.pauseTimer = dur;
           queen.pauseKind = 2;
+          queen.greetCooldown = rng.range(4.5, 9.0);
           queen._greetPartnerId = ant.id;
           this._aimHeadToward(queen, ant.x, ant.y, world, 0.45);
         }
@@ -2922,28 +2959,36 @@ export class Colony {
           dist(ant.x, ant.y, queen.x, queen.y) <= BIO.QUEEN_TEND_DIST_MM &&
           world.hasClearLine(ant.x, ant.y, queen.x, queen.y)
         ) {
-          const facingAway = (queen.x - ant.x) * (ant.facingLeft ? -1 : 1) < -0.8;
-          if (facingAway && Math.abs(Math.sin(ant.angle)) < 0.65 && (ant._uTurnCooldown || 0) <= 0) {
-            const toQAngle = wrapAngle(Math.atan2(queen.y - ant.y, queen.x - ant.x));
-            if (this._startPivotTurn(ant, toQAngle, world, rng)) {
-              break;
+          const facingAway = (queen.x - ant.x) * (ant.facingLeft ? -1 : 1) < -0.5;
+          if (facingAway) {
+            if (Math.abs(Math.sin(ant.angle)) < 0.65 && (ant._uTurnCooldown || 0) <= 0) {
+              const toQAngle = wrapAngle(Math.atan2(queen.y - ant.y, queen.x - ant.x));
+              this._startPivotTurn(ant, toQAngle, world, rng);
             }
-          } else if ((ant.queenTendCooldown || 0) <= 0) {
+            break;
+          }
+          if ((ant.queenTendCooldown || 0) <= 0) {
             const doGroom = rng.chance(0.60);
             const dur = doGroom ? rng.range(2.2, 3.8) : rng.range(0.7, 1.3);
             ant.pauseKind = doGroom ? 6 : 2;
             ant.pauseTimer = dur;
             ant._greetPartnerId = queen.id;
-            ant.targetZ = clamp(queen.z ?? (ant.z ?? 0), -3.2, 3.2);
+            ant.targetZ = this._workerQueenTargetZ(ant, queen, ant.z ?? 0);
             ant.queenContactAgeSec = 0;
             ant.queenTendCooldown = doGroom ? rng.range(9, 18) : rng.range(8, 15);
             ant.speed = 0;
             this._aimHeadToward(ant, queen.x, queen.y, world, 0.52);
+            const inFrontOfQueen = (ant.x - queen.x) * (queen.facingLeft ? -1 : 1) > 0.5;
             if (queen.speed < 0.25 && (queen.pauseTimer || 0) <= 0) {
-              queen.pauseKind = doGroom ? 7 : 2;
-              queen.pauseTimer = dur;
-              queen._greetPartnerId = ant.id;
-              if (!doGroom) {
+              if (doGroom) {
+                queen.pauseKind = 7;
+                queen.pauseTimer = dur;
+                queen._greetPartnerId = ant.id;
+              } else if ((queen.greetCooldown || 0) <= 0 && inFrontOfQueen) {
+                queen.pauseKind = 2;
+                queen.pauseTimer = dur;
+                queen.greetCooldown = rng.range(4.5, 9.0);
+                queen._greetPartnerId = ant.id;
                 this._aimHeadToward(queen, ant.x, ant.y, world, 0.45);
               }
             }
@@ -2977,7 +3022,7 @@ export class Colony {
           if (broodTarget) {
             this._setDestination(ant, broodTarget.x + rng.range(-2.5, 2.5), broodTarget.y, world);
           } else if (queen) {
-            const offsets = [-4.8, -3.5, 3.5, 4.8];
+            const offsets = [-5.4, -4.4, 4.4, 5.4];
             const off = offsets[ant.id % 4];
             const qCh = world.chambers.find((c) => dist(queen.x, queen.y, c.x, c.y) <= c.rx + 2) || null;
             if (qCh) {
@@ -2991,7 +3036,7 @@ export class Colony {
               const tx = this._keepClearOfWaterDishX(queen.x + off, world, 2.2);
               this._setDestination(ant, tx, world.getSurfaceYMM(tx) - WORKER_FOOT_MM, world);
             }
-            ant.targetZ = clamp((queen.z ?? 0) + ((ant.id % 3) - 1) * 0.35, -3.0, 3.0);
+            ant.targetZ = this._workerQueenTargetZ(ant, queen, ant.z ?? 0);
           } else if (royal) {
             const tx = clamp(
               royal.x + rng.range(-royal.rx * 0.55, royal.rx * 0.55),
@@ -4210,16 +4255,27 @@ export class Colony {
 
     const ang = wrapAngle(Math.atan2(receiver.y - giver.y, receiver.x - giver.x));
     const opp = wrapAngle(ang + Math.PI);
-    giver.angle = wrapAngle(giver.angle + clamp(angleDiff(giver.angle, ang), -0.40, 0.40));
+    const nudgeHorizToward = (ant, targetAng) => {
+      const diff = angleDiff(ant.angle, targetAng);
+      if (Math.abs(diff) > 1.15) return; // Never pitch across vertical / invert facingLeft!
+      const baseHoriz = ant.facingLeft ? Math.PI : 0;
+      const nextA = wrapAngle(ant.angle + clamp(diff, -0.28, 0.28));
+      if (Math.abs(Math.sin(ant.angle)) < 0.65) {
+        ant.angle = wrapAngle(baseHoriz + clamp(angleDiff(baseHoriz, nextA), -0.28, 0.28));
+      } else {
+        ant.angle = nextA;
+      }
+    };
+    nudgeHorizToward(giver, ang);
     if (receiver.caste !== CASTE.QUEEN) {
-      receiver.angle = wrapAngle(receiver.angle + clamp(angleDiff(receiver.angle, opp), -0.40, 0.40));
+      nudgeHorizToward(receiver, opp);
     }
-    this._aimHeadToward(giver, receiver.x, receiver.y, world, 0.55);
-    this._aimHeadToward(receiver, giver.x, giver.y, world, 0.55);
+    this._aimHeadToward(giver, receiver.x, receiver.y, world, 0.45);
+    this._aimHeadToward(receiver, giver.x, giver.y, world, 0.45);
 
     const alignZ =
       receiver.caste === CASTE.QUEEN
-        ? clamp(receiver.z ?? 0, -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT)
+        ? this._workerQueenTargetZ(giver, receiver, giver.z ?? 0)
         : clamp(((giver.z ?? 0) + (receiver.z ?? 0)) * 0.5, -3.2, 3.2);
     giver.targetZ = alignZ;
     if (receiver.caste !== CASTE.QUEEN) {
@@ -5188,42 +5244,132 @@ export class Colony {
       return false;
     }
 
-    // Choose turnDir (-1 swings head toward +Z viewer; +1 swings head toward -Z back wall)
+    const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
+    const sf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
+    const onSurface = Boolean(world && sf === 0 && ant.y <= world.getSurfaceYMM(ant.x) + 2.2);
+    const headReach = isQueen ? 2.1 : 1.35;
+    const dish = world?.waterDish || null;
+    const dishHalfW = dish ? dish.widthMM * 0.5 : 0;
+    const onDishRimNow =
+      dish &&
+      Math.abs(ant.x - dish.x) <= dishHalfW + 0.5 &&
+      Math.abs(ant.y - (world.getWaterDishRimYMM() - clearance)) < 1.2;
+
+    const probeClearDist = (dirX, dirY, maxDist, surfMode) => {
+      if (!world) return maxDist;
+      const step = 0.35;
+      let lastClear = 0;
+      for (let d = step; d <= maxDist + 1e-6; d += step) {
+        const px = ant.x + dirX * d;
+        const py = surfMode ? world.getSmoothWalkSurfaceYMM(px) - clearance : ant.y + dirY * d;
+        if (px < WORLD.WALL_MARGIN_MM + 1.2 || px > WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 1.2) break;
+        if (py < 4 || py > WORLD.HEIGHT_MM - 4) break;
+        if (world.isSolidMM(px, py)) break;
+        if (
+          surfMode &&
+          dish &&
+          !onDishRimNow &&
+          Math.abs(px - dish.x) <= dishHalfW + 0.6 &&
+          py > world.getWaterDishRimYMM() - clearance + 0.4
+        ) {
+          break;
+        }
+        lastClear = d;
+      }
+      return lastClear;
+    };
+
     const curZ = ant.z ?? 0;
     let turnDir;
-    if (curZ > 0.6) {
-      turnDir = 1;
-    } else if (curZ < -0.6) {
-      turnDir = -1;
+    let turnRadius;
+    let turnFwdRadius;
+    let startZ = curZ;
+    let endZ = curZ;
+    let arcScale;
+
+    let arcLen;
+    let chosenDHeading = Math.PI;
+    if (sf === 0) {
+      // Choose turnDir (-1 swings head toward +Z viewer; +1 swings head toward -Z back wall)
+      if (curZ > 0.6) {
+        turnDir = 1;
+      } else if (curZ < -0.6) {
+        turnDir = -1;
+      } else {
+        turnDir = rng
+          ? rng.chance(0.65)
+            ? -1
+            : 1
+          : Math.abs(Math.floor(ant.id * 7 + ant.x * 3 + ant.y * 5)) % 3 === 0
+          ? 1
+          : -1;
+      }
+      const zDir = -turnDir;
+      const zEndLim = isQueen ? 2.95 : 3.65;
+      const availZ = zDir > 0 ? Math.max(0, zEndLim - curZ) : Math.max(0, curZ + zEndLim);
+      const desiredR = isQueen ? 1.95 : 2.00;
+      turnRadius = clamp(availZ * 0.5, isQueen ? 1.35 : 1.30, desiredR);
+      if (world) {
+        const rawAhead = probeClearDist(Math.cos(fromA), Math.sin(fromA), turnRadius + headReach, onSurface);
+        const clearAhead = Math.max(0, rawAhead - headReach);
+        turnFwdRadius = clamp(clearAhead, 0.55, turnRadius);
+      } else {
+        turnFwdRadius = turnRadius;
+      }
+      endZ = clamp(curZ + zDir * 2 * turnRadius, -zEndLim, zEndLim);
+      arcScale = clamp(turnFwdRadius / Math.max(0.5, turnRadius), 0.35, 1.0);
+      arcLen = Math.PI * 0.5 * (turnRadius + turnFwdRadius);
     } else {
-      turnDir = rng
-        ? rng.chance(0.65)
-          ? -1
-          : 1
-        : Math.abs(Math.floor(ant.id * 7 + ant.x * 3 + ant.y * 5)) % 3 === 0
-        ? 1
-        : -1;
+      // Glass-plane turn: derive exact heading sweep matching ant-3d.js (heading(u) = simRoll(u) - sf * yaw(u))
+      const fromRoll = fromFacingLeft ? wrapAngle(fromA - Math.PI) : fromA;
+      const toRoll = toFacingLeft ? wrapAngle(toA - Math.PI) : toA;
+      const dRoll = angleDiff(fromRoll, toRoll);
+      const midRoll = wrapAngle(fromRoll + dRoll * 0.5);
+      const evalCand = (candSign) => {
+        const dYaw = (fromFacingLeft ? -1 : 1) * candSign * Math.PI;
+        const dHeading = dRoll - sf * dYaw;
+        const midHeading = midRoll - sf * (candSign * Math.PI * 0.5);
+        const clearMid = probeClearDist(Math.cos(midHeading), Math.sin(midHeading), 3.4, false);
+        return { candSign, dHeading, clearMid };
+      };
+      const candPos = evalCand(1);
+      const candNeg = evalCand(-1);
+      let chosen;
+      if (
+        Math.abs(candPos.dHeading) + 0.35 < Math.abs(candNeg.dHeading) &&
+        (candPos.clearMid >= 1.2 || candPos.clearMid >= candNeg.clearMid - 0.5)
+      ) {
+        chosen = candPos;
+      } else if (
+        Math.abs(candNeg.dHeading) + 0.35 < Math.abs(candPos.dHeading) &&
+        (candNeg.clearMid >= 1.2 || candNeg.clearMid >= candPos.clearMid - 0.5)
+      ) {
+        chosen = candNeg;
+      } else {
+        chosen = candPos.clearMid >= candNeg.clearMid ? candPos : candNeg;
+      }
+      turnDir = chosen.candSign;
+      chosenDHeading = chosen.dHeading;
+      turnRadius = clamp(chosen.clearMid * 0.5, 0.55, isQueen ? 1.75 : 1.65);
+      if (world) {
+        const rawAhead = probeClearDist(Math.cos(fromA), Math.sin(fromA), turnRadius + headReach, false);
+        const clearAhead = Math.max(0, rawAhead - headReach);
+        turnFwdRadius = clamp(clearAhead, 0.55, turnRadius);
+      } else {
+        turnFwdRadius = turnRadius;
+      }
+      arcScale = clamp(turnFwdRadius / Math.max(0.5, turnRadius), 0.35, 1.0);
+      arcLen = Math.max(Math.abs(chosenDHeading), 0.7) * 0.5 * (turnRadius + turnFwdRadius);
     }
 
-    let duration;
-    if (isQueen) {
-      duration = rng ? rng.range(1.42, 1.68) : 1.55;
-    } else {
-      duration = rng ? rng.range(0.84, 1.04) : 0.92;
-      if ((ant.alarmTimer || 0) > 0.1) duration *= 0.78;
-      if (ant.carrying !== CARRY.NONE) duration *= 1.12;
+    let curveSpeed = isQueen ? 1.85 : ant.carrying !== CARRY.NONE ? 3.5 : 4.5;
+    if (!isQueen && (ant.alarmTimer || 0) > 0.1) curveSpeed *= 1.25;
+    const minWorkerDur = sf !== 0 && Math.abs(chosenDHeading) < 2.2 ? 0.78 : 0.82;
+    let duration = clamp(arcLen / curveSpeed, isQueen ? 1.45 : minWorkerDur, isQueen ? 3.20 : 1.55);
+    if (rng) {
+      const minWorkerRng = sf !== 0 && Math.abs(chosenDHeading) < 2.2 ? 0.78 : 0.80;
+      duration = clamp(duration * rng.range(0.93, 1.07), isQueen ? 1.45 : minWorkerRng, isQueen ? 3.30 : 1.65);
     }
-
-    const onSurface = world && ant.y <= world.getSurfaceYMM(ant.x) + 2.2;
-    const openAhead =
-      onSurface ||
-      !world ||
-      !world.isSolidMM(ant.x + Math.cos(fromA) * 2.2, ant.y + Math.sin(fromA) * 2.2);
-    const arcScale = openAhead ? 1.0 : 0.45;
-    const zLim = isQueen ? QUEEN_Z_LIMIT : 3.2;
-    const zShift = -turnDir * (isQueen ? 0.45 : 0.95) * arcScale;
-    const startZ = curZ;
-    const endZ = clamp(startZ + zShift, -zLim, zLim);
 
     ant.turnProgress = 0;
     ant.turnDuration = duration;
@@ -5234,9 +5380,13 @@ export class Colony {
     ant.turnFlipped = false;
     ant.turnDir = turnDir;
     ant.turnArcScale = arcScale;
+    ant.turnRadius = turnRadius;
+    ant.turnFwdRadius = turnFwdRadius;
+    ant.turnOnSurface = onSurface;
+    ant.turnSurfacePlane = sf;
     ant.turnStartZ = startZ;
     ant.turnEndZ = endZ;
-    ant.speed = 0;
+    ant.speed = Math.min(Math.max(ant.speed || 0, curveSpeed * 0.7), curveSpeed);
     const nowC = ant._loopClock || 0;
     const recent = (ant._loopTurnTimes || []).filter((t) => nowC - t <= 12);
     recent.push(nowC);
@@ -5244,16 +5394,109 @@ export class Colony {
     return true;
   }
 
-  _stepPivotTurn(ant, moveDt) {
+  _stepPivotTurn(ant, moveDt, world = null) {
     const isQueen = ant.caste === CASTE.QUEEN;
+    const prevTp = clamp(ant.turnProgress, 0, 1);
     ant.turnProgress += moveDt / (ant.turnDuration || (isQueen ? 1.55 : 0.92));
-    const u = clamp(ant.turnProgress, 0, 1);
-    if (Number.isFinite(ant.turnStartZ) && Number.isFinite(ant.turnEndZ)) {
-      const s = u * u * (3 - 2 * u);
-      ant.z = ant.turnStartZ + (ant.turnEndZ - ant.turnStartZ) * s;
+    const nextTp = clamp(ant.turnProgress, 0, 1);
+    const uPrev = turnEase(prevTp);
+    const uNext = turnEase(nextTp);
+    const thetaPrev = Math.PI * uPrev;
+    const thetaNext = Math.PI * uNext;
+    const dTheta = thetaNext - thetaPrev;
+    const fromA = wrapAngle(ant.turnFromAngle ?? ant.angle);
+    const toA = wrapAngle(ant.turnToAngle ?? wrapAngle(fromA + Math.PI));
+    const arcScale = clamp(ant.turnArcScale ?? 1.0, 0.35, 1.0);
+    const rLat = Math.max(0.45, ant.turnRadius ?? (isQueen ? 2.1 : 1.9));
+    const rFwd = Math.max(0.40, ant.turnFwdRadius ?? rLat) * (ant.turnFwdRadius !== undefined ? 1.0 : arcScale);
+    const dLat = rLat * ((1 - Math.cos(thetaNext)) - (1 - Math.cos(thetaPrev)));
+
+    const oldX = ant.x;
+    const oldY = ant.y;
+    const oldZ = ant.z ?? 0;
+    let dx;
+    let dy;
+    let dz = 0;
+    const sf = ant.turnSurfacePlane === 1 || ant.turnSurfacePlane === -1 ? ant.turnSurfacePlane : 0;
+    const halfW = (isQueen ? 4.45 : 2.75) * 0.44;
+    let outerArc;
+    if (sf === 0) {
+      const zDir = ant.turnDir === 1 ? -1 : 1;
+      const zLim = isQueen ? QUEEN_Z_LIMIT : 3.8;
+      dz = zDir * dLat;
+      ant.z = clamp(oldZ + dz, -zLim, zLim);
+      const mid = Math.PI * 0.5;
+      const dFwd1 = thetaPrev < mid ? rFwd * (Math.sin(Math.min(thetaNext, mid)) - Math.sin(thetaPrev)) : 0;
+      const dFwd2 = thetaNext > mid ? rFwd * (Math.sin(Math.max(thetaPrev, mid)) - Math.sin(thetaNext)) : 0;
+      dx = Math.cos(fromA) * dFwd1 + Math.cos(toA) * dFwd2;
+      dy = ant.turnOnSurface ? 0 : Math.sin(fromA) * dFwd1 + Math.sin(toA) * dFwd2;
+      outerArc = (Math.max(rLat, rFwd) + halfW) * Math.max(0, dTheta);
+    } else {
+      const fromFl = typeof ant.turnFromFacingLeft === 'boolean' ? ant.turnFromFacingLeft : Boolean(ant.facingLeft);
+      const toFl = typeof ant.turnToFacingLeft === 'boolean' ? ant.turnToFacingLeft : !fromFl;
+      const fromRoll = fromFl ? wrapAngle(fromA - Math.PI) : fromA;
+      const toRoll = toFl ? wrapAngle(toA - Math.PI) : toA;
+      const dRoll = angleDiff(fromRoll, toRoll);
+      const turnSign = ant.turnDir === 1 ? 1 : -1;
+      const yawStart = fromFl ? turnSign * Math.PI : 0;
+      const yawEnd = fromFl ? 0 : turnSign * Math.PI;
+      const dYaw = yawEnd - yawStart;
+      const uMid = 0.5 * (uPrev + uNext);
+      const midRoll = wrapAngle(fromRoll + dRoll * uMid);
+      const yawMid = yawStart + dYaw * uMid;
+      const heading = midRoll - sf * yawMid;
+      const dHeadingAbs = Math.abs((dRoll - sf * dYaw) * (uNext - uPrev));
+      const rGlass = 0.5 * (rLat + rFwd);
+      const ds = rGlass * dHeadingAbs;
+      dx = Math.cos(heading) * ds;
+      dy = Math.sin(heading) * ds;
+      outerArc = (rGlass + halfW) * dHeadingAbs;
     }
-    ant.speed = 0;
-    ant.legPhase += moveDt * (isQueen ? 6.5 : 11.5);
+
+    const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
+    const dish = world?.waterDish || null;
+    const dishHalfW = dish ? dish.widthMM * 0.5 : 0;
+    const onDishRimNow =
+      dish &&
+      Math.abs(oldX - dish.x) <= dishHalfW + 0.5 &&
+      Math.abs(oldY - (world.getWaterDishRimYMM() - clearance)) < 1.2;
+
+    const tryMoveTurnXY = (stepDx, stepDy) => {
+      const nx = clamp(oldX + stepDx, WORLD.WALL_MARGIN_MM, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM);
+      let ny = clamp(oldY + stepDy, 4, WORLD.HEIGHT_MM - 4);
+      if (ant.turnOnSurface && world) {
+        const surfY = world.getSmoothWalkSurfaceYMM(nx) - clearance;
+        ny = oldY + clamp(surfY - oldY, -5.5 * moveDt, 5.5 * moveDt);
+        if (
+          dish &&
+          !onDishRimNow &&
+          Math.abs(nx - dish.x) <= dishHalfW + 0.3 &&
+          ny > world.getWaterDishRimYMM() - clearance + 0.4
+        ) {
+          return false;
+        }
+      }
+      if (world) {
+        if (world.isSolidMM(nx, ny)) return false;
+        const pts = this.getAntSegmentPoints({ ...ant, x: nx, y: ny });
+        if (world.isSolidMM(pts.headX, pts.headY) || world.isSolidMM(pts.gasterX, pts.gasterY)) {
+          return false;
+        }
+      }
+      ant.x = nx;
+      ant.y = ny;
+      return true;
+    };
+
+    if (!tryMoveTurnXY(dx, dy)) {
+      tryMoveTurnXY(dx * 0.5, dy * 0.5);
+    }
+
+    const moved = Math.hypot(ant.x - oldX, ant.y - oldY, (ant.z ?? 0) - oldZ);
+    ant.speed = moved / Math.max(moveDt, 0.001);
+    const legRate = isQueen ? 3.0 : 4.8;
+    ant.legPhase += outerArc * legRate;
+
     if (!ant.turnFlipped && ant.turnProgress >= 0.5) {
       const toA = wrapAngle(ant.turnToAngle ?? ant.angle);
       ant.angle = toA;
@@ -5267,6 +5510,7 @@ export class Colony {
       ant.turnFlipped = false;
       ant.facingFlipCooldown = 0.6;
       ant._uTurnCooldown = 1.2;
+      ant.speed = Math.min(ant.speed, isQueen ? 1.8 : 4.5);
     }
   }
 
@@ -5286,7 +5530,7 @@ export class Colony {
     if (ant.turnProgress >= 0) {
       ant.pauseTimer = 0;
       ant.pauseKind = 0;
-      this._stepPivotTurn(ant, moveDt);
+      this._stepPivotTurn(ant, moveDt, world);
       this._stepLoopDetector(ant, moveDt, world, rng, dist(ant.x, ant.y, ant.targetX, ant.targetY));
       return;
     }
@@ -5335,7 +5579,7 @@ export class Colony {
           }
         } else if (ant.pauseKind === 3) {
           const dirSign = ant.facingLeft ? -1 : 1;
-          const candHead = wrapAngle(ant.angle + dirSign * 0.18);
+          const candHead = wrapAngle(ant.angle + dirSign * 0.05);
           const pts = this.getAntSegmentPoints(ant, ant.angle, candHead, ant.gasterAngle);
           if (!world.isSolidMM(pts.headX, pts.headY)) {
             ant.headAngle = candHead;
@@ -5475,7 +5719,11 @@ export class Colony {
       ant.digTargetX !== null &&
       dist(ant.x, ant.y, ant.digTargetX, ant.digTargetY) < 6.0;
     const floorHere = !isSurfaceHere ? world.findFloorYMM(ant.x, ant.y, 9.0) : null;
-    const allowRestLevelingEarly = ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE || isQueen;
+    const allowRestLevelingEarly =
+      ant.state === ANT_STATE.REST ||
+      ant.state === ANT_STATE.NURSE ||
+      ant.state === ANT_STATE.RETURN_FOOD ||
+      isQueen;
     const settledOverFloorGoal =
       !isSurfaceHere &&
       !usingDetour &&
@@ -5494,14 +5742,25 @@ export class Colony {
     if ((!hasIntermediateStep && dGoal < 1.2) || settledOverFloorGoal) {
       ant.speed *= 0.4;
       if (!isQueen && (ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE)) {
-        ant._groomTimer = (ant._groomTimer ?? rng.range(10, 22)) - moveDt;
+        ant._groomTimer = (ant._groomTimer ?? rng.range(16, 42)) - moveDt;
         if (ant._groomTimer <= 0) {
           if (ant.pauseKind === 3) {
             ant.pauseKind = 0;
-            ant._groomTimer = rng.range(10, 22);
+            ant._groomTimer = rng.range(24, 52);
           } else {
-            ant.pauseKind = 3;
-            ant._groomTimer = rng.range(2.6, 4.4);
+            const neighborGrooming = this.ants.some(
+              (o) =>
+                o.id !== ant.id &&
+                o.state !== ANT_STATE.DEAD &&
+                (o.pauseKind === 3 || o.pauseKind === 6) &&
+                dist(ant.x, ant.y, o.x, o.y) < 10.0
+            );
+            if (neighborGrooming) {
+              ant._groomTimer = rng.range(12, 24);
+            } else {
+              ant.pauseKind = 3;
+              ant._groomTimer = rng.range(1.8, 3.0);
+            }
           }
         }
       } else if (ant.pauseKind === 3) {
@@ -5538,10 +5797,27 @@ export class Colony {
           ant.angle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, slope), -maxTurn, maxTurn));
         }
       } else {
-        const allowRestLeveling = ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE || isQueen;
+        const allowRestLeveling =
+          ant.state === ANT_STATE.REST ||
+          ant.state === ANT_STATE.NURSE ||
+          ant.state === ANT_STATE.RETURN_FOOD ||
+          isQueen;
         const floorY = allowRestLeveling ? world.findFloorYMM(ant.x, ant.y, 9.0) : null;
         let settledHorizontally = false;
         if (floorY !== null) {
+          if (
+            Math.abs(Math.sin(ant.angle)) < 0.70 &&
+            Math.cos(ant.angle) * (ant.facingLeft ? -1 : 1) < -0.35
+          ) {
+            if ((ant.surfacePlane || 0) !== 0) {
+              ant.facingLeft = Math.cos(ant.angle) < 0;
+            } else if ((ant._uTurnCooldown || 0) <= 0) {
+              const tgtA = Math.cos(ant.angle) < 0 ? Math.PI : 0;
+              if (this._startPivotTurn(ant, tgtA, world, rng, { toFacingLeft: Math.cos(ant.angle) < 0 })) {
+                return;
+              }
+            }
+          }
           const dir = ant.facingLeft ? -1 : 1;
           const fx = clamp(ant.x + dir * (0.55 * s), 2, WORLD.WIDTH_MM - 2);
           const rx = clamp(ant.x - dir * (0.55 * s), 2, WORLD.WIDTH_MM - 2);
@@ -5623,7 +5899,18 @@ export class Colony {
       if (isQueen && !onSurfStop && (ant.surfacePlane || 0) === 0) {
         ant.targetZ = QUEEN_FORWARD_Z;
         const curZ = ant.z ?? 0;
-        ant.z = clamp(curZ + clamp(QUEEN_FORWARD_Z - curZ, -1.8 * moveDt, 1.8 * moveDt), -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT);
+        const blockedFront = this.ants.some(
+          (o) =>
+            o.id !== ant.id &&
+            o.state !== ANT_STATE.DEAD &&
+            Math.abs(o.x - ant.x) < 4.5 &&
+            (o.z ?? 0) > curZ - 0.4 &&
+            (o.z ?? 0) < curZ + 2.2 &&
+            Math.abs(o.y - ant.y) < 3.5
+        );
+        if (!blockedFront) {
+          ant.z = clamp(curZ + clamp(QUEEN_FORWARD_Z - curZ, -1.2 * moveDt, 1.2 * moveDt), -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT);
+        }
       }
       if ((ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE || isQueen) && !usingDetour && (!ant.waypointIds || ant.waypointIds.length === 0)) {
         const settleDone = onSurfStop || floorHere === null || Math.abs(ant.y - (floorHere - clearance)) < 1.2;
@@ -5731,7 +6018,11 @@ export class Colony {
         }
         return world.entranceX;
       };
-      if (antOnSurface && !goalOnSurface) {
+      const insideCarvedMouth =
+        hasCarvedMouth &&
+        ant.x >= lips.leftLipX + clearance &&
+        ant.x <= lips.rightLipX - clearance;
+      if (antOnSurface && !goalOnSurface && !insideCarvedMouth) {
         const rawEntryX = hasCarvedMouth
           ? ant.x <= world.entranceX
             ? clamp(lips.leftLipX + clearance + 0.35, lips.leftLipX + 0.5, world.entranceX)
@@ -5785,12 +6076,14 @@ export class Colony {
 
       const turn = angleDiff(ant.angle, probeBodySlope);
       const targetFacingLeft = dir === -1;
-      const prevDir = ant.facingLeft ? -1 : 1;
+      const prevDir =
+        Math.abs(Math.cos(ant.angle)) > 0.2 ? (Math.cos(ant.angle) < 0 ? -1 : 1) : ant.facingLeft ? -1 : 1;
       const isReversal = Math.abs(turn) > 1.65 || ant.facingLeft !== targetFacingLeft;
 
       if (isReversal) {
-        if (ant.speed > 0.7) {
-          // Phase 1: decelerate smoothly along current facing before pivoting
+        const turnEntrySpeed = isQueen ? 1.8 : 4.5;
+        if (ant.speed > turnEntrySpeed) {
+          // Phase 1: ease speed down smoothly to curve speed before entering the tight circular U-turn
           ant.speed = Math.max(0, ant.speed - decel * moveDt);
           const brakeStep = ant.speed * moveDt;
           if (onDishClimb) {
@@ -6453,14 +6746,21 @@ export class Colony {
 
       // Realistic 3-segment lead/lag spine articulation with bounded turn rates
       const turnNeeded = angleDiff(ant.angle, steer);
+      const desiredTurn = angleDiff(ant.angle, desired);
+      const steerMatchesDesired = !blockedAhead || Math.abs(angleDiff(desired, steer)) < 0.75;
 
       // In narrow vertical tunnels and underground reversals, perform brake -> continuous 3D curved U-turn -> accelerate
       // instead of instant reversal or rotating rigidly sideways into both shaft walls.
       const horizFlipNeeded =
         Math.abs(Math.sin(baseDesired)) < 0.65 &&
         Math.abs(Math.cos(steer)) > 0.35 &&
-        (Math.cos(steer) < 0) !== ant.facingLeft;
-      if ((Math.abs(turnNeeded) > 1.75 || horizFlipNeeded) && (ant._uTurnCooldown || 0) <= 0) {
+        (Math.cos(steer) < 0) !== ant.facingLeft &&
+        steerMatchesDesired;
+      if (
+        steerMatchesDesired &&
+        ((Math.abs(turnNeeded) > 1.75 && Math.abs(desiredTurn) > 1.55) || horizFlipNeeded) &&
+        (ant._uTurnCooldown || 0) <= 0
+      ) {
         const revA = wrapAngle(steer);
         const revAheadOpen = !world.isSolidMM(ant.x + Math.cos(revA) * 2.4, ant.y + Math.sin(revA) * 2.4);
         const revPts = this.getAntSegmentPoints(ant, revA, revA, revA);
@@ -6469,7 +6769,8 @@ export class Colony {
           ((revAheadOpen && !world.isSolidMM(revPts.headX, revPts.headY) && !world.isSolidMM(revPts.gasterX, revPts.gasterY)) ||
             Math.abs(turnNeeded) > 2.1);
         if (fitsBody) {
-          if (ant.speed > 0.7) {
+          const turnEntrySpeed = isQueen ? 1.4 : 2.5;
+          if (ant.speed > turnEntrySpeed) {
             ant.speed = Math.max(0, ant.speed - decel * moveDt);
             const brakeStep = ant.speed * moveDt;
             const bx = ant.x + Math.cos(ant.angle) * brakeStep;
@@ -6496,7 +6797,8 @@ export class Colony {
       if (Math.abs(Math.sin(baseDesired)) < 0.65) {
         const wantLeft = Math.cos(ant.angle) < -0.32 ? true : Math.cos(ant.angle) > 0.32 ? false : ant.facingLeft;
         if (wantLeft !== ant.facingLeft && (ant._uTurnCooldown || 0) <= 0) {
-          if (ant.speed > 0.7) {
+          const turnEntrySpeed = isQueen ? 1.4 : 2.5;
+          if (ant.speed > turnEntrySpeed) {
             ant.speed = Math.max(0, ant.speed - decel * moveDt);
             this._stepLoopDetector(ant, moveDt, world, rng, dGoal);
             return;
@@ -7300,7 +7602,8 @@ export class Colony {
       ant.y <= surfHere + 1.5 &&
       Math.abs(Math.sin(ant.angle)) < 0.55 &&
       (ant.targetY ?? ant.y) <= goalSurf + 2.2 &&
-      (world.isOpenShaftMouthAt(ant.x) || world.isOpenShaftMouthAt(ant.x + Math.cos(ant.angle) * 3.5));
+      (world.isOpenShaftMouthAt(ant.x) ||
+        (ant.speed > 0.2 && world.isOpenShaftMouthAt(ant.x + Math.cos(ant.angle) * 3.5)));
 
     const curZ = ant.z ?? 0;
     if (!hasSoil || crossingMouthHoriz) {
@@ -7418,7 +7721,7 @@ export class Colony {
         turnProgress: typeof a.turnProgress === 'number' ? a.turnProgress : -1,
         turnDuration:
           typeof a.turnDuration === 'number' && a.turnDuration > 0
-            ? Math.min(a.turnDuration, a.caste === CASTE.QUEEN ? 1.8 : 1.2)
+            ? Math.min(a.turnDuration, a.caste === CASTE.QUEEN ? 3.5 : 1.8)
             : a.caste === CASTE.QUEEN
             ? 1.55
             : 0.92,
@@ -7436,6 +7739,20 @@ export class Colony {
           typeof a.turnArcScale === 'number' && Number.isFinite(a.turnArcScale)
             ? clamp(a.turnArcScale, 0.35, 1.0)
             : 1.0,
+        turnRadius:
+          typeof a.turnRadius === 'number' && Number.isFinite(a.turnRadius)
+            ? clamp(a.turnRadius, 0.55, 3.0)
+            : a.caste === CASTE.QUEEN
+            ? 2.2
+            : 2.0,
+        turnFwdRadius:
+          typeof a.turnFwdRadius === 'number' && Number.isFinite(a.turnFwdRadius)
+            ? clamp(a.turnFwdRadius, 0.45, 3.0)
+            : a.caste === CASTE.QUEEN
+            ? 2.2
+            : 2.0,
+        turnOnSurface: Boolean(a.turnOnSurface),
+        turnSurfacePlane: a.turnSurfacePlane === 1 || a.turnSurfacePlane === -1 ? a.turnSurfacePlane : 0,
         turnStartZ: typeof a.turnStartZ === 'number' && Number.isFinite(a.turnStartZ) ? clamp(a.turnStartZ, -4.4, 4.4) : 0,
         turnEndZ: typeof a.turnEndZ === 'number' && Number.isFinite(a.turnEndZ) ? clamp(a.turnEndZ, -4.4, 4.4) : 0,
         turnFlipped: Boolean(a.turnFlipped),

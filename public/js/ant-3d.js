@@ -36,9 +36,9 @@ function smoothstep(t) {
   return c * c * (3 - 2 * c);
 }
 
-function smootherstep(t) {
-  const c = clamp(t, 0, 1);
-  return c * c * c * (c * (c * 6 - 15) + 10);
+function turnEase(tp) {
+  const c = clamp(tp, 0, 1);
+  return 0.70 * c + 0.30 * (c * c * (3 - 2 * c));
 }
 
 function wrapAngleLocal(a) {
@@ -913,10 +913,8 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     let yawHead;
     let yawThorax;
     let yawGaster;
-    let turnArcX = 0;
-    let turnArcY = 0;
-    let turnArcZ = 0;
     let turnYawDir = 0;
+    let activeTurnR = isQueen ? 2.2 : 2.0;
     let localTurnActive = false;
 
     if (isTurning) {
@@ -948,26 +946,24 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
 
       const fromRoll = fromFacingLeft ? wrapAngleLocal(fromA - Math.PI) : fromA;
       const toRoll = toFacingLeft ? wrapAngleLocal(toA - Math.PI) : toA;
-      const uHead = smootherstep(clamp(tp * 1.32, 0, 1));
-      const uThorax = smootherstep(tp);
-      const uGaster = smootherstep(clamp((tp - 0.18) / 0.82, 0, 1));
-      simRoll = lerpAngleLocal(fromRoll, toRoll, uThorax);
+      const u = turnEase(tp);
+      simRoll = lerpAngleLocal(fromRoll, toRoll, u);
 
       const yawStart = fromFacingLeft ? turnSign * Math.PI : 0;
       const yawEnd = fromFacingLeft ? 0 : turnSign * Math.PI;
-      yawHead = yawStart + (yawEnd - yawStart) * uHead;
-      yawThorax = yawStart + (yawEnd - yawStart) * uThorax;
-      yawGaster = yawStart + (yawEnd - yawStart) * uGaster;
+      yawThorax = yawStart + (yawEnd - yawStart) * u;
       turnYawDir = Math.sign(yawEnd - yawStart);
 
-      const zHeadDir = -turnSign;
-      const arcScale = clamp(ant.ta ?? 1.0, 0.35, 1.0);
-      const arcEnv = Math.sin(uThorax * Math.PI);
-      turnArcZ = arcEnv * zHeadDir * (isQueen ? 1.55 : 1.35) * arcScale;
-      const vertDamp = 1 - 0.65 * Math.abs(Math.sin(fromA));
-      const alongArc = arcEnv * (isQueen ? 1.15 : 0.90) * arcScale * vertDamp;
-      turnArcX = Math.cos(fromA) * alongArc;
-      turnArcY = Math.sin(fromA) * alongArc;
+      const turnR = Math.max(0.55, ant.tr ?? (isQueen ? 2.2 : 2.0) * clamp(ant.ta ?? 1.0, 0.35, 1.0));
+      activeTurnR = turnR;
+      const dHead = (isQueen ? 0.51 : 0.48) * sizeMM;
+      const dGaster = (isQueen ? 0.64 : 0.60) * sizeMM;
+      const envHead = Math.pow(Math.sin(clamp(u * 1.12, 0, 1) * Math.PI), 0.6);
+      const envGaster = Math.pow(Math.sin(clamp((u - 0.08) / 0.92, 0, 1) * Math.PI), 0.6);
+      const headLead = Math.min(0.55, Math.atan2(dHead, turnR)) * envHead;
+      const gasterLag = Math.min(0.68, Math.atan2(dGaster, turnR)) * envGaster;
+      yawHead = yawThorax + turnYawDir * headLead;
+      yawGaster = yawThorax - turnYawDir * gasterLag;
 
       visStateById.set(ant.id, {
         yaw: yawThorax,
@@ -1015,19 +1011,22 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         const lt = vis.localTurn;
         lt.t += dt / lt.dur;
         lt.toRoll = targetRoll;
-        const u = clamp(lt.t, 0, 1);
-        const uHead = smootherstep(clamp(u * 1.32, 0, 1));
-        const uThorax = smootherstep(u);
-        const uGaster = smootherstep(clamp((u - 0.18) / 0.82, 0, 1));
+        const u = turnEase(clamp(lt.t, 0, 1));
         const ltStartYaw = lt.fromFl ? lt.turnSign * Math.PI : 0;
         const ltEndYaw = lt.fromFl ? 0 : lt.turnSign * Math.PI;
-        yawHead = ltStartYaw + (ltEndYaw - ltStartYaw) * uHead;
-        yawThorax = ltStartYaw + (ltEndYaw - ltStartYaw) * uThorax;
-        yawGaster = ltStartYaw + (ltEndYaw - ltStartYaw) * uGaster;
-        simRoll = lerpAngleLocal(lt.fromRoll, lt.toRoll, uThorax);
+        yawThorax = ltStartYaw + (ltEndYaw - ltStartYaw) * u;
+        simRoll = lerpAngleLocal(lt.fromRoll, lt.toRoll, u);
         turnYawDir = Math.sign(ltEndYaw - ltStartYaw);
-        const arcEnv = Math.sin(uThorax * Math.PI);
-        turnArcZ = arcEnv * (-lt.turnSign) * (isQueen ? 1.15 : 0.95);
+        const turnR = isQueen ? 2.2 : 2.0;
+        activeTurnR = turnR;
+        const dHead = (isQueen ? 0.51 : 0.48) * sizeMM;
+        const dGaster = (isQueen ? 0.64 : 0.60) * sizeMM;
+        const envHead = Math.pow(Math.sin(clamp(u * 1.12, 0, 1) * Math.PI), 0.6);
+        const envGaster = Math.pow(Math.sin(clamp((u - 0.08) / 0.92, 0, 1) * Math.PI), 0.6);
+        const headLead = Math.min(0.55, Math.atan2(dHead, turnR)) * envHead;
+        const gasterLag = Math.min(0.68, Math.atan2(dGaster, turnR)) * envGaster;
+        yawHead = yawThorax + turnYawDir * headLead;
+        yawGaster = yawThorax - turnYawDir * gasterLag;
         vis.yaw = yawThorax;
         vis.roll = simRoll;
         localTurnActive = true;
@@ -1043,8 +1042,8 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         vis.fl = facingLeft;
         simRoll = vis.roll;
 
-        const scanAmp = pa === 1 ? 0.42 : pa === 2 ? 0.10 : !moving && !isDead ? 0.06 : 0;
-        const scanRate = pa === 1 ? 4.2 : pa === 2 ? 9.5 : 1.05;
+        const scanAmp = pa === 1 ? 0.42 : pa === 2 ? (isQueen ? 0.04 : 0.08) : !moving && !isDead ? 0.06 : 0;
+        const scanRate = pa === 1 ? 4.2 : pa === 2 ? (isQueen ? 3.5 : 7.5) : 1.05;
         const idleScan = !isDead && scanAmp > 0 ? Math.sin(timeSec * scanRate + ant.id * 1.9) * scanAmp : 0;
         const thoraxScan = !isDead && pa === 1 ? Math.sin(timeSec * 2.1 + ant.id * 1.9) * 0.08 : 0;
         yawThorax = vis.yaw + thoraxScan;
@@ -1067,10 +1066,10 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     const wSurf = Math.abs(surfBlend);
     const footOffsetMM = isQueen ? 0.906 : 0.80;
     const wallTargetZ = surfBlend >= 0 ? -5.6 + footOffsetMM : 6.0 - footOffsetMM;
-    const renderZ = clamp((ant.z ?? 0) * (1 - wSurf) + wallTargetZ * wSurf + turnArcZ * (1 - wSurf), -4.4, 4.4);
+    const renderZ = clamp((ant.z ?? 0) * (1 - wSurf) + wallTargetZ * wSurf, -4.4, 4.4);
 
     // World placement (sim Y-down -> Three.js Y-up)
-    root.position.set(ant.x - 160 + turnArcX * (1 - wSurf), 105 - (ant.y + turnArcY * (1 - wSurf)), renderZ);
+    root.position.set(ant.x - 160, 105 - ant.y, renderZ);
     root.rotation.set(0, 0, -simRoll);
 
     const gaitFreq = alarmed ? lp * 1.25 : lp;
@@ -1141,20 +1140,20 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         const thrust = thrustRaw > 0 ? Math.pow(thrustRaw, 0.65) : thrustRaw * 0.6;
         headBend = clamp(headBend + thrust * 0.16 + 0.10, -0.62, 0.62);
       } else if (isGrooming) {
-        headBend = clamp(headBend + 0.22 + groomStroke * 0.12, -0.62, 0.62);
-        yawHead += groomSide * 0.18;
-        gasterBend = clamp(gasterBend - 0.14, -0.78, 0.78);
+        headBend = clamp(headBend * 0.35 + 0.10 + groomStroke * 0.07, -0.45, 0.32);
+        yawHead += groomSide * 0.14;
+        gasterBend = clamp(gasterBend - 0.06, -0.78, 0.78);
       } else if (pa === 6) {
         // Allogrooming / queen & brood tending: gentle dipping + lateral licking motion
-        headBend = clamp(headBend + 0.24 + Math.sin(timeSec * 6.5 + ant.id) * 0.08, -0.62, 0.62);
-        yawHead += Math.sin(timeSec * 3.8 + ant.id) * 0.14;
+        headBend = clamp(headBend * 0.45 + 0.09 + Math.sin(timeSec * 5.2 + ant.id) * 0.05, -0.42, 0.30);
+        yawHead += Math.sin(timeSec * 3.8 + ant.id) * 0.12;
       } else if (pa === 7) {
         // Being groomed: calm, slightly lowered head, still body
-        headBend = clamp(headBend + 0.08, -0.62, 0.62);
+        headBend = clamp(headBend * 0.5 + 0.03, -0.35, 0.25);
       } else if (ant.st === 'HARVEST' || ant.st === 'DRINK') {
         headBend = clamp(headBend + Math.sin(timeSec * 3.8 + ant.id) * 0.06 + 0.12, -0.62, 0.62);
       } else if (pa === 1) {
-        headBend = clamp(headBend + Math.sin(timeSec * 3.8 + ant.id * 2.1) * 0.12 + 0.08, -0.62, 0.62);
+        headBend = clamp(headBend + Math.sin(timeSec * 3.8 + ant.id * 2.1) * 0.07 + 0.02, -0.45, 0.35);
       } else if (!moving) {
         headBend = clamp(headBend + Math.sin(timeSec * 1.6 + ant.id * 2.1) * 0.025, -0.62, 0.62);
       }
@@ -1242,9 +1241,13 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
           lift = 0;
         }
         const isOuter = activeTurning && turnYawDir !== 0 && l.side * turnYawDir > 0;
-        const strideScale = activeTurning && turnYawDir !== 0 ? (isOuter ? 1.05 : -0.35) : 1.0;
+        const halfSpan = 0.44 * sizeMM;
+        const turnRatio = activeTurning ? clamp((activeTurnR - halfSpan) / (activeTurnR + halfSpan), activeTurnR < halfSpan * 0.85 ? 0.0 : 0.14, 0.72) : 1.0;
+        const strideScale = activeTurning && turnYawDir !== 0 ? (isOuter ? 1.0 : turnRatio) : 1.0;
+        const latGain = activeTurning && turnYawDir !== 0 ? clamp(halfSpan / (activeTurnR + halfSpan), 0.15, 0.50) : 0;
+        const pairBias = legIdx < 2 ? -1 : legIdx >= 4 ? 1 : 0;
         const sx = stridePos * l.stride * strideScale;
-        const sz = activeTurning ? stridePos * 0.11 * l.side : 0;
+        const sz = activeTurning ? stridePos * 0.12 * latGain * (pairBias !== 0 ? pairBias * turnYawDir : l.side * 0.35) : 0;
         leg.pK.set(l.knee[0] + sx * 0.45, l.knee[1] + lift * 0.55, l.knee[2] + sz * 0.5);
         leg.pF.set(l.foot[0] + sx, l.foot[1] + lift, l.foot[2] + sz);
         leg.pT.set(l.tarsus[0] + sx, l.tarsus[1], l.tarsus[2] + sz);

@@ -26,9 +26,9 @@ function lerpAngle(a, b, t) {
   return a + angleDiff(a, b) * t;
 }
 
-function smootherstep(t) {
-  const c = clamp(t, 0, 1);
-  return c * c * c * (c * (c * 6 - 15) + 10);
+function turnEase(tp) {
+  const c = clamp(tp, 0, 1);
+  return 0.70 * c + 0.30 * (c * c * (3 - 2 * c));
 }
 
 export function getFoodZ(f) {
@@ -146,27 +146,26 @@ export function getAntBodySpheres(ant, overridePos = null) {
     const fromRoll = fromFl ? wrapAngle(fromA - Math.PI) : fromA;
     const toRoll = toFl ? wrapAngle(toA - Math.PI) : toA;
 
-    const uHead = smootherstep(clamp(tp * 1.32, 0, 1));
-    const uThorax = smootherstep(tp);
-    const uGaster = smootherstep(clamp((tp - 0.18) / 0.82, 0, 1));
-    const simRoll = lerpAngle(fromRoll, toRoll, uThorax);
+    const u = turnEase(tp);
+    const simRoll = lerpAngle(fromRoll, toRoll, u);
 
     const yawStart = fromFl ? turnSign * Math.PI : 0;
     const yawEnd = fromFl ? 0 : turnSign * Math.PI;
-    const yawHead = yawStart + (yawEnd - yawStart) * uHead;
-    const yawThorax = yawStart + (yawEnd - yawStart) * uThorax;
-    const yawGaster = yawStart + (yawEnd - yawStart) * uGaster;
+    const yawThorax = yawStart + (yawEnd - yawStart) * u;
+    const turnYawDir = Math.sign(yawEnd - yawStart);
+    const turnR = Math.max(0.55, ant.turnRadius ?? (isQueen ? 2.2 : 2.0) * clamp(ant.turnArcScale ?? 1.0, 0.35, 1.0));
+    const dHead = (isQueen ? 0.51 : 0.48) * s;
+    const dGaster = (isQueen ? 0.64 : 0.60) * s;
+    const envHead = Math.pow(Math.sin(clamp(u * 1.12, 0, 1) * Math.PI), 0.6);
+    const envGaster = Math.pow(Math.sin(clamp((u - 0.08) / 0.92, 0, 1) * Math.PI), 0.6);
+    const headLead = Math.min(0.55, Math.atan2(dHead, turnR)) * envHead;
+    const gasterLag = Math.min(0.68, Math.atan2(dGaster, turnR)) * envGaster;
+    const yawHead = yawThorax + turnYawDir * headLead;
+    const yawGaster = yawThorax - turnYawDir * gasterLag;
 
-    const arcScale = clamp(ant.turnArcScale ?? 1.0, 0.35, 1.0);
-    const arcEnv = Math.sin(uThorax * Math.PI);
-    const zHeadDir = -turnSign;
-    const turnArcZ = arcEnv * zHeadDir * (isQueen ? 1.55 : 1.35) * arcScale;
-    const vertDamp = 1 - 0.65 * Math.abs(Math.sin(fromA));
-    const alongArc = arcEnv * (isQueen ? 1.15 : 0.90) * arcScale * vertDamp;
-    const wSurf = onSurfacePlane ? 1 : 0;
-    const ox = baseX + Math.cos(fromA) * alongArc * (1 - wSurf);
-    const oy = baseY + Math.sin(fromA) * alongArc * (1 - wSurf);
-    const oz = clamp(baseZ + turnArcZ * (1 - wSurf), -4.4, 4.4);
+    const ox = baseX;
+    const oy = baseY;
+    const oz = clamp(baseZ, -4.4, 4.4);
 
     const cosR = Math.cos(simRoll);
     const sinR = Math.sin(simRoll);
@@ -1102,7 +1101,15 @@ export function resolveFallingObjectAgainstAnts(item, bounds, colony, world) {
 
 function getAntWeight(ant) {
   if (ant.caste === CASTE.QUEEN) {
-    return ant.speed < 0.25 ? 0.0 : 0.15;
+    if (
+      ant.speed < 0.25 ||
+      ant.state === ANT_STATE.TROPHALLAXIS ||
+      (ant.pauseTimer || 0) > 0 ||
+      (ant.turnProgress ?? -1) >= 0
+    ) {
+      return 0.0;
+    }
+    return 0.08;
   }
   if (
     ant.state === ANT_STATE.EXCAVATE_DIG ||
@@ -1238,8 +1245,11 @@ function reseatSurfaceAntY(ant, world, solidObjects, dishBox, ants) {
   const climbY = getClimbableSurfaceYAt(ant.x, ant.z ?? 0, baseGround, solidObjects, ant.id, getAntBodyRadiusZ(ant));
   const targetY = climbY - clearance;
   const dy = clamp(targetY - ant.y, -0.35, 0.35);
-  const nextY = ant.y + dy;
-  if (Math.abs(dy) <= 1e-4) return;
+  let nextY = ant.y + dy;
+  if (ant._stepStart) {
+    nextY = clamp(nextY, ant._stepStart.y - 1.05, ant._stepStart.y + 1.05);
+  }
+  if (Math.abs(nextY - ant.y) <= 1e-4) return;
   if (!hasSegmentPointsClearOfSoil(ant, world, ant.x, nextY)) return;
   // Never move an ant vertically (up or down) into the dish, any solid object, or another ant
   const testSpheres = getAntBodySpheres(ant, { x: ant.x, y: nextY, z: ant.z ?? 0 });
@@ -1784,8 +1794,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           } else {
             const pushDirZ = obj.z >= deepSp.z ? 1 : -1;
             const pushZ = (pushDirZ > 0 ? deepest.zClearNeg : deepest.zClearPos) + eps;
-            const candZ = clamp((obj.ref.z ?? obj.z) + pushDirZ * pushZ, -3.2, 3.2);
-            obj.ref.z = candZ;
+            obj.ref.z = clamp((obj.ref.z ?? obj.z) + pushDirZ * pushZ, -3.2, 3.2);
             updateObjectBoundsFromRef(obj);
           }
         }
@@ -1819,6 +1828,10 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
 
         let wa = getAntWeight(a);
         let wb = getAntWeight(b);
+        if (iter >= 24) {
+          if (wa === 0) wa = 0.20;
+          if (wb === 0) wb = 0.20;
+        }
         const wSum = wa + wb;
         if (wSum < 1e-6) {
           wa = 0.5;
@@ -1880,8 +1893,8 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             const mB = shiftAntZ(b, wantB, lockSurfacePlaneZ, false);
             const remA = wantA - mA;
             const remB = wantB - mB;
-            if (Math.abs(remA) > 1e-4) shiftAntZ(b, -remA, lockSurfacePlaneZ, false);
-            if (Math.abs(remB) > 1e-4) shiftAntZ(a, -remB, lockSurfacePlaneZ, false);
+            if (Math.abs(remA) > 1e-4 && wb > 0) shiftAntZ(b, -remA, lockSurfacePlaneZ, false);
+            if (Math.abs(remB) > 1e-4 && wa > 0) shiftAntZ(a, -remB, lockSurfacePlaneZ, false);
           }
         } else {
           zSign = Math.abs(deepest.dz) > 0.04 ? Math.sign(deepest.dz) : (a.id > b.id ? 1 : -1);
@@ -1908,8 +1921,10 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         };
 
         let rem = findDeepest();
-        const freeA = !isAntZLocked(a, lockSurfacePlaneZ);
-        const freeB = !isAntZLocked(b, lockSurfacePlaneZ);
+        const immA = iter < 24 && a.caste === CASTE.QUEEN && getAntWeight(a) === 0;
+        const immB = iter < 24 && b.caste === CASTE.QUEEN && getAntWeight(b) === 0;
+        const freeA = !isAntZLocked(a, lockSurfacePlaneZ) && !immA;
+        const freeB = !isAntZLocked(b, lockSurfacePlaneZ) && !immB;
         if (rem && !skipZForXY && (freeA || freeB)) {
           const candidates = [];
           if (freeA && freeB) {
@@ -1941,7 +1956,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         if (rem && (!skipZForXY || bothSurface || !lockedA || !lockedB || (samePaneLocked && iter >= 14))) {
           const slotOrder = wa >= wb ? [a, b] : [b, a];
           for (const cand of slotOrder) {
-            if (cand.caste === CASTE.QUEEN && getAntWeight(cand) === 0) continue;
+            if (iter < 24 && cand.caste === CASTE.QUEEN && getAntWeight(cand) === 0) continue;
             const prevCx = cand.x;
             const prevCy = cand.y;
             if (findClearZSlotForAnt(cand, world, ants, solidObjects, dishBox, lockSurfacePlaneZ, allowSlotFlip, bothSurface)) {
@@ -2082,10 +2097,14 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             if (Math.abs(cutYa) > 1e-4) dyb = clampNearSurfY(b, dyb - cutYa);
             if (Math.abs(cutYb) > 1e-4) dya = clampNearSurfY(a, dya - cutYb);
           }
+          const groundedQueenA = a.caste === CASTE.QUEEN && !a._needsGlassZLock;
+          const groundedQueenB = b.caste === CASTE.QUEEN && !b._needsGlassZLock;
+          if (groundedQueenA && !bothSurface && dya < 0) dya = 0;
+          if (groundedQueenB && !bothSurface && dyb < 0) dyb = 0;
           const keepSoilA =
-            lockSurfacePlaneZ && !a._needsGlassZLock && Math.abs(a.z ?? 0) < 3.25 && iter < 21;
+            groundedQueenA || (lockSurfacePlaneZ && !a._needsGlassZLock && Math.abs(a.z ?? 0) < 3.25 && iter < 21);
           const keepSoilB =
-            lockSurfacePlaneZ && !b._needsGlassZLock && Math.abs(b.z ?? 0) < 3.25 && iter < 21;
+            groundedQueenB || (lockSurfacePlaneZ && !b._needsGlassZLock && Math.abs(b.z ?? 0) < 3.25 && iter < 21);
           const prevAx = a.x;
           const prevAy = a.y;
           const prevBx = b.x;
@@ -2097,16 +2116,18 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           const remAy = dya - (a.y - prevAy);
           const remBx = dxb - (b.x - prevBx);
           const remBy = dyb - (b.y - prevBy);
-          if (Math.hypot(remAx, remAy) > 1e-4) {
+          if (Math.hypot(remAx, remAy) > 1e-4 && (wb > 0 || iter >= 28)) {
             const pushBx = bothSurface && iter < 26 ? clampBack(b, -remAx) : -remAx;
-            const pushBy = bothSurface ? 0 : (world && iter < 26 ? clampNearSurfY(b, -remAy) : -remAy);
+            let pushBy = bothSurface ? 0 : (world && iter < 26 ? clampNearSurfY(b, -remAy) : -remAy);
+            if (groundedQueenB && !bothSurface && pushBy < 0) pushBy = 0;
             if (Math.hypot(pushBx, pushBy) > 1e-4 && moveAntXYIfClear(b, world, pushBx, pushBy, keepSoilB)) {
               movedXY.add(b);
             }
           }
-          if (Math.hypot(remBx, remBy) > 1e-4) {
+          if (Math.hypot(remBx, remBy) > 1e-4 && (wa > 0 || iter >= 28)) {
             const pushAx = bothSurface && iter < 26 ? clampBack(a, -remBx) : -remBx;
-            const pushAy = bothSurface ? 0 : (world && iter < 26 ? clampNearSurfY(a, -remBy) : -remBy);
+            let pushAy = bothSurface ? 0 : (world && iter < 26 ? clampNearSurfY(a, -remBy) : -remBy);
+            if (groundedQueenA && !bothSurface && pushAy < 0) pushAy = 0;
             if (Math.hypot(pushAx, pushAy) > 1e-4 && moveAntXYIfClear(a, world, pushAx, pushAy, keepSoilA)) {
               movedXY.add(a);
             }

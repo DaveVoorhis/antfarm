@@ -191,6 +191,7 @@ export class SimulationEngine {
       packed.tt = Math.round((a.turnToAngle ?? a.angle) * 1000) / 1000;
       packed.tfl = a.turnFromFacingLeft ? 1 : 0;
       packed.ta = Math.round((a.turnArcScale ?? 1.0) * 100) / 100;
+      packed.tr = Math.round((a.turnRadius ?? (a.caste === CASTE.QUEEN ? 2.2 : 2.0)) * 100) / 100;
     }
     if ((a.alarmTimer || 0) > 0.05) {
       packed.al = 1;

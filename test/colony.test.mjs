@@ -218,6 +218,7 @@ test('Articulated head, thorax, and gaster respect joint limits, flex smoothly w
   let instantReversals = 0;
   let sawPivotTurn = false;
   const prevAngles = new Map(colony.ants.map((a) => [a.id, a.angle]));
+  const prevTurning = new Map(colony.ants.map((a) => [a.id, a.turnProgress >= 0]));
   const prevSurfacePos = new Map();
   const prevSurfaceVx = new Map();
   const lastLargeTurnTime = new Map();
@@ -239,11 +240,16 @@ test('Articulated head, thorax, and gaster respect joint limits, flex smoothly w
       const prevA = prevAngles.get(ant.id);
       const isUnderground = ant.y > world.getSurfaceYMM(ant.x) + 1.5;
       if (!isUnderground) {
+        const isTurningNow = ant.turnProgress >= 0 || Boolean(prevTurning.get(ant.id));
         const prevPos = prevSurfacePos.get(ant.id);
         if (prevPos !== undefined) {
           const vx = (ant.x - prevPos.x) / 0.25;
           const prevVx = prevSurfaceVx.get(ant.id);
-          if (prevVx !== undefined && ((prevVx > 2.0 && vx < -2.0) || (prevVx < -2.0 && vx > 2.0))) {
+          if (
+            !isTurningNow &&
+            prevVx !== undefined &&
+            ((prevVx > 2.0 && vx < -2.0) || (prevVx < -2.0 && vx > 2.0))
+          ) {
             instantReversals++;
           }
           prevSurfaceVx.set(ant.id, vx);
@@ -253,6 +259,7 @@ test('Articulated head, thorax, and gaster respect joint limits, flex smoothly w
         prevSurfacePos.delete(ant.id);
         prevSurfaceVx.delete(ant.id);
       }
+      prevTurning.set(ant.id, ant.turnProgress >= 0);
 
       if (prevA !== undefined) {
         const dA = Math.abs(angleDiffRad(prevA, ant.angle));
@@ -2803,6 +2810,10 @@ test('Tactile communication: antennation, queen-scent relay, tactile alarm, allo
   groomW.x = royal.x - 6.0;
   groomW.y = floorY - 0.8;
   groomW.z = 1.5;
+  groomW.angle = 0;
+  groomW.headAngle = 0;
+  groomW.gasterAngle = 0;
+  groomW.facingLeft = false;
   groomW.speed = 0;
   groomW.carrying = CARRY.NONE;
   groomW.alarmTimer = 0;
@@ -3257,4 +3268,180 @@ test('Spoil apron widens with excavated volume while avoiding dish and midden, a
   assert.ok((distCounts.get('ch_3') || 0) >= 5, `expected workers in nursery, got ${distCounts.get('ch_3') || 0}`);
   assert.ok((distCounts.get('ch_4') || 0) >= 5, `expected workers in living chamber, got ${distCounts.get('ch_4') || 0}`);
   assert.ok((distCounts.get('ch_1') || 0) < 28, `expected resting workers distributed out of royal chamber, got ${distCounts.get('ch_1') || 0}`);
+});
+
+test('Tight-circle U-turns move continuously along a circular arc, pack tr, and round-trip legacy checkpoints', () => {
+  const { rng, world, colony } = makeStarter(13001);
+  const engine = new SimulationEngine({ seed: 13001 });
+  const worker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  const x0 = world.entranceX + 35;
+  worker.x = x0;
+  worker.y = world.getSurfaceYMM(x0) - 0.8;
+  worker.z = -1.6;
+  worker.angle = 0;
+  worker.headAngle = 0;
+  worker.gasterAngle = 0;
+  worker.facingLeft = false;
+  worker.surfacePlane = 0;
+  worker.turnProgress = -1;
+  worker.carrying = CARRY.NONE;
+  worker.alarmTimer = 0;
+
+  assert.equal(colony._startPivotTurn(worker, Math.PI, world, rng, { toFacingLeft: true }), true);
+  assert.ok(worker.turnRadius >= 1.3, `expected worker turnRadius >= 1.3, got ${worker.turnRadius}`);
+  const packed = engine._packAnt(worker);
+  assert.equal(typeof packed.tr, 'number');
+  assert.ok(packed.tr >= 1.3, `expected packed tr >= 1.3, got ${packed.tr}`);
+
+  const startZ = worker.z;
+  let maxX = worker.x;
+  let prevZ = worker.z;
+  let zReversals = 0;
+  let minSpeed = Infinity;
+  for (let i = 0; i < 40 && worker.turnProgress >= 0; i++) {
+    colony._stepPivotTurn(worker, 0.05, world);
+    maxX = Math.max(maxX, worker.x);
+    if (worker.z < prevZ - 1e-4) zReversals++;
+    prevZ = worker.z;
+    if (worker.turnProgress >= 0) minSpeed = Math.min(minSpeed, worker.speed);
+  }
+  assert.equal(worker.turnProgress, -1, 'expected turn to complete');
+  assert.ok(maxX - x0 >= 1.0, `expected forward X excursion >= 1.0 mm at apex, got ${(maxX - x0).toFixed(2)}`);
+  assert.ok(Math.abs(worker.x - x0) < 0.6, `expected return near x0=${x0.toFixed(2)}, got ${worker.x.toFixed(2)}`);
+  assert.ok(worker.z - startZ >= 2.5, `expected lateral Z displacement >= 2.5 mm, got ${(worker.z - startZ).toFixed(2)}`);
+  assert.equal(zReversals, 0, `expected monotonic Z arc with 0 backward reversals, got ${zReversals}`);
+  assert.ok(minSpeed > 0.5, `expected continuous speed > 0.5 mm/s during turn, got ${minSpeed.toFixed(2)}`);
+
+  // Legacy checkpoint without turnRadius/turnFwdRadius/turnOnSurface/turnSurfacePlane loads cleanly
+  const saved = JSON.parse(JSON.stringify(colony.serialize()));
+  for (const a of saved.ants) {
+    delete a.turnRadius;
+    delete a.turnFwdRadius;
+    delete a.turnOnSurface;
+    delete a.turnSurfacePlane;
+  }
+  const legacy = new Colony();
+  legacy.deserialize(saved);
+  assert.ok(legacy.ants[0].turnRadius >= 0.55);
+  assert.ok(legacy.ants[0].turnFwdRadius >= 0.45);
+  assert.equal(legacy.ants[0].turnOnSurface, false);
+  assert.equal(legacy.ants[0].turnSurfacePlane, 0);
+});
+
+test('Queen stability & worker posture in crowded royal chamber: no Z ping-pong, floor pop, trophallaxis pitch-over, or facing-away head-down poses', () => {
+  const { rng, world, colony } = makeStarter(13002);
+  const env = { light: 0.1, phase: 'night', tempC: 21.5 };
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 42, 4.0, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 42, 15.0, 6.2, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+  world.moisture.fill(0.7);
+  const floorY = world.getChamberFloorYMM(royal, royal.x);
+
+  const queen = colony.getQueen();
+  queen.x = royal.x;
+  queen.y = floorY - 0.95;
+  queen.z = 2.45;
+  queen.angle = 0;
+  queen.headAngle = 0;
+  queen.gasterAngle = 0;
+  queen.facingLeft = false;
+  queen.speed = 0;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 999;
+  queen.energy = 0.85;
+  queen.cropProtein = 0.80;
+  queen.hydration = 0.85;
+  queen.targetX = queen.x;
+  queen.targetY = queen.y;
+  queen.pauseTimer = 0;
+  queen.turnProgress = -1;
+
+  // 1. Repeated trophallaxis with worker facing AWAY must never pitch angle downward or invert facingLeft
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const giver = workers[0];
+  giver.x = queen.x - 4.0;
+  giver.y = world.getChamberFloorYMM(royal, giver.x) - 0.8;
+  giver.z = 2.4;
+  giver.angle = Math.PI;
+  giver.headAngle = Math.PI;
+  giver.gasterAngle = Math.PI;
+  giver.facingLeft = true;
+  giver.cropCarbs = 0.9;
+  giver.cropProtein = 0.9;
+  for (let i = 0; i < 6; i++) {
+    queen.energy = 0.6;
+    queen.cropProtein = 0.4;
+    giver.cropCarbs = 0.9;
+    giver.cropProtein = 0.9;
+    colony._performTrophallaxis(giver, queen, world, rng);
+    const cosAlign = Math.cos(giver.angle) * (giver.facingLeft ? -1 : 1);
+    assert.ok(cosAlign > 0.85, `trophallaxis #${i} inverted/pitched giver angle=${giver.angle.toFixed(2)} fl=${giver.facingLeft}`);
+    assert.ok(Math.abs(angleDiffRad(giver.angle, giver.headAngle)) <= 0.46);
+  }
+
+  // 2. Crowd 10 workers around queen inside royal chamber; verify zero Z ping-pong, floor pop, or bad worker poses
+  workers.slice(0, 10).forEach((w, i) => {
+    const off = (i - 4.5) * 2.1;
+    w.x = royal.x + off;
+    w.y = world.getChamberFloorYMM(royal, w.x) - 0.8;
+    w.z = 2.0 + ((i % 3) - 1) * 0.5;
+    w.angle = off < 0 ? 0 : Math.PI;
+    w.headAngle = w.angle;
+    w.gasterAngle = w.angle;
+    w.facingLeft = off >= 0;
+    w.state = i < 5 ? ANT_STATE.NURSE : ANT_STATE.REST;
+    w.stateTimer = 25;
+    w.targetX = w.x;
+    w.targetY = w.y;
+    w.waypointIds = null;
+    w.detourPoints = null;
+    w.pauseTimer = 0;
+    w.pauseKind = 0;
+    w.queenTendCooldown = 0;
+    w.allogroomCooldown = 0;
+    w.greetCooldown = 0;
+    w.turnProgress = -1;
+  });
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 999;
+  queen.pauseTimer = 0;
+  queen.pauseKind = 0;
+
+  let minQY = queen.y;
+  let maxQY = queen.y;
+  let prevQZ = queen.z;
+  let lastDz = 0;
+  let flipsZ = 0;
+  for (let t = 0; t < 300; t++) {
+    colony.step(world, 0.05, rng, env, 1_700_000_000_000 + t * 50);
+    minQY = Math.min(minQY, queen.y);
+    maxQY = Math.max(maxQY, queen.y);
+    const dz = queen.z - prevQZ;
+    if (Math.abs(dz) > 0.02) {
+      if (lastDz && dz * lastDz < 0) flipsZ++;
+      lastDz = dz;
+    }
+    prevQZ = queen.z;
+
+    for (const w of workers.slice(0, 10)) {
+      if (Math.hypot(w.x - queen.x, w.y - queen.y) > 10) continue;
+      if (w.pauseKind === 3 || w.pauseKind === 6 || w.pauseKind === 7) {
+        const flex = Math.abs(angleDiffRad(w.angle, w.headAngle));
+        assert.ok(flex <= 0.45, `excessive head bend (${flex.toFixed(2)}) on worker #${w.id} pa=${w.pauseKind}`);
+      }
+      if (w.speed < 0.25 && w.turnProgress < 0 && Math.abs(Math.sin(w.angle)) < 0.65) {
+        const align = Math.cos(w.angle) * (w.facingLeft ? -1 : 1);
+        assert.ok(align >= -0.4, `worker #${w.id} upside-down near queen: angle=${w.angle.toFixed(2)} fl=${w.facingLeft}`);
+      }
+    }
+  }
+  assert.ok(flipsZ <= 2, `expected calm stationary queen with flipsZ <= 2, got ${flipsZ}`);
+  assert.ok(maxQY - minQY < 0.35, `expected queen grounded without floor popping, dy=${(maxQY - minQY).toFixed(2)}`);
 });

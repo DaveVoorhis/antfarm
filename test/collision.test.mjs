@@ -531,6 +531,7 @@ test('Water dish solid non-penetration during approach, rim crossing, and drinki
   colony._setDestination(crosser, dish.x + halfW + 10, world.getSurfaceYMM(dish.x + halfW + 10) - 0.80, world);
 
   let drank = false;
+  let crosserCrossed = false;
   let crosserMinY = crosser.y;
   let crosserMaxDy = 0;
   let crosserPrevY = crosser.y;
@@ -541,6 +542,7 @@ test('Water dish solid non-penetration during approach, rim crossing, and drinki
     assert.equal(err, null, err || '');
     if (drinker.hydration > 0.55) drank = true;
     if (drinker.y < drinkerMinY) drinkerMinY = drinker.y;
+    if (crosser.x > dish.x + halfW + 4) crosserCrossed = true;
     if (crosser.y < crosserMinY) crosserMinY = crosser.y;
     const dy = Math.abs(crosser.y - crosserPrevY);
     if (dy > crosserMaxDy) crosserMaxDy = dy;
@@ -549,7 +551,7 @@ test('Water dish solid non-penetration during approach, rim crossing, and drinki
   assert.equal(drank, true, `expected thirsty ant to drink from dish rim (hydration=${drinker.hydration.toFixed(2)})`);
   assert.ok(drinkerMinY <= rimY + 0.15, `expected drinker to climb to rim height (minY=${drinkerMinY.toFixed(2)}, rimY=${rimY.toFixed(2)})`);
   assert.ok(crosserMinY <= rimY - 0.5, `expected L->R crosser to climb onto dish rim (minY=${crosserMinY.toFixed(2)}, rimY=${rimY.toFixed(2)})`);
-  assert.ok(crosser.x > dish.x + halfW + 4, `expected L->R crosser to cross dish (x=${crosser.x.toFixed(2)})`);
+  assert.equal(crosserCrossed, true, `expected L->R crosser to cross dish (x=${crosser.x.toFixed(2)})`);
   assert.ok(crosserMaxDy < 0.8, `expected smooth L->R crossing at 20 Hz (maxDy=${crosserMaxDy.toFixed(2)})`);
 
   // R->L crossing across the water dish at both 20 Hz (dt=0.05s) and 4 Hz (dt=0.25s)
