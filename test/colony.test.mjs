@@ -46,10 +46,19 @@ test('Founding workers break ground, dig shaft from scratch, carve royal chamber
   const { rng, world, colony } = makeStarter(2025);
   const env = { light: 0.85, phase: 'day', tempC: 22.0 };
   let queenWentUnderground = false;
+  let openAt60s = null;
+  let firstChamberSec = null;
 
-  // Step up to 6000 ticks at 0.25s = ~25 minutes of realistic 3-digger-capped founding excavation
-  for (let i = 0; i < 6000; i++) {
-    colony.step(world, 0.25, rng, env, 1_700_000_000_000 + i * 250);
+  // Step up to 15000 ticks at 0.5s = 125 minutes of realistic pellet-sized founding excavation
+  for (let i = 1; i <= 15000; i++) {
+    const simSec = i * 0.5;
+    colony.step(world, 0.5, rng, env, 1_700_000_000_000 + i * 500);
+    if (simSec === 60) {
+      openAt60s = world.getSubterraneanOpenCells();
+    }
+    if (firstChamberSec === null && world.chambers.length >= 1) {
+      firstChamberSec = simSec;
+    }
     const queen = colony.getQueen();
     if (queen && queen.y > world.getNaturalSurfaceYMM(queen.x) + 12) {
       queenWentUnderground = true;
@@ -57,6 +66,8 @@ test('Founding workers break ground, dig shaft from scratch, carve royal chamber
     if (world.chambers.length >= 1 && queenWentUnderground) break;
   }
 
+  assert.ok(openAt60s !== null && openAt60s > 0 && openAt60s < 120, `expected gradual excavation at 60s (1..119 cells), got ${openAt60s}`);
+  assert.ok(firstChamberSec !== null && firstChamberSec >= 1200, `expected royal chamber to take >= 1200s (20 min), got ${firstChamberSec}`);
   assert.ok(colony.stats.pelletsExcavated > 150, `expected substantial founding excavation, got ${colony.stats.pelletsExcavated}`);
   assert.ok(world.getSubterraneanOpenCells() > 800, `expected carved shaft & chamber space, got ${world.getSubterraneanOpenCells()}`);
   assert.ok(world.chambers.length >= 1, 'workers should finish excavating at least their founding royal chamber');

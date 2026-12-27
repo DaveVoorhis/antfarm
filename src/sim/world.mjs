@@ -1092,7 +1092,7 @@ export class World {
    * When (biteX, biteY) differs from (xMM, yMM), prioritizes exposed wall cells right at the mandibles.
    * Returns { count, variant, remaining } or null if nothing diggable remains.
    */
-  excavatePellet(xMM, yMM, radiusCells = 8.0, maxTake = 11, biteX = xMM, biteY = yMM) {
+  excavatePellet(xMM, yMM, radiusCells = 8.0, maxTake = 4, biteX = xMM, biteY = yMM) {
     const cgx = this.mmToCellX(xMM);
     const cgy = this.mmToCellY(yMM);
     const bgx = this.mmToCellX(biteX);
@@ -1155,7 +1155,7 @@ export class World {
    * When (biteX, biteY) differs from (cx, cy), prioritizes exposed wall cells right at the mandibles.
    * Returns { count, variant, remaining } or null if finished.
    */
-  excavateChamberPellet(cx, cy, rx, ry, maxTake = 11, biteX = cx, biteY = cy) {
+  excavateChamberPellet(cx, cy, rx, ry, maxTake = 5, biteX = cx, biteY = cy) {
     const minGx = Math.max(6, this.mmToCellX(cx - rx - 1));
     const maxGx = Math.min(GRID_W - 7, this.mmToCellX(cx + rx + 1));
     const minGy = Math.max(8, this.mmToCellY(cy - ry - 1));

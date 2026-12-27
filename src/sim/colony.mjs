@@ -185,10 +185,11 @@ export class Colony {
       )
     );
 
-    // 2. 14 founding Workers placed on top surface sand: 10 excavators, 1 queen attendant, 3 foragers
+    // 2. 14 founding Workers placed on top surface sand: 6 excavators, 4 resting, 1 queen attendant, 3 foragers
     for (let i = 0; i < 14; i++) {
       const isAttendant = i === 10;
-      const isExcavator = i < 10;
+      const isExcavator = i < 6;
+      const isResting = i >= 6 && i < 10;
       const fx = isAttendant
         ? clamp(qx + rng.range(-3.6, 3.6), WORLD.WALL_MARGIN_MM + 6, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 6)
         : clamp(
@@ -209,7 +210,13 @@ export class Colony {
           cropCarbs: rng.range(0.42, 0.65),
           cropProtein: rng.range(0.25, 0.48),
           hydration: rng.range(0.8, 0.92),
-          state: isAttendant ? ANT_STATE.NURSE : isExcavator ? ANT_STATE.EXCAVATE_SEEK : ANT_STATE.FORAGE,
+          state: isAttendant
+            ? ANT_STATE.NURSE
+            : isExcavator
+            ? ANT_STATE.EXCAVATE_SEEK
+            : isResting
+            ? ANT_STATE.REST
+            : ANT_STATE.FORAGE,
           homeChamberId: null,
         }
       );
@@ -4868,7 +4875,15 @@ export class Colony {
         ) {
           const wallTarget = world.findTipDigTarget(tip, ant.x, ant.y, rng);
           if (!wallTarget) {
-            this._excavateAtTip(world, tip, rng, wallMs);
+            const othersDigging = this.ants.some(
+              (other) =>
+                other.id !== ant.id &&
+                other.state === ANT_STATE.EXCAVATE_DIG &&
+                other.digBranchId === tip.id
+            );
+            if (!othersDigging) {
+              this._excavateAtTip(world, tip, rng, wallMs);
+            }
             ant.digBranchId = null;
             ant.digTargetX = null;
             ant.digTargetY = null;
@@ -4899,14 +4914,19 @@ export class Colony {
           const activeOnTip = this.ants.filter(
             (other) => other.state === ANT_STATE.EXCAVATE_DIG && other.digBranchId === tip.id
           ).length;
-          if (tip.mode === 'chamber' || activeOnTip < 3) {
+          const maxDiggers =
+            tip.mode === 'chamber' ? BIO.EXCAVATE_MAX_DIGGERS_CHAMBER : BIO.EXCAVATE_MAX_DIGGERS_TUNNEL;
+          if (activeOnTip < maxDiggers) {
             const faceA = wrapAngle(Math.atan2(ant.digTargetY - ant.y, ant.digTargetX - ant.x));
             const faceDiff = angleDiff(ant.angle, faceA);
             if (Math.abs(faceDiff) > 1.7 && ant.turnProgress < 0 && this._startPivotTurn(ant, faceA, world, rng)) {
               // Pivoting smoothly to face the digging wall
             } else {
               ant.state = ANT_STATE.EXCAVATE_DIG;
-              ant.stateTimer = rng.range(1.0, 1.8) * world.getSoilDigFactor(ant.digTargetX, ant.digTargetY);
+              ant.stateTimer =
+                (rng.range(BIO.EXCAVATE_DIG_MIN_SEC, BIO.EXCAVATE_DIG_MAX_SEC) *
+                  world.getSoilDigFactor(ant.digTargetX, ant.digTargetY)) /
+                thermalScale(env?.tempC, BIO.LOCOMOTION_Q10);
               ant.angle = wrapAngle(ant.angle + clamp(faceDiff, -0.22, 0.22));
               ant.headAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, faceA), -0.6, 0.6));
             }
@@ -4993,8 +5013,17 @@ export class Colony {
           }
           ant.carrying = CARRY.NONE;
           ant.carryingMeta = 0;
-          ant.state = ANT_STATE.EXCAVATE_SEEK;
-          ant.stateTimer = 25;
+          ant.pauseKind = 5;
+          ant.pauseTimer = rng.range(0.35, 0.70);
+          ant.speed = 0;
+          const keepDiggingChance = 0.65 + (ant.digAffinity ?? 0.5) * 0.30;
+          if (rng.chance(keepDiggingChance)) {
+            ant.state = ANT_STATE.EXCAVATE_SEEK;
+            ant.stateTimer = 25;
+          } else {
+            ant.state = ANT_STATE.REST;
+            ant.stateTimer = rng.range(6, 14);
+          }
         } else if (ant.stateTimer <= 0) {
           if (onSurface && Math.abs(ant.x - world.entranceX) >= 8.5) {
             world.depositSpoilGrain(ant.x, ant.carryingMeta || 28);
@@ -5194,6 +5223,12 @@ export class Colony {
     if (world && world.chambers.length === 0) {
       if (queen && this._countQueenRetinue(queen, 16) < 1 && ant.ageSec < BIO.EXCAVATOR_MAX_AGE_SEC) {
         return ANT_STATE.NURSE;
+      }
+      const foragerCount = this.ants.filter(
+        (o) => o.caste === CASTE.WORKER && o.state === ANT_STATE.FORAGE
+      ).length;
+      if (foragerCount >= 4) {
+        return rng.chance(0.72) ? ANT_STATE.EXCAVATE_SEEK : ANT_STATE.REST;
       }
       return rng.chance(0.82) ? ANT_STATE.EXCAVATE_SEEK : ANT_STATE.FORAGE;
     }
@@ -6012,7 +6047,15 @@ export class Colony {
     if (tip.mode === 'chamber') {
       const rx = tip.chamberRx || 14;
       const ry = tip.chamberRy || 6;
-      const res = world.excavateChamberPellet(tip.x, tip.y, rx, ry, 11, biteX ?? tip.x, biteY ?? tip.y);
+      const res = world.excavateChamberPellet(
+        tip.x,
+        tip.y,
+        rx,
+        ry,
+        BIO.EXCAVATE_CHAMBER_CELLS,
+        biteX ?? tip.x,
+        biteY ?? tip.y
+      );
       if (!res || res.remaining <= 8) {
         if (tip.enlargeChamberId) {
           const ch = world.chambers.find((c) => c.id === tip.enlargeChamberId);
@@ -6122,7 +6165,14 @@ export class Colony {
 
     const pelletX = tip.x + Math.cos(tip.angle) * 1.4;
     const pelletY = tip.y + Math.sin(tip.angle) * 1.4;
-    const pellet = world.excavatePellet(pelletX, pelletY, 8.0, 11, biteX ?? pelletX, biteY ?? pelletY);
+    const pellet = world.excavatePellet(
+      pelletX,
+      pelletY,
+      8.0,
+      BIO.EXCAVATE_TUNNEL_CELLS,
+      biteX ?? pelletX,
+      biteY ?? pelletY
+    );
     if (!pellet) {
       if (
         tip.isConnector &&
@@ -7280,7 +7330,7 @@ export class Colony {
           // Phase 1: ease speed down smoothly to curve speed before entering the tight circular U-turn
           ant.speed = Math.max(0, ant.speed - decel * moveDt);
           const brakeStep = ant.speed * moveDt;
-          if (inDishFootprint) {
+          if (inDishFootprint && dishProj) {
             const nextS = clamp(dishProj.s + prevDir * brakeStep, 0, dishProf.total);
             const brk = sampleWaterDishProfile(dishProf, nextS, prevDir);
             if (!world.isSolidMM(brk.x, brk.y)) {
@@ -7315,6 +7365,12 @@ export class Colony {
         }
         // Phase 2: initiate continuous 3D depth-axis curved U-turn (no instant snap)
         if (this._startPivotTurn(ant, probeBodySlope, world, rng, { toFacingLeft: targetFacingLeft })) {
+          return;
+        }
+        if (ant.facingLeft === targetFacingLeft && Math.abs(turn) > 1.65) {
+          ant.speed = Math.max(0, ant.speed - decel * moveDt);
+          ant.angle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, probeBodySlope), -maxTurn, maxTurn));
+          ant.headAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, probeBodySlope), -0.55, 0.55));
           return;
         }
       }
@@ -8698,42 +8754,61 @@ export class Colony {
         }
       }
 
-      // Same gentle forward nudge + waist flex if gaster touches wall behind
+      // Same gentle waist flex + forward nudge if gaster touches wall behind.
+      // Workers flex their petiole before translating forward (matching head flex above) so climbing out
+      // of a shallow starter pit never teleports them vertically upward.
       pts = this.getAntSegmentPoints(ant);
       if (this._isGasterSolid(pts, world)) {
-        let clearedByForward = false;
-        const fwdDists = ant.caste === CASTE.QUEEN ? [0.5, 0.9, 1.4, 2.0, 2.8, 3.6] : [0.5, 0.9, 1.4, 2.0];
-        for (const fwd of fwdDists) {
-          const fx = clamp(ant.x + Math.cos(ant.angle) * fwd, 3, WORLD.WIDTH_MM - 3);
-          const fy = clamp(ant.y + Math.sin(ant.angle) * fwd, 2, WORLD.HEIGHT_MM - 4);
-          if (world.isSolidMM(fx, fy)) continue;
-          const prevX = ant.x;
-          const prevY = ant.y;
-          ant.x = fx;
-          ant.y = fy;
-          const p = this.getAntSegmentPoints(ant);
-          if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
-            if (
-              ant.caste === CASTE.QUEEN &&
-              dist(prevX, prevY, ant.targetX, ant.targetY) < 2.5 &&
-              (ant.targetX - ant.x) * Math.cos(ant.angle) < 0
-            ) {
-              ant.targetX = ant.x;
-            }
-            clearedByForward = true;
-            break;
-          }
-          ant.x = prevX;
-          ant.y = prevY;
-        }
-        if (!clearedByForward) {
-          const offsets = [0.20, -0.20, 0.38, -0.38, 0.56, -0.56, 0.76, -0.76];
-          for (const off of offsets) {
+        const gasterOffsets = [0.20, -0.20, 0.38, -0.38, 0.56, -0.56, 0.76, -0.76];
+        let clearedByGasterFlex = false;
+        if (!isQueen) {
+          for (const off of gasterOffsets) {
             const testGa = wrapAngle(ant.angle + off);
             const p = this.getAntSegmentPoints(ant, ant.angle, ant.headAngle, testGa);
             if (!this._isGasterSolid(p, world)) {
               ant.gasterAngle = testGa;
+              clearedByGasterFlex = true;
               break;
+            }
+          }
+        }
+        if (!clearedByGasterFlex) {
+          let clearedByForward = false;
+          const fwdDists = isQueen ? [0.5, 0.9, 1.4, 2.0, 2.8, 3.6] : [0.5, 0.9, 1.4, 2.0];
+          const nearSurfGuard =
+            moveDt > 0 && Boolean(ant._stepStart) && ant.y <= Math.max(surfYHere, natSurfYHere) + 2.0;
+          for (const fwd of fwdDists) {
+            const fx = clamp(ant.x + Math.cos(ant.angle) * fwd, 3, WORLD.WIDTH_MM - 3);
+            const fy = clamp(ant.y + Math.sin(ant.angle) * fwd, 2, WORLD.HEIGHT_MM - 4);
+            if (nearSurfGuard && Math.abs(fy - ant._stepStart.y) > 1.05) continue;
+            if (world.isSolidMM(fx, fy)) continue;
+            const prevX = ant.x;
+            const prevY = ant.y;
+            ant.x = fx;
+            ant.y = fy;
+            const p = this.getAntSegmentPoints(ant);
+            if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
+              if (
+                isQueen &&
+                dist(prevX, prevY, ant.targetX, ant.targetY) < 2.5 &&
+                (ant.targetX - ant.x) * Math.cos(ant.angle) < 0
+              ) {
+                ant.targetX = ant.x;
+              }
+              clearedByForward = true;
+              break;
+            }
+            ant.x = prevX;
+            ant.y = prevY;
+          }
+          if (!clearedByForward && isQueen) {
+            for (const off of gasterOffsets) {
+              const testGa = wrapAngle(ant.angle + off);
+              const p = this.getAntSegmentPoints(ant, ant.angle, ant.headAngle, testGa);
+              if (!this._isGasterSolid(p, world)) {
+                ant.gasterAngle = testGa;
+                break;
+              }
             }
           }
         }
