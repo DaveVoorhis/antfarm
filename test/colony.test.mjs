@@ -49,8 +49,8 @@ test('Founding workers break ground, dig shaft from scratch, carve royal chamber
   let openAt60s = null;
   let firstChamberSec = null;
 
-  // Step up to 15000 ticks at 0.5s = 125 minutes of realistic pellet-sized founding excavation
-  for (let i = 1; i <= 15000; i++) {
+  // Step up to 72000 ticks at 0.5s = 10 hours of strict 1:1 mandible-pellet founding excavation
+  for (let i = 1; i <= 72000; i++) {
     const simSec = i * 0.5;
     colony.step(world, 0.5, rng, env, 1_700_000_000_000 + i * 500);
     if (simSec === 60) {
@@ -66,10 +66,10 @@ test('Founding workers break ground, dig shaft from scratch, carve royal chamber
     if (world.chambers.length >= 1 && queenWentUnderground) break;
   }
 
-  assert.ok(openAt60s !== null && openAt60s > 0 && openAt60s < 120, `expected gradual excavation at 60s (1..119 cells), got ${openAt60s}`);
-  assert.ok(firstChamberSec !== null && firstChamberSec >= 1200, `expected royal chamber to take >= 1200s (20 min), got ${firstChamberSec}`);
-  assert.ok(colony.stats.pelletsExcavated > 150, `expected substantial founding excavation, got ${colony.stats.pelletsExcavated}`);
-  assert.ok(world.getSubterraneanOpenCells() > 800, `expected carved shaft & chamber space, got ${world.getSubterraneanOpenCells()}`);
+  assert.ok(openAt60s !== null && openAt60s > 0 && openAt60s <= 30, `expected realistic small starter dimple at 60s (1..30 cells), got ${openAt60s}`);
+  assert.ok(firstChamberSec !== null && firstChamberSec >= 10800, `expected royal chamber to take >= 10800s (3 hr), got ${firstChamberSec}`);
+  assert.ok(colony.stats.pelletsExcavated > 1000, `expected >1000 mandible-sized pellets for founding burrow, got ${colony.stats.pelletsExcavated}`);
+  assert.ok(world.getSubterraneanOpenCells() > 1500, `expected carved shaft & chamber space, got ${world.getSubterraneanOpenCells()}`);
   assert.ok(world.chambers.length >= 1, 'workers should finish excavating at least their founding royal chamber');
   assert.ok(queenWentUnderground, 'queen should descend underground into the newly dug burrow for shelter');
 });
@@ -327,7 +327,7 @@ test('Articulated head, thorax, and gaster respect joint limits, flex smoothly w
   assert.equal(spinViolations, 0, `expected 0 consecutive large underground turns within 1.0s, got ${spinViolations}`);
   assert.ok(queenTurnTotal < 40, `expected calm queen without underground spinning, totalTurn=${queenTurnTotal}`);
   assert.ok(maxWorkerTurnTotal < 150, `expected bounded worker underground turning, maxWorkerTurnTotal=${maxWorkerTurnTotal}`);
-  assert.ok(colony.stats.pelletsExcavated > 80, `expected active excavation instead of stalling, dug=${colony.stats.pelletsExcavated}`);
+  assert.ok(colony.stats.pelletsExcavated > 25, `expected active excavation instead of stalling, dug=${colony.stats.pelletsExcavated}`);
   assert.ok(maxNeckFlex > 0.05, `expected head joint to actively flex, max=${maxNeckFlex}`);
   assert.ok(maxWaistFlex > 0.05, `expected waist joint to actively flex, max=${maxWaistFlex}`);
 });
@@ -768,7 +768,7 @@ test('Motion realism: zero entrance teleports, smooth spoil traversal, no facing
   assert.ok(bounceRate < 0.02, `expected surface pogo-bounce rate < 2%, got ${(bounceRate * 100).toFixed(2)}%`);
   assert.equal(rapidFlChatters, 0, `expected 0 rapid facingLeft chatters within 0.8s, got ${rapidFlChatters}`);
   assert.ok(scanPauses > 0 && sawPackedPause, 'expected natural stop-and-go scan pauses (pa=1) during movement');
-  assert.ok(colony.stats.pelletsExcavated > 10, `expected active excavation alongside pauses, got ${colony.stats.pelletsExcavated}`);
+  assert.ok(colony.stats.pelletsExcavated >= 4, `expected active excavation alongside pauses, got ${colony.stats.pelletsExcavated}`);
 });
 
 test('Food stays clear of water dish, stale carriedBy is repaired on load, and workers never freeze in a dish harvest trap', () => {
@@ -3131,7 +3131,7 @@ test('Realistic nest expansion scales target space, unlocks >7 chambers across b
   colony.digTips = [];
 
   let maxParallelTips = 0;
-  for (let step = 0; step < 3000; step++) {
+  for (let step = 0; step < 8000; step++) {
     if (step % 15 === 0) {
       colony._maintainDigTips(world, rng);
     }
@@ -3202,7 +3202,7 @@ test('Chamber enlargement grows existing chamber, connecting tunnel shortens gra
   const targetCh = world.chambers.find((c) => c.id === enlargeTip.enlargeChamberId);
   const targetOrigRx = targetCh.rx;
   const targetOrigRy = targetCh.ry;
-  for (let i = 0; i < 400 && colony.digTips.length > 0; i++) {
+  for (let i = 0; i < 600 && colony.digTips.length > 0; i++) {
     colony._excavateAtTip(world, enlargeTip, rng, 1_700_000_000_000 + i * 500);
   }
   assert.equal(world.chambers.length, 3, 'enlargement must not add a duplicate chamber');
@@ -3239,7 +3239,7 @@ test('Chamber enlargement grows existing chamber, connecting tunnel shortens gra
   assert.equal(spawnedConn, true, 'expected _spawnConnectingTunnel to link ch_4 and ch_5');
   const connTip = colony.digTips[0];
   assert.equal(connTip.isConnector, true);
-  for (let i = 0; i < 400 && colony.digTips.length > 0; i++) {
+  for (let i = 0; i < 600 && colony.digTips.length > 0; i++) {
     colony._excavateAtTip(world, connTip, rng, 1_700_000_000_000 + i * 500);
   }
   const afterPathDist = pathDistOf();

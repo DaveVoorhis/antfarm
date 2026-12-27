@@ -185,11 +185,11 @@ export class Colony {
       )
     );
 
-    // 2. 14 founding Workers placed on top surface sand: 6 excavators, 4 resting, 1 queen attendant, 3 foragers
+    // 2. 14 founding Workers placed on top surface sand: 4 excavators, 6 resting, 1 queen attendant, 3 foragers
     for (let i = 0; i < 14; i++) {
       const isAttendant = i === 10;
-      const isExcavator = i < 6;
-      const isResting = i >= 6 && i < 10;
+      const isExcavator = i < 4;
+      const isResting = i >= 4 && i < 10;
       const fx = isAttendant
         ? clamp(qx + rng.range(-3.6, 3.6), WORLD.WALL_MARGIN_MM + 6, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 6)
         : clamp(
@@ -4553,10 +4553,13 @@ export class Colony {
           }
         }
         const arrivedChamber = Boolean(arrivedTargetInChamber || arrivedChamberCenter);
+        const deepUndergroundNode =
+          deepest && deepest.y > world.getNaturalSurfaceYMM(deepest.x) + 10 ? deepest : null;
         const arrivedFallback =
           !destChamber &&
-          ((deepest && dist(ant.x, ant.y, deepest.x, deepest.y) < 4.5) ||
-            (queen && dist(ant.x, ant.y, queen.x, queen.y) < 5.0));
+          ((deepUndergroundNode && dist(ant.x, ant.y, deepUndergroundNode.x, deepUndergroundNode.y) < 4.5) ||
+            (!deepUndergroundNode && queen && dist(ant.x, ant.y, queen.x, queen.y) < 5.0) ||
+            (!deepUndergroundNode && !queen && dist(ant.x, ant.y, ant.targetX, ant.targetY) < 4.5));
 
         if (arrivedChamber || arrivedFallback) {
           if (this._isEdibleFoodCarry(ant.carrying)) {
@@ -4688,6 +4691,18 @@ export class Colony {
                   WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2,
                   !underground
                 );
+                if (!underground && world.isOverOpenShaft(world.mmToCellX(f.x))) {
+                  if (!world.isOverOpenShaft(world.mmToCellX(ant.x))) {
+                    f.x = ant.x;
+                  } else {
+                    const outDir = ant.x >= world.entranceX ? 1 : -1;
+                    f.x = clamp(
+                      world.entranceX + outDir * 6.5,
+                      WORLD.WALL_MARGIN_MM + 2,
+                      WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2
+                    );
+                  }
+                }
                 f.z = clamp(ant.z ?? 0, -3.2, 3.2);
                 if (underground) {
                   const floorY = world.findFloorYMM(f.x, ant.y, 12);
@@ -4936,7 +4951,7 @@ export class Colony {
             ant.targetX = ant.x;
             ant.targetY = ant.y;
             ant.speed = 0;
-            ant.stateTimer = rng.range(4, 10);
+            ant.stateTimer = rng.range(8, 20);
             if (this.digTips.length > 1) {
               const otherTip = this._pickLeastBusyTip(tip.id);
               if (otherTip) {
@@ -5013,16 +5028,23 @@ export class Colony {
           }
           ant.carrying = CARRY.NONE;
           ant.carryingMeta = 0;
-          ant.pauseKind = 5;
-          ant.pauseTimer = rng.range(0.35, 0.70);
+          if ((ant.groomCooldown || 0) <= 0 && rng.chance(0.28)) {
+            // Periodic post-dig antenna/mandible self-grooming to clear sand dust
+            ant.pauseKind = 3;
+            ant.pauseTimer = rng.range(1.8, 3.2);
+            ant.groomCooldown = rng.range(20, 42);
+          } else {
+            ant.pauseKind = 5;
+            ant.pauseTimer = rng.range(0.45, 0.85);
+          }
           ant.speed = 0;
-          const keepDiggingChance = 0.65 + (ant.digAffinity ?? 0.5) * 0.30;
+          const keepDiggingChance = 0.42 + (ant.digAffinity ?? 0.35) * 0.45;
           if (rng.chance(keepDiggingChance)) {
             ant.state = ANT_STATE.EXCAVATE_SEEK;
             ant.stateTimer = 25;
           } else {
             ant.state = ANT_STATE.REST;
-            ant.stateTimer = rng.range(6, 14);
+            ant.stateTimer = rng.range(16, 38);
           }
         } else if (ant.stateTimer <= 0) {
           if (onSurface && Math.abs(ant.x - world.entranceX) >= 8.5) {
@@ -5227,10 +5249,24 @@ export class Colony {
       const foragerCount = this.ants.filter(
         (o) => o.caste === CASTE.WORKER && o.state === ANT_STATE.FORAGE
       ).length;
-      if (foragerCount >= 4) {
-        return rng.chance(0.72) ? ANT_STATE.EXCAVATE_SEEK : ANT_STATE.REST;
+      const activeExcavators = this.ants.filter(
+        (o) =>
+          o.caste === CASTE.WORKER &&
+          (o.state === ANT_STATE.EXCAVATE_SEEK ||
+            o.state === ANT_STATE.EXCAVATE_DIG ||
+            o.state === ANT_STATE.CARRY_SPOIL)
+      ).length;
+      const digAff = ant.digAffinity ?? 0.35;
+      if (foragerCount < 3 && activeExcavators >= 4 && rng.chance(0.18)) {
+        return ANT_STATE.FORAGE;
       }
-      return rng.chance(0.82) ? ANT_STATE.EXCAVATE_SEEK : ANT_STATE.FORAGE;
+      if (activeExcavators < 3) {
+        return rng.chance(0.85) ? ANT_STATE.EXCAVATE_SEEK : ANT_STATE.REST;
+      }
+      if (activeExcavators >= 5) {
+        return rng.chance(0.12 + digAff * 0.18) ? ANT_STATE.EXCAVATE_SEEK : ANT_STATE.REST;
+      }
+      return rng.chance(0.32 + digAff * 0.48) ? ANT_STATE.EXCAVATE_SEEK : ANT_STATE.REST;
     }
     const effLight = this._getEffectiveLight(env);
     const isDay = effLight >= BIO.DIURNAL_NIGHT_LIGHT;
@@ -5397,11 +5433,28 @@ export class Colony {
     let best = null;
     let bestScore = -Infinity;
     const onSurface = ant.y <= world.getSurfaceYMM(ant.x) + 3.0;
+    const queen = this.getQueen();
+    let hasUndergroundStorage = world.chambers.length > 0;
+    if (!hasUndergroundStorage) {
+      const deepest = this._deepestNode(world);
+      hasUndergroundStorage = Boolean(deepest && deepest.y > world.getNaturalSurfaceYMM(deepest.x) + 10);
+    }
     for (const f of this.food) {
       if (f.stored || f.spoiled || f.onMidden || f.carriedBy !== null || f.mass <= 0.05) continue;
       if (f.type === FOOD_TYPE.CHAFF) continue;
       if (f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) continue;
       if (f.type === FOOD_TYPE.WATER && ant.hydration > 0.75) continue;
+      if (
+        !hasUndergroundStorage &&
+        queen &&
+        ant.energy >= 0.50 &&
+        f.type !== FOOD_TYPE.WATER &&
+        f.type !== FOOD_TYPE.HONEY &&
+        f.y <= world.getSurfaceYMM(f.x) + 2.5 &&
+        dist(f.x, f.y, queen.x, queen.y) < 5.5
+      ) {
+        continue;
+      }
       if (
         world.waterDish &&
         f.type !== FOOD_TYPE.WATER &&
@@ -5527,7 +5580,7 @@ export class Colony {
     if (world.getNaturalSurfaceYMM(dumpX) - world.getSurfaceYMM(dumpX) > 14) {
       let bestX = dumpX;
       let bestH = world.getNaturalSurfaceYMM(dumpX) - world.getSurfaceYMM(dumpX);
-      for (let step = distMM + 4; step <= 68; step += 4) {
+      for (let step = distMM + 4; step <= 116; step += 4) {
         const cx = clamp(world.entranceX + side * step, 14, WORLD.WIDTH_MM - 14);
         if (world.waterDish && Math.abs(cx - world.waterDish.x) < world.waterDish.widthMM * 0.75) continue;
         if (Math.abs(cx - world.middenX) < 16) continue;

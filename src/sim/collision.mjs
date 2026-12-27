@@ -1966,9 +1966,11 @@ function reseatSurfaceAntY(ant, world, solidObjects, dishBox, ants) {
     }
   }
   if (solidObjects && solidObjects.length > 0) {
+    const maxReachX = isQueen ? 6.8 : 4.5;
+    const maxReachY = isQueen ? 6.5 : 3.5;
     for (const obj of solidObjects) {
       if (obj.ref?.carriedBy === ant.id) continue;
-      if (Math.abs(ant.x - obj.x) > obj.rx + 4.5 || Math.abs(nextY - obj.y) > obj.ry + 3.5) continue;
+      if (Math.abs(ant.x - obj.x) > obj.rx + maxReachX || Math.abs(nextY - obj.y) > obj.ry + maxReachY) continue;
       for (const sp of testSpheres) {
         if (sphereEllipsoidOverlap(sp, obj, 0.0)) return;
       }

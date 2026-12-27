@@ -15,11 +15,11 @@ export const BIO = Object.freeze({
   MAX_CHAMBER_RY: 7.6,
 
   // Excavation realism: mandible-sized soil pellets, per-pellet loosening time, and narrow-face capacity
-  // (Gravish et al. 2013; Monaenkova et al. 2015; Aguilar et al. 2018)
-  EXCAVATE_TUNNEL_CELLS: 4, // ~1.0 mm² per bite (matches compacted spoil pellet carry)
-  EXCAVATE_CHAMBER_CELLS: 5, // ~1.25 mm² per chamber-wall bite
-  EXCAVATE_DIG_MIN_SEC: 2.6, // seconds to loosen, rake, and compact a single soil pellet in sand
-  EXCAVATE_DIG_MAX_SEC: 4.6,
+  // (Gravish et al. 2013; Monaenkova et al. 2015; Aguilar et al. 2018; Tschinkel 2004)
+  EXCAVATE_TUNNEL_CELLS: 2, // 0.50 mm² per bite (1:1 match with 2-cell deposited spoil pellet)
+  EXCAVATE_CHAMBER_CELLS: 2, // 0.50 mm² per chamber-wall bite (consistent mandible load)
+  EXCAVATE_DIG_MIN_SEC: 6.5, // seconds to loosen, rake, and compact a single soil pellet in moist sand
+  EXCAVATE_DIG_MAX_SEC: 13.0,
   EXCAVATE_MAX_DIGGERS_TUNNEL: 2, // narrow 8 mm tunnel face fits at most 2 workers
   EXCAVATE_MAX_DIGGERS_CHAMBER: 3, // wider chamber face fits up to 3 workers
 
