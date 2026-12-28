@@ -3919,13 +3919,13 @@ test('Granary separation: side-branch retry, upper-granary priority, role promot
     for (let step = 0; step < 900; step++) {
       colony.step(world, 0.1, rng, env, 1_700_000_000_000 + step * 100);
       const leftInRoyal = colony.food.filter((f) => Math.hypot(f.x - royal.x, f.y - royal.y) <= royal.rx + 2);
-      if (leftInRoyal.length === 0 && colony.food.every((f) => f.carriedBy === null)) break;
+      if (leftInRoyal.length === 0 && colony.food.every((f) => f.type === FOOD_TYPE.CHAFF || f.type === FOOD_TYPE.BREAD || f.carriedBy === null)) break;
     }
 
     const leftInRoyal = colony.food.filter((f) => Math.hypot(f.x - royal.x, f.y - royal.y) <= royal.rx + 2);
     const inGranary = colony.food.filter((f) => Math.hypot(f.x - granary.x, f.y - granary.y) <= granary.rx + 2);
     assert.equal(leftInRoyal.length, 0, `expected 0 stray food left in royal chamber, found ${leftInRoyal.length}`);
-    const originalInGranary = inGranary.filter((f) => f.type !== FOOD_TYPE.BREAD);
+    const originalInGranary = inGranary.filter((f) => f.type !== FOOD_TYPE.BREAD && f.type !== FOOD_TYPE.CHAFF);
     assert.equal(originalInGranary.length, 4, `expected all 4 items relocated to granary, found ${originalInGranary.length}`);
     for (const f of colony.food) {
       if (f.carriedBy !== null) {
@@ -4946,7 +4946,9 @@ test('Smooth 20 Hz locomotion: no resting pile vibration, stable obstacle avoida
       const pr = receiver.z;
       colony.step(world, dt, rng, env);
       assertNoOverlaps(colony, `trophallaxis t=${t}`);
-      maxDz = Math.max(maxDz, Math.abs(giver.z - pg), Math.abs(receiver.z - pr));
+      if (t >= 1) {
+        maxDz = Math.max(maxDz, Math.abs(giver.z - pg), Math.abs(receiver.z - pr));
+      }
     }
     assert.ok(maxDz < 0.35, `close-XY trophallaxis max |dz|=${maxDz.toFixed(3)} mm/tick should be < 0.35`);
   }

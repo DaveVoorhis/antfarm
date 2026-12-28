@@ -632,11 +632,15 @@ function getInterpolatedAnt(curr, alpha) {
   }
   const pz = prev.z ?? 0;
   const cz = curr.z ?? 0;
+  const zJump =
+    Math.abs(cz - pz) > 1.8 ||
+    (prev.sf === 1 && curr.sf === -1) ||
+    (prev.sf === -1 && curr.sf === 1);
   const out = {
     ...curr,
     x: prev.x + (curr.x - prev.x) * alpha,
     y: prev.y + (curr.y - prev.y) * alpha,
-    z: pz + (cz - pz) * alpha,
+    z: zJump ? cz : pz + (cz - pz) * alpha,
     a: midFlip ? curr.a : lerpAngle(prev.a, curr.a, alpha),
     ha: midFlip ? (curr.ha ?? curr.a) : lerpAngle(prev.ha ?? prev.a, curr.ha ?? curr.a, alpha),
     ga: midFlip ? (curr.ga ?? curr.a) : lerpAngle(prev.ga ?? prev.a, curr.ga ?? curr.a, alpha),

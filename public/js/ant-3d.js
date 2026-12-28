@@ -1222,7 +1222,7 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         };
         visStateById.set(ant.id, vis);
       } else if (vis.fl !== facingLeft && !isDead) {
-        const onGlassNow = Math.abs(vis.surfBlend ?? (ant.sf || 0)) > 0.65 && (ant.sf === 1 || ant.sf === -1);
+        const onGlassNow = Math.abs(vis.surfBlend ?? (ant.sf || 0)) > 0.45 && (ant.sf === 1 || ant.sf === -1);
         if (onGlassNow) {
           vis.fl = facingLeft;
           vis.yaw = baseYaw;
@@ -1320,14 +1320,11 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     const targetSurf = isDead ? 0 : (ant.sf || 0);
     if (visRef) {
       const prevSurf = visRef.surfBlend ?? targetSurf;
-      visRef.surfBlend = prevSurf + (targetSurf - prevSurf) * Math.min(1, dt * 7.0);
+      visRef.surfBlend = prevSurf + (targetSurf - prevSurf) * Math.min(1, dt * 14.0);
     }
     const surfBlend = visRef ? visRef.surfBlend : targetSurf;
     const surfRollX = isDead ? 0 : surfBlend * (Math.PI * 0.5);
-    const wSurf = Math.abs(surfBlend);
-    const footOffsetMM = isQueen ? 0.906 : 0.80;
-    const wallTargetZ = surfBlend >= 0 ? -5.6 + footOffsetMM : 6.0 - footOffsetMM;
-    const renderZ = clamp((ant.z ?? 0) * (1 - wSurf) + wallTargetZ * wSurf, -4.4, 4.4);
+    const renderZ = clamp(ant.z ?? 0, -4.4, 4.4);
 
     // World placement (sim Y-down -> Three.js Y-up)
     root.position.set(ant.x - 160, 105 - ant.y, renderZ);
