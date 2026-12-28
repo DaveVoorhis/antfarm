@@ -1753,6 +1753,7 @@ export class Colony {
     }
     for (const ant of this.ants) {
       if (ant.state === ANT_STATE.DEAD) continue;
+      ant._approachingGlass = false;
       const prevSf = ant.surfacePlane || 0;
       this._updateSurfaceAttachment(ant, world, moveDt, postSolidObjects);
       if ((ant.surfacePlane || 0) !== prevSf && ant.caste === CASTE.QUEEN) {
@@ -1772,7 +1773,7 @@ export class Colony {
     const postDishBox = getWaterDishBox(world);
     const reattachedAnts = [];
     for (const ant of this.ants) {
-      if (ant.state === ANT_STATE.DEAD || (ant.surfacePlane || 0) !== 0) continue;
+      if (ant.state === ANT_STATE.DEAD || (ant.surfacePlane || 0) !== 0 || ant._approachingGlass) continue;
       const isQueen = ant.caste === CASTE.QUEEN;
       const s = isQueen ? 4.45 : 2.75;
       const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
@@ -1788,7 +1789,13 @@ export class Colony {
         const st = ant._stepStart;
         const stSoil =
           !world.isSolidMM(st.x, st.y) &&
-          world.hasSoilFootSupport(st.x, st.y, ant.angle, ant.facingLeft, clearance, s);
+          (world.hasSoilFootSupport(st.x, st.y, ant.angle, ant.facingLeft, clearance, s) ||
+            (ant.y > world.getSurfaceYMM(ant.x) + 1.5 &&
+              hasSolidObjectFootSupport(
+                { ...ant, x: st.x, y: st.y, z: st.z },
+                postSolidObjects,
+                clearance
+              )));
         if (stSoil) {
           const saved = {
             x: ant.x,
@@ -1893,7 +1900,7 @@ export class Colony {
     }
     const stillFloating = [];
     for (const ant of this.ants) {
-      if (ant.state === ANT_STATE.DEAD || (ant.surfacePlane || 0) !== 0) continue;
+      if (ant.state === ANT_STATE.DEAD || (ant.surfacePlane || 0) !== 0 || ant._approachingGlass) continue;
       const isQueen = ant.caste === CASTE.QUEEN;
       const s = isQueen ? 4.45 : 2.75;
       const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
@@ -1931,7 +1938,7 @@ export class Colony {
         ) {
           this._constrainBodyInOpenAir(ant, world, 0);
         }
-        if ((ant.surfacePlane || 0) === 0) {
+        if ((ant.surfacePlane || 0) === 0 && !ant._approachingGlass) {
           const isQueen = ant.caste === CASTE.QUEEN;
           const s = isQueen ? 4.45 : 2.75;
           const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
@@ -9134,7 +9141,42 @@ export class Colony {
         }
       }
       const stepUgZLim = Math.max(zLim, Math.min(4.4, Math.abs(curUgZ)));
-      const nextUgZ = clamp(curUgZ + clamp(tgtUgZ - curUgZ, -maxUgDz, maxUgDz), -stepUgZLim, stepUgZLim);
+      let nextUgZ = clamp(curUgZ + clamp(tgtUgZ - curUgZ, -maxUgDz, maxUgDz), -stepUgZLim, stepUgZLim);
+      if ((ant.surfacePlane || 0) === 0 && !isQueen && !world.isSolidMM(nx, ny) && Math.abs(nextUgZ) < 3.95) {
+        const curHasSoil = world.hasSoilFootSupport(ant.x, ant.y, ant.angle, ant.facingLeft, clearance, s);
+        const curHasObj = !curHasSoil && hasSolidObjectFootSupport(ant, solidObjects, clearance);
+        if (curHasSoil || curHasObj) {
+          const candSupported =
+            world.hasSoilFootSupport(nx, ny, ant.angle, ant.facingLeft, clearance, s) ||
+            hasSolidObjectFootSupport({ ...ant, x: nx, y: ny, z: nextUgZ }, solidObjects, clearance);
+          if (!candSupported) {
+            const descEmpty =
+              ant.carrying === CARRY.NONE &&
+              Math.sin(ant.angle) > 0.65 &&
+              (ant.targetY ?? ant.y) - ant.y > 4.0;
+            const isRefuse =
+              ant.carrying === CARRY.SOIL ||
+              ant.carrying === CARRY.CORPSE ||
+              ant.carrying === CARRY.CHAFF;
+            const glassZ =
+              Math.abs(curUgZ) >= 0.4
+                ? (curUgZ >= 0 ? 4.4 : -4.4)
+                : isRefuse
+                ? -4.4
+                : descEmpty
+                ? 4.4
+                : (curUgZ >= 0 ? 4.4 : -4.4);
+            const approachStep = Math.min(Math.max(maxSpeed * moveDt * 0.95, 0.35), 0.55);
+            const slideZ = clamp(curUgZ + clamp(glassZ - curUgZ, -approachStep, approachStep), -4.4, 4.4);
+            if (curHasSoil || hasSolidObjectFootSupport({ ...ant, z: slideZ }, solidObjects, clearance)) {
+              ant.targetZ = glassZ;
+              nx = ant.x;
+              ny = ant.y;
+              nextUgZ = slideZ;
+            }
+          }
+        }
+      }
 
       if (!world.isSolidMM(nx, ny)) {
         const clamped = clampStepAgainstObstacles(
@@ -10207,6 +10249,7 @@ export class Colony {
         if (frontNear > backNear) return 1;
         return curZ >= 0 ? -1 : 1;
       }
+      if (Math.abs(curZ) >= 1.2) return curZ >= 0 ? -1 : 1;
       if (
         ant.carrying !== CARRY.SOIL &&
         ant.carrying !== CARRY.CORPSE &&
@@ -10240,6 +10283,24 @@ export class Colony {
         ant.z = ant.targetZ;
         return;
       }
+      if (!isQueen && Math.abs(curZ) < 3.6 && ant.y > surfHere + 1.5) {
+        for (const dy of [0.25, 0.55, 0.90, 1.25, 1.65, 2.10, 2.60]) {
+          const ty = ant.y + dy;
+          if (world.isSolidMM(ant.x, ty) || !world.hasClearLine(ant.x, ant.y, ant.x, ty)) continue;
+          const hasSup =
+            world.hasSoilFootSupport(ant.x, ty, ant.angle, ant.facingLeft, clearance, s) ||
+            hasSolidObjectFootSupport({ ...ant, y: ty }, solidObjects, clearance);
+          if (
+            hasSup &&
+            hasAllSpheresClearOfSoil(ant, world, ant.x, ty, curZ) &&
+            !wouldAntOverlapAt(ant, ant.x, ty, curZ, solidObjects, this.ants, dishBox)
+          ) {
+            ant.y = ty;
+            ant._needsGlassZLock = false;
+            return;
+          }
+        }
+      }
       const isRefuse =
         ant.carrying === CARRY.SOIL ||
         ant.carrying === CARRY.CORPSE ||
@@ -10251,17 +10312,136 @@ export class Colony {
       const checkEndpointFlip = ant.y <= surfHere + 2.5 || (!isRefuse && !descendingEmpty);
       let nextPlane = pickPane(false);
       const prefZ = nextPlane === 1 ? -4.4 : 4.4;
+      const isUnderground = ant.y > surfHere + 1.5;
+      let nearbyAntCount = 0;
+      if (!isQueen && isUnderground && solidObjects && solidObjects.length > 0 && Math.abs(prefZ - curZ) > 0.95) {
+        for (const o of this.ants) {
+          if (o.id === ant.id || o.state === ANT_STATE.DEAD) continue;
+          if (Math.abs(o.x - ant.x) < 9.5 && Math.abs(o.y - ant.y) < 7.5) {
+            nearbyAntCount++;
+            if (nearbyAntCount >= 3) break;
+          }
+        }
+      }
+      if (nearbyAntCount >= 3) {
+        if (allowRevert && ant._stepStart) {
+          const st = ant._stepStart;
+          const stSup =
+            !world.isSolidMM(st.x, st.y) &&
+            (world.hasSoilFootSupport(st.x, st.y, ant.angle, ant.facingLeft, clearance, s) ||
+              hasSolidObjectFootSupport(
+                { ...ant, x: st.x, y: st.y, z: st.z },
+                solidObjects,
+                clearance
+              ));
+          if (stSup) {
+            const saved = { x: ant.x, y: ant.y, z: ant.z, sf: ant.surfacePlane, lock: ant._needsGlassZLock };
+            ant.x = st.x;
+            ant.y = st.y;
+            ant.z = st.z;
+            ant.surfacePlane = st.surfacePlane;
+            ant._needsGlassZLock = false;
+            let stClear = hasAllSpheresClearOfSoil(ant, world, st.x, st.y, st.z);
+            if (stClear && dishBox && antOverlapsWaterDish(ant, dishBox, 0.01)) stClear = false;
+            if (stClear && solidObjects) {
+              for (const obj of solidObjects) {
+                if (obj.ref?.carriedBy === ant.id) continue;
+                if (Math.abs(st.x - obj.x) > obj.rx + 6.8 || Math.abs(st.y - obj.y) > obj.ry + 6.5) continue;
+                if (antOverlapsObject(ant, obj, 0.01)) {
+                  stClear = false;
+                  break;
+                }
+              }
+            }
+            if (stClear) {
+              for (const other of this.ants) {
+                if (other.id === ant.id || other.state === ANT_STATE.DEAD) continue;
+                if (Math.abs(other.x - st.x) > 12.5 || Math.abs(other.y - st.y) > 10.5) continue;
+                if (antsOverlap(ant, other, 0.01)) {
+                  stClear = false;
+                  break;
+                }
+              }
+            }
+            if (stClear) {
+              ant.speed = 0;
+              return;
+            }
+            ant.x = saved.x;
+            ant.y = saved.y;
+            ant.z = saved.z;
+            ant.surfacePlane = saved.sf;
+            ant._needsGlassZLock = saved.lock;
+          }
+        }
+        const stepZ = clamp(curZ + clamp(prefZ - curZ, -0.50, 0.50), -4.4, 4.4);
+        if (
+          isZPathClear(ant, curZ, stepZ, world, this.ants, solidObjects, dishBox, {
+            includeEnd: true,
+            strictEnd: true,
+          })
+        ) {
+          ant.z = stepZ;
+        } else {
+          const dropY = ant.y + 0.35;
+          if (
+            !world.isSolidMM(ant.x, dropY) &&
+            world.hasClearLine(ant.x, ant.y, ant.x, dropY) &&
+            hasAllSpheresClearOfSoil(ant, world, ant.x, dropY, curZ) &&
+            !wouldAntOverlapAt(ant, ant.x, dropY, curZ, solidObjects, this.ants, dishBox)
+          ) {
+            ant.y = dropY;
+          }
+        }
+        ant.targetZ = prefZ;
+        ant._approachingGlass = true;
+        ant._needsGlassZLock = false;
+        return;
+      }
+      const isStartToTargetClear = (tx, ty, tz, tSf) => {
+        if (
+          !isZPathClear(ant, curZ, tz, world, this.ants, solidObjects, dishBox, {
+            fromX: ant.x,
+            fromY: ant.y,
+            testX: tx,
+            testY: ty,
+            includeEnd: true,
+            strictEnd: true,
+            testSf: tSf,
+          })
+        ) {
+          return false;
+        }
+        if (
+          ant._stepStart &&
+          Math.hypot(ant.x - ant._stepStart.x, ant.y - ant._stepStart.y, curZ - ant._stepStart.z) > 0.15
+        ) {
+          return isZPathClear(ant, ant._stepStart.z, tz, world, this.ants, solidObjects, dishBox, {
+            fromX: ant._stepStart.x,
+            fromY: ant._stepStart.y,
+            testX: tx,
+            testY: ty,
+            includeEnd: true,
+            strictEnd: true,
+            testSf: tSf,
+          });
+        }
+        return true;
+      };
       const prefFullClear =
         !checkEndpointFlip ||
-        isZPathClear(ant, curZ, prefZ, world, this.ants, solidObjects, dishBox, {
-          includeEnd: true,
-          testSf: nextPlane,
-        });
+        (isUnderground
+          ? isStartToTargetClear(ant.x, ant.y, prefZ, nextPlane)
+          : isZPathClear(ant, curZ, prefZ, world, this.ants, solidObjects, dishBox, {
+              includeEnd: true,
+              testSf: nextPlane,
+            }));
       if (!prefFullClear) {
         const oppPlane = -nextPlane;
         const oppZ = oppPlane === 1 ? -4.4 : 4.4;
         const oppFullClear =
           !isQueen &&
+          Math.abs(oppZ - curZ) <= 5.0 &&
           isZPathClear(ant, curZ, oppZ, world, this.ants, solidObjects, dishBox, {
             includeEnd: true,
             testSf: oppPlane,
@@ -10319,6 +10499,60 @@ export class Colony {
               ant._needsGlassZLock = saved.lock;
             }
           }
+          if (isUnderground) {
+            const landOffsets = [
+              [0.6, 0], [-0.6, 0], [0, -0.6], [0, 0.6],
+              [0.7, -0.7], [-0.7, -0.7], [0.7, 0.7], [-0.7, 0.7],
+              [1.2, 0], [-1.2, 0], [0, -1.2], [0, 1.2],
+              [1.2, -0.9], [-1.2, -0.9], [1.2, 0.9], [-1.2, 0.9],
+              [1.8, 0], [-1.8, 0], [0, -1.8], [0, 1.8],
+            ];
+            for (const [ox, oy] of landOffsets) {
+              const cx = clamp(ant.x + ox, WORLD.WALL_MARGIN_MM, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM);
+              const cy = clamp(ant.y + oy, 4, WORLD.HEIGHT_MM - 4);
+              if (world.isSolidMM(cx, cy) || !world.hasClearLine(ant.x, ant.y, cx, cy)) continue;
+              if (!hasAllSpheresClearOfSoil({ ...ant, surfacePlane: nextPlane }, world, cx, cy, prefZ)) continue;
+              if (isStartToTargetClear(cx, cy, prefZ, nextPlane)) {
+                ant.x = cx;
+                ant.y = cy;
+                ant.surfacePlane = nextPlane;
+                ant.surfaceHoldTimer = Math.max(ant.surfaceHoldTimer || 0, 0.45);
+                ant.targetZ = prefZ;
+                ant.z = prefZ;
+                return;
+              }
+            }
+          }
+          if (
+            isUnderground &&
+            solidObjects &&
+            solidObjects.length > 0 &&
+            Math.abs(prefZ - curZ) > 0.60
+          ) {
+            const stepZ = clamp(curZ + clamp(prefZ - curZ, -0.50, 0.50), -4.4, 4.4);
+            if (
+              isZPathClear(ant, curZ, stepZ, world, this.ants, solidObjects, dishBox, {
+                includeEnd: true,
+                strictEnd: true,
+              })
+            ) {
+              ant.z = stepZ;
+            } else if (!isQueen) {
+              const dropY = ant.y + 0.35;
+              if (
+                !world.isSolidMM(ant.x, dropY) &&
+                world.hasClearLine(ant.x, ant.y, ant.x, dropY) &&
+                hasAllSpheresClearOfSoil(ant, world, ant.x, dropY, curZ) &&
+                !wouldAntOverlapAt(ant, ant.x, dropY, curZ, solidObjects, this.ants, dishBox)
+              ) {
+                ant.y = dropY;
+              }
+            }
+            ant.targetZ = prefZ;
+            ant._approachingGlass = true;
+            ant._needsGlassZLock = false;
+            return;
+          }
           const prefClear = isZPathClear(ant, curZ, prefZ, world, this.ants, solidObjects, dishBox, {
             includeEnd: false,
             ignoreDestPlane: nextPlane,
@@ -10326,6 +10560,7 @@ export class Colony {
           if (!prefClear) {
             const oppClear =
               !isQueen &&
+              Math.abs(oppZ - curZ) <= 5.0 &&
               isZPathClear(ant, curZ, oppZ, world, this.ants, solidObjects, dishBox, {
                 includeEnd: false,
                 ignoreDestPlane: oppPlane,
@@ -10437,10 +10672,21 @@ export class Colony {
         const oldSf = ant.surfacePlane;
         const zLimDetach = isQueen ? QUEEN_Z_LIMIT : 4.35;
         const detachStep = Math.min(isQueen ? 0.55 : 0.28, Math.max(0.12, (ant.speed || 3.5) * moveDt * 0.65));
-        ant.surfaceHoldTimer = 0;
-        ant.surfacePlane = 0;
-        ant.targetZ = isQueen ? QUEEN_FORWARD_Z : clamp(curZ * 0.65, -3.0, 3.0);
-        ant.z = clamp(curZ + oldSf * detachStep, -zLimDetach, zLimDetach);
+        const candZ = clamp(curZ + oldSf * detachStep, -zLimDetach, zLimDetach);
+        if (
+          !isQueen &&
+          !hasSoilSupport &&
+          ant.y > surfHere + 1.5 &&
+          wouldAntOverlapAt({ ...ant, surfacePlane: 0 }, ant.x, ant.y, candZ, solidObjects, this.ants, dishBox)
+        ) {
+          ant.z = ant.surfacePlane === 1 ? -4.4 : 4.4;
+          ant.targetZ = ant.z;
+        } else {
+          ant.surfaceHoldTimer = 0;
+          ant.surfacePlane = 0;
+          ant.targetZ = isQueen ? QUEEN_FORWARD_Z : clamp(curZ * 0.65, -3.0, 3.0);
+          ant.z = candZ;
+        }
       } else {
         ant.z = ant.surfacePlane === 1 ? -4.4 : 4.4;
         ant.targetZ = ant.z;

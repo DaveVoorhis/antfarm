@@ -2723,24 +2723,37 @@ function updateObjectBoundsFromRef(obj) {
  * Rejects any move that phase-shifts through another ant, the water dish, or non-climbable solid objects.
  */
 export function isZPathClear(ant, fromZ, toZ, world, ants, solidObjects, dishBox = null, opts = {}) {
-  const testX = opts.testX ?? ant.x;
-  const testY = opts.testY ?? ant.y;
+  const {
+    testX = ant.x,
+    testY = ant.y,
+    fromX = testX,
+    fromY = testY,
+    testSf: rawTestSf,
+    includeEnd: rawIncludeEnd,
+    ignoreAntId = null,
+    ignoreDestPlane: rawIgnoreDestPlane,
+    margin = 0.01,
+    strictEnd = false,
+  } = opts;
   const curSf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
-  const testSf = opts.testSf !== undefined ? (opts.testSf === 1 || opts.testSf === -1 ? opts.testSf : 0) : curSf;
-  const includeEnd = opts.includeEnd !== false;
-  const ignoreAntId = opts.ignoreAntId ?? null;
-  const ignoreDestPlane = opts.ignoreDestPlane ?? (!includeEnd && testSf !== 0 ? testSf : 0);
+  const testSf = rawTestSf !== undefined ? (rawTestSf === 1 || rawTestSf === -1 ? rawTestSf : 0) : curSf;
+  const includeEnd = rawIncludeEnd !== false;
+  const ignoreDestPlane = rawIgnoreDestPlane ?? (!includeEnd && testSf !== 0 ? testSf : 0);
   const destSign = ignoreDestPlane === 1 ? -1 : 1;
-  const margin = opts.margin ?? 0.01;
 
-  const span = Math.abs(toZ - fromZ);
+  const span = Math.hypot(testX - fromX, testY - fromY, toZ - fromZ);
   if (span < 1e-6 && (!includeEnd || testSf === curSf)) return true;
   const n = span < 1e-6 ? 1 : Math.min(24, Math.max(2, Math.ceil(span / 0.40)));
   const endK = includeEnd ? n : n - 1;
   if (endK < 1) return true;
 
+  const midX = 0.5 * (fromX + testX);
+  const midY = 0.5 * (fromY + testY);
+  const padX = 0.5 * Math.abs(testX - fromX);
+  const padY = 0.5 * Math.abs(testY - fromY);
+
   const probeAnt = { ...ant, surfacePlane: curSf };
-  const baseSpheres = getAntBodySpheres(probeAnt, { x: testX, y: testY, z: fromZ });
+  const baseSpheres = getAntBodySpheres(probeAnt, { x: fromX, y: fromY, z: fromZ });
   let baseDishPen = 0;
   if (dishBox) {
     for (const sp of baseSpheres) {
@@ -2754,7 +2767,7 @@ export function isZPathClear(ant, fromZ, toZ, world, ants, solidObjects, dishBox
     for (const obj of solidObjects) {
       if (obj.climbable) continue;
       if (obj.ref?.carriedBy === ant.id) continue;
-      if (Math.abs(testX - obj.x) > obj.rx + 6.8 || Math.abs(testY - obj.y) > obj.ry + 6.5) continue;
+      if (Math.abs(midX - obj.x) > obj.rx + 6.8 + padX || Math.abs(midY - obj.y) > obj.ry + 6.5 + padY) continue;
       nearObjs.push(obj);
       let maxP = 0;
       for (const sp of baseSpheres) {
@@ -2776,7 +2789,7 @@ export function isZPathClear(ant, fromZ, toZ, world, ants, solidObjects, dishBox
       ) {
         continue;
       }
-      if (Math.abs(other.x - testX) > 11.5 || Math.abs(other.y - testY) > 9.5) continue;
+      if (Math.abs(other.x - midX) > 11.5 + padX || Math.abs(other.y - midY) > 9.5 + padY) continue;
       const oSpheres = getAntBodySpheres(other);
       nearAnts.push({ id: other.id, spheres: oSpheres });
       let maxP = 0;
@@ -2792,29 +2805,43 @@ export function isZPathClear(ant, fromZ, toZ, world, ants, solidObjects, dishBox
 
   for (let k = 1; k <= endK; k++) {
     const t = k / n;
+    const xk = fromX + (testX - fromX) * t;
+    const yk = fromY + (testY - fromY) * t;
     const zk = fromZ + (toZ - fromZ) * t;
     if (ignoreDestPlane !== 0 && zk * destSign > 3.55) continue;
     probeAnt.surfacePlane = testSf !== curSf ? (k < n ? curSf : testSf) : curSf;
-    const spheres = getAntBodySpheres(probeAnt, { x: testX, y: testY, z: zk });
+    const spheres = getAntBodySpheres(probeAnt, { x: xk, y: yk, z: zk });
+    const isFinalStrict = strictEnd && includeEnd && k === n;
     if (dishBox) {
       for (const sp of spheres) {
-        const h = sphereBoxOverlap(sp, dishBox, baseDishPen > 0 ? 0 : margin);
-        if (h && (baseDishPen === 0 || h.pen > baseDishPen + 0.02)) return false;
+        const h = sphereBoxOverlap(sp, dishBox, isFinalStrict || baseDishPen === 0 ? margin : 0);
+        if (h && (isFinalStrict || baseDishPen === 0 || h.pen > baseDishPen + 0.02)) return false;
       }
     }
     for (const obj of nearObjs) {
       const bp = baseObjPen.get(obj) || 0;
       for (const sp of spheres) {
-        const h = sphereEllipsoidOverlap(sp, obj, bp > 0 ? 0 : margin);
-        if (h && (bp === 0 || h.pen > bp + 0.02)) return false;
+        const h = sphereEllipsoidOverlap(sp, obj, isFinalStrict || bp === 0 ? margin : 0);
+        if (h && (isFinalStrict || bp === 0 || h.pen > bp + 0.02)) return false;
       }
     }
     for (const other of nearAnts) {
       const bp = baseAntPen.get(other.id) || 0;
-      for (const sp of spheres) {
+      for (let si = 0; si < spheres.length; si++) {
+        const sp = spheres[si];
+        const bsp = baseSpheres[si];
         for (const osp of other.spheres) {
-          const h = sphereSphereOverlap(sp, osp, bp > 0 ? 0 : margin);
-          if (h && (bp === 0 || h.pen > bp + 0.02)) return false;
+          const h = sphereSphereOverlap(sp, osp, isFinalStrict || bp === 0 ? margin : 0);
+          if (h && (isFinalStrict || bp === 0 || h.pen > bp + 0.02)) return false;
+          if (
+            strictEnd &&
+            bp > 0 &&
+            Math.abs(bsp.z - osp.z) > 0.08 &&
+            (bsp.z - osp.z) * (sp.z - osp.z) <= 0 &&
+            Math.hypot(sp.x - osp.x, sp.y - osp.y) < sp.r + osp.r + 0.02
+          ) {
+            return false;
+          }
         }
       }
     }
@@ -2870,9 +2897,11 @@ function findClearZSlotForAnt(
   }
 
   if (!locked && !allowTeleportRepair) {
+    const onSurfSelf = world ? isAntOnSurface(ant, world) : false;
     const { minZ, maxZ } = getAntZBounds(ant, lockSurfacePlaneZ, false);
-    const maxSpan = Math.max(maxZ - savedZ.z, savedZ.z - minZ);
-    const checkPos = (nx, ny, z, baseDishPen, baseObjPen, baseAntPen, checkPath) => {
+    const rawMaxSpan = Math.max(maxZ - savedZ.z, savedZ.z - minZ);
+    const maxSpan = !onSurfSelf && !isQueen ? Math.min(rawMaxSpan, 2.2) : rawMaxSpan;
+    const checkPos = (nx, ny, z, baseDishPen, baseObjPen, baseAntPen, checkPath, baseSpheres = null) => {
       const dz = z - savedZ.z;
       ant.x = nx;
       ant.y = ny;
@@ -2898,7 +2927,7 @@ function findClearZSlotForAnt(
       }
       for (const obj of nearObjs) {
         if (Math.abs(nx - obj.x) > obj.rx + 6.8 || Math.abs(ny - obj.y) > obj.ry + 6.5) continue;
-        const isSolid = !obj.climbable;
+        const isSolid = !obj.climbable || (!onSurfSelf && !isQueen);
         const bp = isSolid ? baseObjPen.get(obj) || 0 : 0;
         for (const sp of testSpheres) {
           if (checkPath && isSolid) {
@@ -2917,9 +2946,23 @@ function findClearZSlotForAnt(
           checkPath &&
           Math.abs(savedZ.z - other.z) > 0.15 &&
           (savedZ.z - other.z) * (z - other.z) <= 0;
-        for (const sp of testSpheres) {
-          for (const osp of other.spheres) {
-            if (crossesOtherZ && Math.hypot(sp.x - osp.x, sp.y - osp.y) < sp.r + osp.r + 0.02) {
+        for (let si = 0; si < testSpheres.length; si++) {
+          const sp = testSpheres[si];
+          const bsp = baseSpheres ? baseSpheres[si] : null;
+          for (let oi = 0; oi < other.spheres.length; oi++) {
+            const osp = other.spheres[oi];
+            const xyOverlap = Math.hypot(sp.x - osp.x, sp.y - osp.y) < sp.r + osp.r + 0.02;
+            const isProtrudingLimb =
+              !onSurfSelf &&
+              (Math.abs(osp.z - other.z) > 0.45 ||
+                (bsp !== null && Math.abs(bsp.z - savedZ.z) > 0.45));
+            const crossesSpZ =
+              checkPath &&
+              isProtrudingLimb &&
+              bsp &&
+              Math.abs(bsp.z - osp.z) > 0.08 &&
+              (bsp.z - osp.z) * (sp.z - osp.z) <= 0;
+            if ((crossesOtherZ || crossesSpZ) && xyOverlap) {
               return 'blocked';
             }
             if (checkPath) {
@@ -2976,7 +3019,7 @@ function findClearZSlotForAnt(
       }
       const baseObjPen = new Map();
       for (const obj of nearObjs) {
-        if (obj.climbable) continue;
+        if (obj.climbable && (onSurfSelf || isQueen)) continue;
         if (Math.abs(nx - obj.x) > obj.rx + 6.8 || Math.abs(ny - obj.y) > obj.ry + 6.5) continue;
         let maxP = 0;
         for (const sp of baseSpheres) {
@@ -2997,7 +3040,7 @@ function findClearZSlotForAnt(
         if (maxP > 0) baseAntPen.set(other.id, maxP);
       }
 
-      if (dx !== 0 && checkPos(nx, ny, savedZ.z, baseDishPen, baseObjPen, baseAntPen, false) === 'accept') {
+      if (dx !== 0 && checkPos(nx, ny, savedZ.z, baseDishPen, baseObjPen, baseAntPen, false, baseSpheres) === 'accept') {
         return true;
       }
 
@@ -3006,13 +3049,13 @@ function findClearZSlotForAnt(
       for (let off = 0.22; off <= maxSpan + 0.22 && (!blockedPos || !blockedNeg); off += 0.22) {
         if (!blockedPos) {
           const zp = Math.min(maxZ, savedZ.z + off);
-          const r = checkPos(nx, ny, zp, baseDishPen, baseObjPen, baseAntPen, true);
+          const r = checkPos(nx, ny, zp, baseDishPen, baseObjPen, baseAntPen, true, baseSpheres);
           if (r === 'accept') return true;
           if (r === 'blocked' || zp >= maxZ - 1e-4) blockedPos = true;
         }
         if (!blockedNeg) {
           const zn = Math.max(minZ, savedZ.z - off);
-          const r = checkPos(nx, ny, zn, baseDishPen, baseObjPen, baseAntPen, true);
+          const r = checkPos(nx, ny, zn, baseDishPen, baseObjPen, baseAntPen, true, baseSpheres);
           if (r === 'accept') return true;
           if (r === 'blocked' || zn <= minZ + 1e-4) blockedNeg = true;
         }
@@ -3328,7 +3371,53 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
     }
   }
 
-  const startZByIdx = ants.map((a) => a.z ?? 0);
+  const startZByIdx = ants.map((a) =>
+    world &&
+    !isAntOnSurface(a, world) &&
+    (a.surfacePlane || 0) === 0 &&
+    a._stepStart &&
+    (a._stepStart.surfacePlane || 0) === 0
+      ? (a._stepStart.z ?? a.z ?? 0)
+      : (a.z ?? 0)
+  );
+  const safeShiftAntZ = (selfIdx, otherIdx, ant, wantDz, getSpheresFn) => {
+    if (allowTeleportRepair || Math.abs(wantDz) < 0.04 || (world && isAntOnSurface(ant, world))) {
+      return shiftAntZ(ant, wantDz, lockSurfacePlaneZ, false);
+    }
+    const curSpheres = getSpheresFn(selfIdx);
+    const crossesThirdAnt = (dz) => {
+      if (Math.abs(dz) < 0.04) return false;
+      for (let k = 0; k < ants.length; k++) {
+        if (k === selfIdx || k === otherIdx) continue;
+        const o = ants[k];
+        if (Math.abs(o.x - ant.x) > 12.5 || Math.abs(o.y - ant.y) > 10.5) continue;
+        const oCur = getSpheresFn(k);
+        for (let si = 0; si < curSpheres.length; si++) {
+          const sp = curSpheres[si];
+          for (let oi = 0; oi < oCur.length; oi++) {
+            const osp = oCur[oi];
+            if (Math.abs(osp.z - (o.z ?? 0)) <= 0.45) continue;
+            const dx = sp.x - osp.x;
+            const dy = sp.y - osp.y;
+            const rSum = sp.r + osp.r + 0.02;
+            if (dx * dx + dy * dy >= rSum * rSum) continue;
+            const curPairDz = sp.z - osp.z;
+            const nextPairDz = curPairDz + dz;
+            if (Math.abs(curPairDz) > 0.08 && curPairDz * nextPairDz <= 0) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+    if (!crossesThirdAnt(wantDz)) return shiftAntZ(ant, wantDz, lockSurfacePlaneZ, false);
+    const halfDz = wantDz * 0.5;
+    if (!crossesThirdAnt(halfDz)) return shiftAntZ(ant, halfDz, lockSurfacePlaneZ, false);
+    const quarterDz = wantDz * 0.25;
+    if (!crossesThirdAnt(quarterDz)) return shiftAntZ(ant, quarterDz, lockSurfacePlaneZ, false);
+    return 0;
+  };
 
   for (let iter = 0; iter < iterations; iter++) {
     let anyOverlap = false;
@@ -3582,14 +3671,39 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
               if (!antOverlapsObject(ant, obj, 0)) resolved = true;
             } else if (zChoices.length > 0 && Math.abs(zChoices[0]) <= 2.4) {
               const dz = zChoices[0];
-              const saved = saveAntZState(ant);
-              if (
-                Math.abs(shiftAntZ(ant, dz, lockSurfacePlaneZ, false)) >= Math.abs(dz) - 0.02 &&
-                !antOverlapsObject(ant, obj, 0)
-              ) {
-                resolved = true;
-              } else if (antOverlapsObject(ant, obj, 0)) {
-                restoreAntZState(ant, saved);
+              const zPathBlocked =
+                !allowTeleportRepair &&
+                !onSurf &&
+                iter < 6 &&
+                Math.abs(dz) > 0.55 &&
+                !isZPathClear(ant, antZ, antZ + dz, world, ants, null, dishBox, { includeEnd: true });
+              if (zPathBlocked) {
+                const xOrderTry = [xPosDelta, xNegDelta].sort((a, b) => Math.abs(a) - Math.abs(b));
+                for (const dx of xOrderTry) {
+                  if (Math.abs(dx) <= 1.2 && moveAntXYIfClear(ant, world, dx, 0)) {
+                    movedXY.add(ant);
+                    if (!antOverlapsObject(ant, obj, 0)) {
+                      resolved = true;
+                      break;
+                    }
+                  }
+                }
+                if (!resolved && canLift && Math.abs(yUpDelta) <= 1.25) {
+                  ant.y = clamp(ant.y + yUpDelta, 2, WORLD.HEIGHT_MM - 4);
+                  movedXY.add(ant);
+                  if (!antOverlapsObject(ant, obj, 0)) resolved = true;
+                }
+              }
+              if (!resolved && (!zPathBlocked || iter >= 4)) {
+                const saved = saveAntZState(ant);
+                if (
+                  Math.abs(shiftAntZ(ant, dz, lockSurfacePlaneZ, false)) >= Math.abs(dz) - 0.02 &&
+                  !antOverlapsObject(ant, obj, 0)
+                ) {
+                  resolved = true;
+                } else if (antOverlapsObject(ant, obj, 0)) {
+                  restoreAntZState(ant, saved);
+                }
               }
             }
             if (!resolved && canLift) {
@@ -3738,11 +3852,33 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           if (lockedA && !lockedB) {
             zSign = a.surfacePlane === 1 ? -1 : 1;
             const wrongSide = Math.abs(deepest.dz) > 0.04 && Math.sign(deepest.dz) !== zSign;
-            moveNeed = wrongSide ? Math.min(oppNeedFull, 0.85) : baseNeed;
+            if (
+              !allowTeleportRepair &&
+              !bothSurface &&
+              iter < 14 &&
+              Math.abs(deepest.dz) < 0.35 &&
+              deepest.pen < 0.35 &&
+              baseNeed > deepest.pen * 2.5
+            ) {
+              moveNeed = 0;
+            } else {
+              moveNeed = wrongSide ? Math.min(oppNeedFull, 0.85) : baseNeed;
+            }
           } else if (lockedB && !lockedA) {
             zSign = b.surfacePlane === 1 ? 1 : -1;
             const wrongSide = Math.abs(deepest.dz) > 0.04 && Math.sign(deepest.dz) !== zSign;
-            moveNeed = wrongSide ? Math.min(oppNeedFull, 0.85) : baseNeed;
+            if (
+              !allowTeleportRepair &&
+              !bothSurface &&
+              iter < 14 &&
+              Math.abs(deepest.dz) < 0.35 &&
+              deepest.pen < 0.35 &&
+              baseNeed > deepest.pen * 2.5
+            ) {
+              moveNeed = 0;
+            } else {
+              moveNeed = wrongSide ? Math.min(oppNeedFull, 0.85) : baseNeed;
+            }
           } else if (!allowTeleportRepair && Math.abs(startDz) > 0.25 && startDz * curCenterDz <= 0) {
             // Earlier iteration already pushed centers across each other; stop Z push here so XY separates instead of tunneling
             zSign = Math.sign(startDz);
@@ -3793,12 +3929,12 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             const zCap = allowTeleportRepair ? Infinity : iter >= 54 ? 0.10 : iter >= 36 ? 0.25 : iter >= 16 ? 0.80 : 0.55;
             const wantA = clamp(zSign * moveNeed * zOmega * waZ, -zCap, zCap);
             const wantB = clamp(-zSign * moveNeed * zOmega * wbZ, -zCap, zCap);
-            const mA = shiftAntZ(a, wantA, lockSurfacePlaneZ, false);
-            const mB = shiftAntZ(b, wantB, lockSurfacePlaneZ, false);
+            const mA = safeShiftAntZ(i, j, a, wantA, getSpheres);
+            const mB = safeShiftAntZ(j, i, b, wantB, getSpheres);
             const remA = wantA - mA;
             const remB = wantB - mB;
-            if (Math.abs(remA) > 1e-4 && wbZ > 0) shiftAntZ(b, clamp(-remA, -zCap, zCap), lockSurfacePlaneZ, false);
-            if (Math.abs(remB) > 1e-4 && waZ > 0) shiftAntZ(a, clamp(-remB, -zCap, zCap), lockSurfacePlaneZ, false);
+            if (Math.abs(remA) > 1e-4 && wbZ > 0) safeShiftAntZ(j, i, b, clamp(-remA, -zCap, zCap), getSpheres);
+            if (Math.abs(remB) > 1e-4 && waZ > 0) safeShiftAntZ(i, j, a, clamp(-remB, -zCap, zCap), getSpheres);
             spheresByIdx[i] = null;
             spheresByIdx[j] = null;
           }
@@ -4098,7 +4234,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           (ant.turnProgress ?? -1) < 0 &&
           zMoved > 0.8 &&
           Math.abs(ant.nz || 0) > 0.15 &&
-          Math.abs(curZ) < 3.0;
+          Math.abs(curZ) < 3.25;
         if (movedDist > 2.2 || pushedOutOfFillet) {
           if (syncAntFrameOnManifold(ant, world)) {
             spheresByIdx[idx] = null;

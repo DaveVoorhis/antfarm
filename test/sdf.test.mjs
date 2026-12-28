@@ -20,6 +20,7 @@ import {
 } from '../src/sim/frame3d.mjs';
 import {
   getAntBodySpheres,
+  sphereSphereOverlap,
   antsOverlap,
   resolvePhysicalCollisions,
   syncAntFrameOnManifold,
@@ -915,4 +916,315 @@ test('Crowded multi-chamber colony maintains 0 overlaps and 1:1 quaternion rende
     }
   }
   assert.ok(maxErr < 0.02, `max render/sim err too large: ${maxErr}`);
+});
+
+test('Crowded food-pile chamber maintains 0 Z-tunneling and 0 cross-cavity teleports', () => {
+  const { rng, world } = makeFlatWorld(6161);
+  const colony = new Colony();
+  colony.initStarterColony(world, rng, 1_700_000_000_000);
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 46, 4.2, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 46, 13.5, 6.2, false);
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'mid', x: entX, y: entY + 22, parentId: 'surface_entry' },
+    { id: 'royal', x: royal.x, y: royal.y, parentId: 'mid' },
+  ];
+  colony.digTips = [];
+
+  const qFloor = world.getChamberFloorYMM(royal, royal.x);
+  // Pack 25 stacked seeds & protein across the royal chamber floor in 3 layers
+  for (let i = 0; i < 25; i++) {
+    const layer = Math.floor(i / 9);
+    const col = i % 9;
+    const fx = royal.x - 8 + col * 2.0 + (layer % 2) * 0.4;
+    const fy = world.getChamberFloorYMM(royal, fx) - 0.55 - layer * 1.15;
+    const fz = ((i * 5) % 9 - 4) * 0.65;
+    const isProt = i % 3 === 0;
+    colony.food.push({
+      id: colony._nextFoodId++,
+      type: isProt ? FOOD_TYPE.PROTEIN : FOOD_TYPE.SEEDS,
+      x: fx,
+      y: fy,
+      z: fz,
+      mass: 1,
+      maxMass: 1,
+      carbs: isProt ? 0.2 : 1.0,
+      protein: isProt ? 1.0 : 0.3,
+      water: 0.2,
+      ageSec: 0,
+      spoilSec: 10 * 86400,
+      evapSec: null,
+      spoiled: false,
+      stored: true,
+      onMidden: false,
+      portable: true,
+      carriedBy: null,
+    });
+  }
+
+  const queen = colony.getQueen();
+  queen.x = royal.x;
+  queen.y = qFloor - 3.6;
+  queen.z = 1.2;
+  queen.surfacePlane = 0;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 40;
+  delete queen._frameSync;
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  workers.forEach((w, idx) => {
+    delete w._frameSync;
+    if (idx < 6) {
+      // Workers walking atop the food pile at mid-depth z in [-2.5, +2.5]
+      w.x = royal.x - 5 + idx * 2.0;
+      w.y = qFloor - 4.4;
+      w.z = [-2.4, -1.6, -0.5, 0.8, 1.7, 2.5][idx];
+      w.surfacePlane = 0;
+      w.angle = idx % 2 === 0 ? -Math.PI : 0;
+      w.facingLeft = idx % 2 === 0;
+      w.state = ANT_STATE.FORAGE;
+      colony._setDestination(w, entX + (idx % 2 === 0 ? -12 : 12), entY - 0.8, world);
+    } else if (idx < 10) {
+      // Workers occupying both glass panes at z = +/-4.40
+      w.x = royal.x - 3 + (idx - 6) * 2.2;
+      w.y = qFloor - 4.8;
+      w.z = idx % 2 === 0 ? -4.4 : 4.4;
+      w.surfacePlane = idx % 2 === 0 ? 1 : -1;
+      w.surfaceHoldTimer = 0.45;
+      w.angle = -Math.PI * 0.5;
+      w.facingLeft = false;
+      w.state = ANT_STATE.FORAGE;
+      colony._setDestination(w, entX, entY - 0.8, world);
+    } else {
+      w.x = royal.x - 8 + (idx - 10) * 3.8;
+      w.y = world.getChamberFloorYMM(royal, w.x) - 0.8;
+      w.z = idx % 2 === 0 ? -2.8 : 2.8;
+      w.surfacePlane = 0;
+      w.state = ANT_STATE.REST;
+    }
+    w.headAngle = w.angle;
+    w.gasterAngle = w.angle;
+    w.stateTimer = 40;
+    w.turnProgress = -1;
+  });
+
+  colony.sanitizeLoadedState(world);
+  let prev = new Map(colony.ants.filter((a) => a.state !== ANT_STATE.DEAD).map((a) => [a.id, { ...a }]));
+  let simOverlaps = 0;
+  let zTunnels = 0;
+  let floatingOffGlass = 0;
+  let maxAbsDz = 0;
+
+  for (let t = 0; t < 160; t++) {
+    colony.step(world, 0.05, rng, env, 1_700_000_000_000 + t * 50);
+    const live = colony.ants.filter((a) => a.state !== ANT_STATE.DEAD);
+    for (let i = 0; i < live.length; i++) {
+      const a = live[i];
+      if ((a.surfacePlane === 1 || a.surfacePlane === -1) && Math.abs(Math.abs(a.z ?? 0) - 4.4) > 0.05) {
+        floatingOffGlass++;
+      }
+      const pa = prev.get(a.id);
+      if (pa) {
+        const dz = Math.abs((a.z ?? 0) - (pa.z ?? 0));
+        if (dz > maxAbsDz) maxAbsDz = dz;
+      }
+      for (let j = i + 1; j < live.length; j++) {
+        const b = live[j];
+        if (Math.abs(a.x - b.x) > 12 || Math.abs(a.y - b.y) > 10) continue;
+        if (antsOverlap(a, b, 0)) simOverlaps++;
+        const pb = prev.get(b.id);
+        if (pa && pb && (Math.abs((a.z ?? 0) - (pa.z ?? 0)) > 0.6 || Math.abs((b.z ?? 0) - (pb.z ?? 0)) > 0.6)) {
+          for (let k = 1; k < 8; k++) {
+            const u = k / 8;
+            const sA = getAntBodySpheres(pa, { x: pa.x + (a.x - pa.x) * u, y: pa.y + (a.y - pa.y) * u, z: (pa.z ?? 0) + ((a.z ?? 0) - (pa.z ?? 0)) * u });
+            const sB = getAntBodySpheres(pb, { x: pb.x + (b.x - pb.x) * u, y: pb.y + (b.y - pb.y) * u, z: (pb.z ?? 0) + ((b.z ?? 0) - (pb.z ?? 0)) * u });
+            let hit = false;
+            for (const sa of sA) {
+              for (const sb of sB) {
+                const h = sphereSphereOverlap(sa, sb, 0);
+                if (h && h.pen > 0.15) {
+                  hit = true;
+                  break;
+                }
+              }
+              if (hit) break;
+            }
+            if (
+              hit &&
+              (((pa.z ?? 0) - (pb.z ?? 0)) * ((a.z ?? 0) - (b.z ?? 0)) <= 0 ||
+                Math.abs((a.z ?? 0) - (pa.z ?? 0)) > 1.2 ||
+                Math.abs((b.z ?? 0) - (pb.z ?? 0)) > 1.2)
+            ) {
+              zTunnels++;
+              break;
+            }
+          }
+        }
+      }
+    }
+    prev = new Map(live.map((a) => [a.id, { ...a }]));
+  }
+
+  assert.equal(simOverlaps, 0, `expected 0 sim overlaps, got ${simOverlaps}`);
+  assert.equal(zTunnels, 0, `expected 0 swept Z-tunneling events, got ${zTunnels}`);
+  assert.equal(floatingOffGlass, 0, `expected 0 floatingOffGlass ticks, got ${floatingOffGlass}`);
+  assert.ok(maxAbsDz <= 5.0, `expected zero cross-cavity teleports (maxAbsDz <= 5.0), got ${maxAbsDz.toFixed(2)}`);
+});
+
+test('Solver sphere-level Z-crossing guard prevents pushing worker through protruding turning queen head', () => {
+  const { rng, world } = makeFlatWorld(6262);
+  const colony = new Colony();
+  colony.initStarterColony(world, rng, 1_700_000_000_000);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 46, 4.2, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 46, 13.5, 6.2, false);
+  world.recomputeSurfaceProfile();
+
+  const cx = royal.x;
+  const cy = royal.y - 1.0;
+
+  const queen = {
+    id: 1,
+    caste: CASTE.QUEEN,
+    state: ANT_STATE.REST,
+    x: cx - 2.35,
+    y: cy + 2.6,
+    z: 1.09,
+    angle: -0.20,
+    headAngle: -0.20,
+    gasterAngle: -0.20,
+    facingLeft: false,
+    surfacePlane: 0,
+    speed: 0,
+    carrying: CARRY.NONE,
+    carryingId: null,
+    cropCarbs: 0.5,
+    cropProtein: 0.5,
+    turnProgress: 0.36,
+    turnFromAngle: -0.20,
+    turnToAngle: Math.PI - 0.20,
+    turnDir: -1,
+    turnFromFacingLeft: false,
+    turnStartZ: 1.09,
+    turnEndZ: 1.09,
+    turnRadius: 2.2,
+  };
+  ensureAntFrame(queen);
+  const qHeadBefore = getAntBodySpheres(queen).find((p) => p.part === 'head');
+  assert.ok(qHeadBefore.z > 2.5, `expected queen turning head to protrude forward in Z, got ${qHeadBefore.z.toFixed(2)}`);
+
+  const midWorker = {
+    id: 15,
+    caste: CASTE.WORKER,
+    state: ANT_STATE.FORAGE,
+    x: cx,
+    y: cy,
+    z: 4.35,
+    angle: -1.79,
+    headAngle: -1.79,
+    gasterAngle: -1.79,
+    facingLeft: false,
+    surfacePlane: 0,
+    speed: 0,
+    carrying: CARRY.NONE,
+    carryingId: null,
+    cropCarbs: 0.5,
+    cropProtein: 0.5,
+    turnProgress: -1,
+    nx: -0.21,
+    ny: 0.05,
+    nz: -0.98,
+    fx: -0.22,
+    fy: -0.98,
+    fz: 0,
+    headPitch: 0,
+    gasterPitch: 0,
+    headYaw: 0,
+    gasterYaw: 0,
+    _needsGlassZLock: false,
+  };
+  // Stamp synced frame directly matching the corner-fillet pose
+  midWorker._frameSync = {
+    x: midWorker.x,
+    y: midWorker.y,
+    z: midWorker.z,
+    angle: midWorker.angle,
+    facingLeft: midWorker.facingLeft,
+    surfacePlane: midWorker.surfacePlane,
+    turnProgress: midWorker.turnProgress,
+    headAngle: midWorker.headAngle,
+    gasterAngle: midWorker.gasterAngle,
+  };
+  const midGasterBefore = getAntBodySpheres(midWorker).find((p) => p.part === 'gaster');
+  assert.ok(midGasterBefore.z > qHeadBefore.z, 'expected mid worker gaster in front of queen turning head');
+
+  const glassWorker = {
+    id: 6,
+    caste: CASTE.WORKER,
+    state: ANT_STATE.FORAGE,
+    x: cx + 2.68,
+    y: cy + 0.57,
+    z: 4.40,
+    angle: -3.14,
+    headAngle: -3.14,
+    gasterAngle: -3.14,
+    facingLeft: true,
+    surfacePlane: -1,
+    speed: 0,
+    carrying: CARRY.NONE,
+    carryingId: null,
+    cropCarbs: 0.5,
+    cropProtein: 0.5,
+    turnProgress: -1,
+    _needsGlassZLock: true,
+  };
+  ensureAntFrame(glassWorker);
+
+  assert.equal(antsOverlap(queen, midWorker, 0), false, 'precondition: queen and midWorker must start clear');
+  assert.equal(antsOverlap(midWorker, glassWorker, 0), true, 'precondition: glassWorker must graze midWorker at start');
+
+  const beforeQ = { ...queen };
+  const beforeM = { ...midWorker };
+  colony.ants = [queen, midWorker, glassWorker];
+  resolvePhysicalCollisions(colony, world, 0.05, {
+    iterations: 80,
+    lockSurfacePlaneZ: true,
+    allowTeleportRepair: false,
+  });
+
+  assert.equal(antsOverlap(queen, midWorker, 0), false, 'queen and midWorker must not overlap');
+  assert.equal(antsOverlap(midWorker, glassWorker, 0), false, 'midWorker and glassWorker must not overlap');
+  let maxSweptPen = 0;
+  for (let k = 1; k < 8; k++) {
+    const u = k / 8;
+    const sQ = getAntBodySpheres(beforeQ, {
+      x: beforeQ.x + (queen.x - beforeQ.x) * u,
+      y: beforeQ.y + (queen.y - beforeQ.y) * u,
+      z: beforeQ.z + (queen.z - beforeQ.z) * u,
+    });
+    const sM = getAntBodySpheres(beforeM, {
+      x: beforeM.x + (midWorker.x - beforeM.x) * u,
+      y: beforeM.y + (midWorker.y - beforeM.y) * u,
+      z: beforeM.z + (midWorker.z - beforeM.z) * u,
+    });
+    for (const sq of sQ) {
+      for (const sm of sM) {
+        const h = sphereSphereOverlap(sq, sm, 0);
+        if (h && h.pen > maxSweptPen) maxSweptPen = h.pen;
+      }
+    }
+  }
+  assert.ok(
+    maxSweptPen <= 0.15,
+    `expected midWorker never to tunnel through queen head (maxSweptPen <= 0.15), got ${maxSweptPen.toFixed(3)}`
+  );
+  if (Math.abs(midWorker.z) < 3.25) {
+    assert.ok(Math.abs(midWorker.nz) < 0.5, `expected stale corner normal cleared below |z|<3.25, got nz=${midWorker.nz.toFixed(2)}`);
+  }
 });
