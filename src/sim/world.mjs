@@ -44,6 +44,12 @@ export class World {
     this._subterraneanOpenCells = 0;
     this._terrainChangeSeq = 0;
     this._lastGrainSettleSeq = -1;
+    this._sdfChangeSeq = 1;
+    this._sdfFullRebuild = true;
+    this._sdfDirtyMinX = 0;
+    this._sdfDirtyMinY = 0;
+    this._sdfDirtyMaxX = GRID_W - 1;
+    this._sdfDirtyMaxY = GRID_H - 1;
   }
 
   cellIndex(gx, gy) {
@@ -79,6 +85,15 @@ export class World {
     this.soilType[idx] = type;
     this.soilVariant[idx] = variant;
     this._terrainChangeSeq++;
+    if ((prevType === SOIL.AIR) !== (type === SOIL.AIR)) {
+      this._sdfChangeSeq++;
+      if (!this._sdfFullRebuild) {
+        if (gx < this._sdfDirtyMinX) this._sdfDirtyMinX = gx;
+        if (gy < this._sdfDirtyMinY) this._sdfDirtyMinY = gy;
+        if (gx > this._sdfDirtyMaxX) this._sdfDirtyMaxX = gx;
+        if (gy > this._sdfDirtyMaxY) this._sdfDirtyMaxY = gy;
+      }
+    }
     if (recordDirty) {
       this.dirtyCells.set(idx, [type, variant]);
     }
@@ -981,6 +996,8 @@ export class World {
 
     this.recomputeSurfaceProfile();
     this.recountOpenCells();
+    this._sdfFullRebuild = true;
+    this._sdfChangeSeq++;
     this._terrainChangeSeq++;
   }
 
@@ -1966,6 +1983,8 @@ export class World {
     this.dirtyCells.clear();
     this.recomputeSurfaceProfile();
     this.recountOpenCells();
+    this._sdfFullRebuild = true;
+    this._sdfChangeSeq++;
     this._terrainChangeSeq++;
   }
 

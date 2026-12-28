@@ -3,6 +3,7 @@ import { Mulberry32 } from './prng.mjs';
 import { World } from './world.mjs';
 import { Colony } from './colony.mjs';
 import { computeEnvironment } from './biology.mjs';
+import { getAntFrameReadOnly, frameToThreeQuat } from './frame3d.mjs';
 
 export class SimulationEngine {
   constructor(options = {}) {
@@ -202,6 +203,18 @@ export class SimulationEngine {
     if (a.surfacePlane === 1 || a.surfacePlane === -1) {
       packed.sf = a.surfacePlane;
     }
+    const fr = getAntFrameReadOnly(a);
+    const q = frameToThreeQuat(fr.fx, fr.fy, fr.fz, fr.nx, fr.ny, fr.nz);
+    packed.q = [
+      Math.round(q[0] * 10000) / 10000,
+      Math.round(q[1] * 10000) / 10000,
+      Math.round(q[2] * 10000) / 10000,
+      Math.round(q[3] * 10000) / 10000,
+    ];
+    if (Number.isFinite(a.headPitch)) packed.hb = Math.round(a.headPitch * 1000) / 1000;
+    if (Number.isFinite(a.gasterPitch)) packed.gb = Math.round(a.gasterPitch * 1000) / 1000;
+    if (Number.isFinite(a.headYaw) && Math.abs(a.headYaw) > 0.005) packed.hy = Math.round(a.headYaw * 1000) / 1000;
+    if (Number.isFinite(a.gasterYaw) && Math.abs(a.gasterYaw) > 0.005) packed.gy = Math.round(a.gasterYaw * 1000) / 1000;
     return packed;
   }
 

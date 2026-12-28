@@ -603,6 +603,44 @@ function lerpAngle(a, b, t) {
   return a + angleDiff(a, b) * t;
 }
 
+function slerpQuat(q0, q1, t) {
+  const u = Math.max(0, Math.min(1, t));
+  let x1 = q1[0];
+  let y1 = q1[1];
+  let z1 = q1[2];
+  let w1 = q1[3];
+  let dot = q0[0] * x1 + q0[1] * y1 + q0[2] * z1 + q0[3] * w1;
+  if (dot < 0) {
+    dot = -dot;
+    x1 = -x1;
+    y1 = -y1;
+    z1 = -z1;
+    w1 = -w1;
+  }
+  let qx;
+  let qy;
+  let qz;
+  let qw;
+  if (dot > 0.9995) {
+    qx = q0[0] + (x1 - q0[0]) * u;
+    qy = q0[1] + (y1 - q0[1]) * u;
+    qz = q0[2] + (z1 - q0[2]) * u;
+    qw = q0[3] + (w1 - q0[3]) * u;
+  } else {
+    const theta0 = Math.acos(Math.max(-1, Math.min(1, dot)));
+    const sin0 = Math.sin(theta0);
+    const theta = theta0 * u;
+    const s0 = Math.sin(theta0 - theta) / sin0;
+    const s1 = Math.sin(theta) / sin0;
+    qx = q0[0] * s0 + x1 * s1;
+    qy = q0[1] * s0 + y1 * s1;
+    qz = q0[2] * s0 + z1 * s1;
+    qw = q0[3] * s0 + w1 * s1;
+  }
+  const len = Math.hypot(qx, qy, qz, qw) || 1;
+  return [qx / len, qy / len, qz / len, qw / len];
+}
+
 function getInterpolatedAnt(curr, alpha) {
   const prev = state.prevAnts.get(curr.id);
   if (!prev) return curr;
@@ -647,6 +685,14 @@ function getInterpolatedAnt(curr, alpha) {
     lp: prev.lp + (curr.lp - prev.lp) * alpha,
     tp,
   };
+  if (Array.isArray(prev.q) && prev.q.length === 4 && Array.isArray(curr.q) && curr.q.length === 4) {
+    out.q = zJump ? curr.q : slerpQuat(prev.q, curr.q, alpha);
+  }
+  for (const k of ['hb', 'gb', 'hy', 'gy']) {
+    if (Number.isFinite(prev[k]) && Number.isFinite(curr[k])) {
+      out[k] = prev[k] + (curr[k] - prev[k]) * alpha;
+    }
+  }
   if (tp >= 0) {
     out.td = td;
     out.tf = tf;

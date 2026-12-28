@@ -39,6 +39,16 @@ import {
   resolveFallingObjectAgainstAnts,
   resolvePhysicalCollisions,
 } from './collision.mjs';
+import { getWorldSDF, GLASS_STAND_Z } from './world-sdf.mjs';
+import {
+  orthonormalizeFrame,
+  rotateVecFromTo,
+  steerForwardToward,
+  legacyPoseToFrame,
+  ensureAntFrame,
+  hasValidSyncedFrame,
+  stampFrameSync,
+} from './frame3d.mjs';
 
 const WORKER_FOOT_MM = 0.80;
 const QUEEN_FOOT_MM = 0.95;
@@ -1707,6 +1717,8 @@ export class Colony {
         z: ant.z ?? 0,
         surfacePlane: ant.surfacePlane || 0,
       };
+      ant._preFrame = ensureAntFrame(ant);
+      ant._preFramePos = { x: ant.x, y: ant.y, z: ant.z ?? 0 };
       this._moveAnt(ant, moveDt, world, rng, env, solidObjects);
 
       // Strict multi-point body clearance & joint limit enforcement (every tick, even resting/digging)
@@ -1746,10 +1758,11 @@ export class Colony {
       if ((ant.surfacePlane || 0) !== prevSf && ant.caste === CASTE.QUEEN) {
         this._constrainBodyInOpenAir(ant, world, 0);
       }
+      this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, false);
     }
     resolvePhysicalCollisions(this, world, moveDt, {
       solidObjects: postSolidObjects,
-      iterations: 56,
+      iterations: 80,
       lockSurfacePlaneZ: true,
       allowTeleportRepair: false,
     });
@@ -1777,12 +1790,38 @@ export class Colony {
           !world.isSolidMM(st.x, st.y) &&
           world.hasSoilFootSupport(st.x, st.y, ant.angle, ant.facingLeft, clearance, s);
         if (stSoil) {
-          const saved = { x: ant.x, y: ant.y, z: ant.z, sf: ant.surfacePlane, lock: ant._needsGlassZLock };
+          const saved = {
+            x: ant.x,
+            y: ant.y,
+            z: ant.z,
+            sf: ant.surfacePlane,
+            lock: ant._needsGlassZLock,
+            nx: ant.nx,
+            ny: ant.ny,
+            nz: ant.nz,
+            fx: ant.fx,
+            fy: ant.fy,
+            fz: ant.fz,
+            headPitch: ant.headPitch,
+            gasterPitch: ant.gasterPitch,
+            headYaw: ant.headYaw,
+            gasterYaw: ant.gasterYaw,
+            frameSync: ant._frameSync ? { ...ant._frameSync } : undefined,
+          };
           ant.x = st.x;
           ant.y = st.y;
           ant.z = st.z;
           ant.surfacePlane = st.surfacePlane;
           ant._needsGlassZLock = false;
+          if (ant._preFrame) {
+            ant.nx = ant._preFrame.nx;
+            ant.ny = ant._preFrame.ny;
+            ant.nz = ant._preFrame.nz;
+            ant.fx = ant._preFrame.fx;
+            ant.fy = ant._preFrame.fy;
+            ant.fz = ant._preFrame.fz;
+            stampFrameSync(ant);
+          }
           let stClear = hasAllSpheresClearOfSoil(ant, world, st.x, st.y, st.z);
           if (stClear && postDishBox && antOverlapsWaterDish(ant, postDishBox, 0.01)) stClear = false;
           if (stClear) {
@@ -1811,16 +1850,29 @@ export class Colony {
           ant.z = saved.z;
           ant.surfacePlane = saved.sf;
           ant._needsGlassZLock = saved.lock;
+          ant.nx = saved.nx;
+          ant.ny = saved.ny;
+          ant.nz = saved.nz;
+          ant.fx = saved.fx;
+          ant.fy = saved.fy;
+          ant.fz = saved.fz;
+          ant.headPitch = saved.headPitch;
+          ant.gasterPitch = saved.gasterPitch;
+          ant.headYaw = saved.headYaw;
+          ant.gasterYaw = saved.gasterYaw;
+          if (saved.frameSync === undefined) delete ant._frameSync;
+          else ant._frameSync = saved.frameSync;
         }
       }
       this._updateSurfaceAttachment(ant, world, moveDt, postSolidObjects, false);
       this._constrainBodyInOpenAir(ant, world, 0);
+      this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true);
       reattachedAnts.push(ant);
     }
     if (reattachedAnts.length > 0) {
       resolvePhysicalCollisions(this, world, moveDt, {
         solidObjects: postSolidObjects,
-        iterations: 56,
+        iterations: 80,
         lockSurfacePlaneZ: true,
         allowTeleportRepair: false,
       });
@@ -1855,12 +1907,13 @@ export class Colony {
       }
       this._updateSurfaceAttachment(ant, world, moveDt, postSolidObjects, false);
       this._constrainBodyInOpenAir(ant, world, 0);
+      this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true);
       stillFloating.push(ant);
     }
     if (stillFloating.length > 0) {
       resolvePhysicalCollisions(this, world, moveDt, {
         solidObjects: postSolidObjects,
-        iterations: 56,
+        iterations: 80,
         lockSurfacePlaneZ: true,
         allowTeleportRepair: false,
       });
@@ -1897,6 +1950,7 @@ export class Colony {
             ant.targetZ = ant.surfacePlane === 1 ? -4.4 : 4.4;
             ant.z = ant.targetZ;
             ant._needsGlassZLock = true;
+            this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true);
             snappedFinal = true;
           }
         }
@@ -1904,11 +1958,25 @@ export class Colony {
       if (snappedFinal) {
         resolvePhysicalCollisions(this, world, moveDt, {
           solidObjects: postSolidObjects,
-          iterations: 56,
+          iterations: 80,
           lockSurfacePlaneZ: true,
           allowTeleportRepair: false,
         });
       }
+    }
+
+    // Stamp 3D surface frames to final resolved positions without rotating spheres post-collision;
+    // if collision resolution changed surfacePlane/angle/facingLeft/turnProgress (converging on legacyPoseToFrame),
+    // rebuild the frame from that exact converged legacy pose.
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD) continue;
+      if (hasValidSyncedFrame(ant)) {
+        stampFrameSync(ant);
+      } else {
+        delete ant._frameSync;
+        ensureAntFrame(ant);
+      }
+      ant._preFrame = null;
     }
 
     // Cancel EXCAVATE_DIG if collision separation pushed the worker away from her soil wall
@@ -3411,7 +3479,13 @@ export class Colony {
           (ant.surfacePlane || 0) !== 0 &&
           qFloorY !== null &&
           (qFloorY - ant.y > 2.2 || isSteep);
-        const needsRescue = isSteep || isOffFloorGlass;
+        const isLedgePerched =
+          (ant.surfacePlane || 0) === 0 &&
+          !isSteep &&
+          qFloorY !== null &&
+          qFloorY - ant.y > 2.6 &&
+          ant.speed < 0.25;
+        const needsRescue = isSteep || isOffFloorGlass || isLedgePerched;
         if (!needsRescue) {
           ant._queenLodgedTimer = 0;
           ant._queenLodgedX = ant.x;
@@ -3426,17 +3500,36 @@ export class Colony {
         } else {
           ant._queenLodgedTimer = (ant._queenLodgedTimer || 0) + dtSec;
         }
-        if (ant._queenLodgedTimer >= 2.5) {
+        const rescueDelay = isLedgePerched ? 0.20 : 2.5;
+        if (ant._queenLodgedTimer >= rescueDelay) {
           ant._queenLodgedTimer = 0;
           ant._queenLodgedX = ant.x;
           ant._queenLodgedY = ant.y;
           const spot = this._findQueenRestSpot(ant, world, royal, null);
-          const spotY = spot.floorY - QUEEN_FOOT_MM;
-          if (dist(ant.x, ant.y, spot.x, spotY) >= 1.5) {
-            this._setDestination(ant, spot.x, spotY, world, true);
+          let targetSpotX = spot.x;
+          let targetSpotY = spot.floorY - QUEEN_FOOT_MM;
+          if (isLedgePerched && dist(ant.x, ant.y, targetSpotX, targetSpotY) < 1.2) {
+            const prefDir = Math.cos(ant.angle) >= 0 ? 1 : -1;
+            for (const dxOff of [prefDir * 1.6, -prefDir * 2.5, prefDir * 3.0, -prefDir * 4.0]) {
+              const cx = clamp(ant.x + dxOff, royal.x - royal.rx + 2.0, royal.x + royal.rx - 2.0);
+              const cFloor = world.getChamberFloorYMM(royal, cx);
+              const cy = cFloor - QUEEN_FOOT_MM;
+              if (
+                dist(ant.x, ant.y, cx, cy) >= 1.2 &&
+                (this._isQueenHorizontalPoseClear(ant, world, cx, cy, false) ||
+                  this._isQueenHorizontalPoseClear(ant, world, cx, cy, true))
+              ) {
+                targetSpotX = cx;
+                targetSpotY = cy;
+                break;
+              }
+            }
+          }
+          if (dist(ant.x, ant.y, targetSpotX, targetSpotY) >= 1.5) {
+            this._setDestination(ant, targetSpotX, targetSpotY, world, true);
           } else {
-            ant.targetX = spot.x;
-            ant.targetY = spotY;
+            ant.targetX = targetSpotX;
+            ant.targetY = targetSpotY;
             ant.waypointIds = null;
             ant.detourPoints = null;
           }
@@ -8316,7 +8409,8 @@ export class Colony {
           zDriftRate = 4.2;
         }
         const tgtZ = clamp(ant.targetZ ?? prevZ, -zLim, zLim);
-        const nextZ = clamp(prevZ + clamp(tgtZ - prevZ, -zDriftRate * moveDt, zDriftRate * moveDt), -zLim, zLim);
+        const stepZLim = Math.max(zLim, Math.min(4.4, Math.abs(prevZ)));
+        const nextZ = clamp(prevZ + clamp(tgtZ - prevZ, -zDriftRate * moveDt, zDriftRate * moveDt), -stepZLim, stepZLim);
         const headPosture = ant.state === ANT_STATE.DRINK ? climbDir * 0.14 : ant.carrying !== CARRY.NONE ? -climbDir * 0.09 : 0;
 
         let curX = prevX;
@@ -8591,17 +8685,53 @@ export class Colony {
       }
       const tgtZ = clamp(ant.targetZ ?? prevZ, -zLim, zLim);
       const urgentZ = Boolean(onDishSpan || approachingOpenMouth || (avoid && !avoid.holdOnly));
-      const maxDz = urgentZ
+      let adjNextX = nextX;
+      let adjNextY = nextY;
+      let maxDz = urgentZ
         ? Math.min(zDriftRate * moveDt, Math.max(step * 0.78, 1.6 * moveDt))
         : Math.min(zDriftRate * moveDt, Math.max(0.05 * moveDt, step * 0.45));
-      const nextZ = clamp(prevZ + clamp(tgtZ - prevZ, -maxDz, maxDz), -zLim, zLim);
+      if (
+        approachingOpenMouth &&
+        (ant.surfacePlane || 0) === 0 &&
+        Math.abs(tgtZ - prevZ) > 0.6 &&
+        world.isOpenShaftMouthAt(prevX + dir * 2.0)
+      ) {
+        const xyScale = Math.max(0.30, 1 - Math.abs(tgtZ - prevZ) * 0.22);
+        adjNextX = prevX + (nextX - prevX) * xyScale;
+        const adjMid = getClimbableSurfaceYAt(
+          adjNextX,
+          activeZ,
+          world.getSmoothWalkSurfaceYMM(adjNextX),
+          solidObjects,
+          ant.id,
+          antRadZ,
+          world
+        );
+        const adjClimb = getAntClimbableStandY(
+          ant,
+          adjNextX,
+          activeZ,
+          world.getSmoothWalkSurfaceYMM(adjNextX),
+          solidObjects,
+          world
+        );
+        const adjTargetY = Math.min(adjMid - effClearance, adjClimb);
+        adjNextY = ant.y + clamp(adjTargetY - ant.y, -6.2 * moveDt, 5.5 * moveDt);
+        if (world.isSolidMM(adjNextX, adjNextY)) {
+          const colIdx = clamp(world.mmToCellX(adjNextX), 0, world.surfaceY.length - 1);
+          adjNextY = Math.min(adjNextY, world.surfaceY[colIdx] - 0.15);
+        }
+        maxDz = Math.min(maxSpeed * moveDt * 0.95, Math.abs(tgtZ - prevZ));
+      }
+      const stepZLim = Math.max(zLim, Math.min(4.4, Math.abs(prevZ)));
+      const nextZ = clamp(prevZ + clamp(tgtZ - prevZ, -maxDz, maxDz), -stepZLim, stepZLim);
       const clamped = clampStepAgainstObstacles(
         ant,
         prevX,
         prevY,
         prevZ,
-        nextX,
-        nextY,
+        adjNextX,
+        adjNextY,
         nextZ,
         solidObjects,
         this.ants,
@@ -8621,7 +8751,7 @@ export class Colony {
       const prevGaster = ant.gasterAngle ?? ant.angle;
       ant.headAngle = wrapAngle(prevHead + clamp(angleDiff(prevHead, headSlope + headPosture), -maxTurn * 1.4, maxTurn * 1.4));
       ant.gasterAngle = wrapAngle(prevGaster + clamp(angleDiff(prevGaster, gasterSlope), -maxTurn * 0.9, maxTurn * 0.9));
-      const movedDist = Math.hypot(ant.x - prevX, ant.y - prevY);
+      const movedDist = Math.hypot(ant.x - prevX, ant.y - prevY, approachingOpenMouth ? ant.z - prevZ : 0);
       ant.speed = Math.min(ant.speed, movedDist / Math.max(moveDt, 0.001));
       ant.legPhase += movedDist * legRate;
       if ((ant.state === ANT_STATE.RETURN_FOOD || ant.state === ANT_STATE.PATROL) && moveDt >= 0.05) {
@@ -8986,10 +9116,25 @@ export class Colony {
       const curUgZ = ant.z ?? 0;
       const tgtUgZ = clamp(ant.targetZ ?? curUgZ, -zLim, zLim);
       const urgentUgZ = Boolean(approachingVoid || (ugAvoid && !ugAvoid.holdOnly));
-      const maxUgDz = urgentUgZ
+      let maxUgDz = urgentUgZ
         ? Math.min(ugZDriftRate * moveDt, Math.max(step * 0.78, 1.6 * moveDt))
         : Math.min(ugZDriftRate * moveDt, Math.max(0.05 * moveDt, step * 0.45));
-      const nextUgZ = clamp(curUgZ + clamp(tgtUgZ - curUgZ, -maxUgDz, maxUgDz), -zLim, zLim);
+      if (approachingVoid && (ant.surfacePlane || 0) === 0 && Math.abs(tgtUgZ - curUgZ) > 0.35) {
+        const nearAx = clamp(ant.x + Math.cos(ant.angle) * 2.2, 3, WORLD.WIDTH_MM - 3);
+        const nearAy = clamp(ant.y + Math.sin(ant.angle) * 2.2, 4, WORLD.HEIGHT_MM - 4);
+        const nearVoid =
+          !world.isSolidMM(nearAx, nearAy) &&
+          !world.hasSoilFootSupport(nearAx, nearAy, ant.angle, ant.facingLeft, clearance, s) &&
+          !hasSolidObjectFootSupport({ ...ant, x: nearAx, y: nearAy }, solidObjects, clearance);
+        if (nearVoid) {
+          const xyScale = Math.max(0.28, 1 - Math.abs(tgtUgZ - curUgZ) * 0.22);
+          nx = ant.x + (nx - ant.x) * xyScale;
+          ny = ant.y + (ny - ant.y) * xyScale;
+          maxUgDz = Math.min(maxSpeed * moveDt * 0.95, Math.abs(tgtUgZ - curUgZ));
+        }
+      }
+      const stepUgZLim = Math.max(zLim, Math.min(4.4, Math.abs(curUgZ)));
+      const nextUgZ = clamp(curUgZ + clamp(tgtUgZ - curUgZ, -maxUgDz, maxUgDz), -stepUgZLim, stepUgZLim);
 
       if (!world.isSolidMM(nx, ny)) {
         const clamped = clampStepAgainstObstacles(
@@ -9005,7 +9150,7 @@ export class Colony {
           world,
           ugTargetFoodObj
         );
-        const moved = Math.hypot(clamped.x - ant.x, clamped.y - ant.y);
+        const moved = Math.hypot(clamped.x - ant.x, clamped.y - ant.y, clamped.z - curUgZ);
         ant.x = clamped.x;
         ant.y = clamped.y;
         ant.z = clamped.z;
@@ -9813,6 +9958,193 @@ export class Colony {
     ant.gasterAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, ant.gasterAngle), -0.76, 0.76));
   }
 
+  _updateAntFrame3D(ant, world, moveDt, prevPos = null, isPostCollision = false) {
+    if (!ant || ant.state === ANT_STATE.DEAD) return;
+    const hasLiveFrame =
+      Number.isFinite(ant.nx) &&
+      Number.isFinite(ant.ny) &&
+      Number.isFinite(ant.nz) &&
+      Number.isFinite(ant.fx) &&
+      Number.isFinite(ant.fy) &&
+      Number.isFinite(ant.fz);
+    const prevFr =
+      !isPostCollision && ant._preFrame
+        ? ant._preFrame
+        : hasLiveFrame
+        ? orthonormalizeFrame(ant.nx, ant.ny, ant.nz, ant.fx, ant.fy, ant.fz)
+        : ensureAntFrame(ant);
+    const isQueen = ant.caste === CASTE.QUEEN;
+    const s = isQueen ? 4.45 : 2.75;
+    const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
+    const isTurning = (ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1;
+
+    if (isTurning) {
+      const turnFr = legacyPoseToFrame(ant);
+      ant.nx = turnFr.nx;
+      ant.ny = turnFr.ny;
+      ant.nz = turnFr.nz;
+      ant.fx = turnFr.fx;
+      ant.fy = turnFr.fy;
+      ant.fz = turnFr.fz;
+
+      const u = turnEase(clamp(ant.turnProgress, 0, 1));
+      const turnSign = ant.turnDir === 1 ? 1 : -1;
+      const fromFl =
+        typeof ant.turnFromFacingLeft === 'boolean'
+          ? ant.turnFromFacingLeft
+          : Boolean(ant.facingLeft);
+      const yawStart = fromFl ? turnSign * Math.PI : 0;
+      const yawEnd = fromFl ? 0 : turnSign * Math.PI;
+      const turnYawDir = Math.sign(yawEnd - yawStart);
+      const turnR = Math.max(
+        0.55,
+        ant.turnRadius ?? (isQueen ? 2.2 : 2.0) * clamp(ant.turnArcScale ?? 1.0, 0.35, 1.0)
+      );
+      const envH = Math.pow(Math.sin(clamp(u * 1.12, 0, 1) * Math.PI), 0.6);
+      const envG = Math.pow(Math.sin(clamp((u - 0.08) / 0.92, 0, 1) * Math.PI), 0.6);
+      ant.headYaw = turnYawDir * Math.min(0.55, Math.atan2((isQueen ? 0.51 : 0.48) * s, turnR)) * envH;
+      ant.gasterYaw = -turnYawDir * Math.min(0.68, Math.atan2((isQueen ? 0.64 : 0.60) * s, turnR)) * envG;
+      ant.headPitch = 0;
+      ant.gasterPitch = 0;
+      stampFrameSync(ant);
+      return;
+    }
+
+    const curZ = clamp(ant.z ?? 0, -GLASS_STAND_Z, GLASS_STAND_Z);
+    const legFr = legacyPoseToFrame(ant);
+    const surfHere = world.getSurfaceYMM(ant.x);
+    const onTopSurf = ant.y <= surfHere + 1.5;
+    const transitioningGlass =
+      Math.abs(ant.targetZ || 0) >= 4.35 ||
+      Boolean(ant._needsGlassZLock) ||
+      !onTopSurf;
+    const needsSdfSample = ant.surfacePlane === 0 && Math.abs(curZ) > 3.25 && transitioningGlass;
+
+    let tNx = legFr.nx;
+    let tNy = legFr.ny;
+    let tNz = legFr.nz;
+    if (ant.surfacePlane === 1 || ant.surfacePlane === -1) {
+      tNx = 0;
+      tNy = 0;
+      tNz = ant.surfacePlane;
+    } else if (needsSdfSample) {
+      const sdf = getWorldSDF(world);
+      const sd = sdf.sample(ant.x, ant.y, curZ, clearance, { filletMM: 1.1 });
+      if (sd.dist <= clearance + 1.8 && Math.abs(sd.nz) > 1e-4) {
+        const clampedNz = clamp(sd.nz, -1, 1);
+        const soilScale = Math.sqrt(Math.max(0, 1 - clampedNz * clampedNz));
+        tNx = legFr.nx * soilScale;
+        tNy = legFr.ny * soilScale;
+        tNz = clampedNz;
+      }
+    }
+
+    const emergencyGlassSnap =
+      Math.abs(curZ) >= 4.35 &&
+      (ant.surfacePlane === 1 || ant.surfacePlane === -1) &&
+      prevPos !== null &&
+      Math.abs(curZ - prevPos.z) > 1.5;
+
+    let newNx = tNx;
+    let newNy = tNy;
+    let newNz = tNz;
+    if (!emergencyGlassSnap && moveDt > 0) {
+      const dotN = clamp(prevFr.nx * tNx + prevFr.ny * tNy + prevFr.nz * tNz, -1, 1);
+      const angN = Math.acos(dotN);
+      const maxNormStep = isPostCollision
+        ? ant.surfacePlane !== 0 && Math.abs(curZ) >= 4.35
+          ? 0.28
+          : 0.14
+        : Math.max(0.28, 5.8 * moveDt);
+      if (angN > maxNormStep && angN >= 1e-5) {
+        const t = maxNormStep / angN;
+        const sinA = Math.sin(angN);
+        const w0 = Math.sin((1 - t) * angN) / sinA;
+        const w1 = Math.sin(t * angN) / sinA;
+        const bx = prevFr.nx * w0 + tNx * w1;
+        const by = prevFr.ny * w0 + tNy * w1;
+        const bz = prevFr.nz * w0 + tNz * w1;
+        const bLen = Math.hypot(bx, by, bz) || 1;
+        newNx = bx / bLen;
+        newNy = by / bLen;
+        newNz = bz / bLen;
+      }
+    }
+
+    const pt = rotateVecFromTo(prevFr.fx, prevFr.fy, prevFr.fz, prevFr.nx, prevFr.ny, prevFr.nz, newNx, newNy, newNz);
+    const desX = Math.cos(ant.angle || 0);
+    const desY = Math.sin(ant.angle || 0);
+    const desZ = 0;
+    const gn = desX * newNx + desY * newNy + desZ * newNz;
+    const tanLen = Math.hypot(desX - newNx * gn, desY - newNy * gn, desZ - newNz * gn);
+    const fr =
+      (!isPostCollision || emergencyGlassSnap) && tanLen >= 0.15
+        ? (() => {
+            const st = steerForwardToward(
+              pt.x,
+              pt.y,
+              pt.z,
+              newNx,
+              newNy,
+              newNz,
+              desX,
+              desY,
+              desZ,
+              emergencyGlassSnap ? Math.PI : Math.max(0.35, 10.0 * moveDt)
+            );
+            return orthonormalizeFrame(newNx, newNy, newNz, st.fx, st.fy, st.fz);
+          })()
+        : orthonormalizeFrame(newNx, newNy, newNz, pt.x, pt.y, pt.z);
+
+    ant.nx = fr.nx;
+    ant.ny = fr.ny;
+    ant.nz = fr.nz;
+    ant.fx = fr.fx;
+    ant.fy = fr.fy;
+    ant.fz = fr.fz;
+
+    const sf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
+    if (sf !== 0) {
+      ant.headYaw = clamp(-sf * angleDiff(ant.angle || 0, ant.headAngle ?? (ant.angle || 0)), -0.58, 0.58);
+      ant.gasterYaw = clamp(-sf * angleDiff(ant.angle || 0, ant.gasterAngle ?? (ant.angle || 0)), -0.70, 0.70);
+      ant.headPitch = 0;
+      ant.gasterPitch = 0;
+    } else {
+      ant.headYaw = 0;
+      ant.gasterYaw = 0;
+      const flip = ant.facingLeft ? -1 : 1;
+      const baseHeadP = clamp(angleDiff(ant.angle || 0, ant.headAngle ?? (ant.angle || 0)) * flip, -0.58, 0.58);
+      const baseGasterP = clamp(angleDiff(ant.angle || 0, ant.gasterAngle ?? (ant.angle || 0)) * flip, -0.72, 0.72);
+      const absNz = Math.abs(fr.nz);
+      if (absNz > 0.08 && absNz < 0.96) {
+        const sdf = getWorldSDF(world);
+        const hS = sdf.sample(
+          ant.x + fr.fx * 0.45 * s,
+          ant.y + fr.fy * 0.45 * s,
+          clamp(curZ + fr.fz * 0.45 * s, -GLASS_STAND_Z, GLASS_STAND_Z),
+          clearance,
+          { filletMM: 1.1 }
+        );
+        const gS = sdf.sample(
+          ant.x - fr.fx * 0.55 * s,
+          ant.y - fr.fy * 0.55 * s,
+          clamp(curZ - fr.fz * 0.55 * s, -GLASS_STAND_Z, GLASS_STAND_Z),
+          clearance,
+          { filletMM: 1.1 }
+        );
+        const curvHead = (hS.nx - fr.nx) * fr.fx + (hS.ny - fr.ny) * fr.fy + (hS.nz - fr.nz) * fr.fz;
+        const curvGaster = (gS.nx - fr.nx) * fr.fx + (gS.ny - fr.ny) * fr.fy + (gS.nz - fr.nz) * fr.fz;
+        const soilW = Math.max(0, 1 - absNz);
+        ant.headPitch = clamp(baseHeadP * soilW + curvHead * 0.65, -0.58, 0.58);
+        ant.gasterPitch = clamp(baseGasterP * soilW + curvGaster * 0.65, -0.70, 0.70);
+      } else {
+        ant.headPitch = baseHeadP;
+        ant.gasterPitch = baseGasterP;
+      }
+    }
+    stampFrameSync(ant);
+  }
+
   _updateSurfaceAttachment(ant, world, moveDt, solidObjects = null, allowRevert = true) {
     if (ant.state === ANT_STATE.DEAD) {
       ant.surfacePlane = 0;
@@ -10096,17 +10428,19 @@ export class Colony {
       ) {
         const oldSf = ant.surfacePlane;
         const zLimDetach = isQueen ? QUEEN_Z_LIMIT : 4.35;
+        const detachStep = Math.min(isQueen ? 0.55 : 0.28, Math.max(0.12, (ant.speed || 3.5) * moveDt * 0.65));
         ant.surfaceHoldTimer = 0;
         ant.surfacePlane = 0;
         ant.targetZ = isQueen ? QUEEN_FORWARD_Z : clamp(curZ * 0.65, -3.0, 3.0);
-        ant.z = clamp(curZ + oldSf * (isQueen ? 1.15 : 0.22), -zLimDetach, zLimDetach);
+        ant.z = clamp(curZ + oldSf * detachStep, -zLimDetach, zLimDetach);
       } else if ((ant.surfaceHoldTimer || 0) <= 0) {
         const oldSf = ant.surfacePlane;
         const zLimDetach = isQueen ? QUEEN_Z_LIMIT : 4.35;
+        const detachStep = Math.min(isQueen ? 0.55 : 0.28, Math.max(0.12, (ant.speed || 3.5) * moveDt * 0.65));
         ant.surfaceHoldTimer = 0;
         ant.surfacePlane = 0;
         ant.targetZ = isQueen ? QUEEN_FORWARD_Z : clamp(curZ * 0.65, -3.0, 3.0);
-        ant.z = clamp(curZ + oldSf * (isQueen ? 1.15 : 0.22), -zLimDetach, zLimDetach);
+        ant.z = clamp(curZ + oldSf * detachStep, -zLimDetach, zLimDetach);
       } else {
         ant.z = ant.surfacePlane === 1 ? -4.4 : 4.4;
         ant.targetZ = ant.z;
@@ -10327,6 +10661,17 @@ export class Colony {
             ? a._trailEndSearchX
             : null,
         _layFoodTrail: Boolean(a._layFoodTrail),
+        nx: Number.isFinite(a.nx) ? a.nx : undefined,
+        ny: Number.isFinite(a.ny) ? a.ny : undefined,
+        nz: Number.isFinite(a.nz) ? a.nz : undefined,
+        fx: Number.isFinite(a.fx) ? a.fx : undefined,
+        fy: Number.isFinite(a.fy) ? a.fy : undefined,
+        fz: Number.isFinite(a.fz) ? a.fz : undefined,
+        headPitch: Number.isFinite(a.headPitch) ? a.headPitch : undefined,
+        gasterPitch: Number.isFinite(a.gasterPitch) ? a.gasterPitch : undefined,
+        headYaw: Number.isFinite(a.headYaw) ? a.headYaw : undefined,
+        gasterYaw: Number.isFinite(a.gasterYaw) ? a.gasterYaw : undefined,
+        _frameSync: undefined,
       };
     });
     this.brood = data.brood || [];
@@ -10820,10 +11165,19 @@ export class Colony {
       }
       ant._needsGlassZLock = !hasSoilSup;
     }
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD) continue;
+      ensureAntFrame(ant);
+      this._updateAntFrame3D(ant, world, 0, null, false);
+    }
     resolvePhysicalCollisions(this, world, 0.1, {
       iterations: 24,
       lockSurfacePlaneZ: true,
       allowTeleportRepair: true,
     });
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD) continue;
+      stampFrameSync(ant);
+    }
   }
 }

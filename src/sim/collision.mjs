@@ -1,5 +1,13 @@
 import { WORLD, CASTE, BROOD_STAGE, FOOD_TYPE, ANT_STATE, CARRY } from '../config.mjs';
 import { getFoodDimensionsMM, FOOD_REST_OFFSET_MM } from '../../public/js/food-visuals.js';
+import { getWorldSDF } from './world-sdf.mjs';
+import {
+  hasValidSyncedFrame,
+  orthonormalizeFrame,
+  rotateVecFromTo,
+  legacyPoseToFrame,
+  stampFrameSync,
+} from './frame3d.mjs';
 
 const WORKER_FOOT_MM = 0.80;
 const QUEEN_FOOT_MM = 0.95;
@@ -258,6 +266,131 @@ function shiftAntZ(ant, dz, lockSurfacePlaneZ = false, allowSurfacePlane = false
 }
 
 /**
+ * Projects a live ant's 3D orthonormal surface frame onto the local SDF manifold
+ * after a collision push or surface-plane change, keeping body spheres and quaternion
+ * rendering coherent with zero stale fillet banking.
+ * Returns true if the surface plane or any frame/bend value changed meaningfully.
+ */
+export function syncAntFrameOnManifold(ant, world) {
+  if (!ant || ant.state === ANT_STATE.DEAD) return false;
+  const oldNx = ant.nx;
+  const oldNy = ant.ny;
+  const oldNz = ant.nz;
+  const oldFx = ant.fx;
+  const oldFy = ant.fy;
+  const oldFz = ant.fz;
+  const oldHP = ant.headPitch;
+  const oldGP = ant.gasterPitch;
+  const oldHY = ant.headYaw;
+  const oldGY = ant.gasterYaw;
+  const oldSf = ant._frameSync?.surfacePlane;
+  const curSf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
+  const changed = (next, prev) => Math.abs(next - (Number.isFinite(prev) ? prev : 0)) > 1e-3;
+
+  if ((ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1) {
+    const turnFr = legacyPoseToFrame(ant);
+    ant.nx = turnFr.nx;
+    ant.ny = turnFr.ny;
+    ant.nz = turnFr.nz;
+    ant.fx = turnFr.fx;
+    ant.fy = turnFr.fy;
+    ant.fz = turnFr.fz;
+    stampFrameSync(ant);
+    return (
+      oldSf !== curSf ||
+      changed(ant.nx, oldNx) ||
+      changed(ant.ny, oldNy) ||
+      changed(ant.nz, oldNz) ||
+      changed(ant.fx, oldFx) ||
+      changed(ant.fy, oldFy) ||
+      changed(ant.fz, oldFz)
+    );
+  }
+
+  const curZ = clamp(ant.z ?? 0, -4.4, 4.4);
+  const isQueen = ant.caste === CASTE.QUEEN;
+  const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
+  const legFr = legacyPoseToFrame(ant);
+
+  let tNx = legFr.nx;
+  let tNy = legFr.ny;
+  let tNz = 0;
+  if (curSf !== 0) {
+    tNx = 0;
+    tNy = 0;
+    tNz = curSf;
+  } else if (world && Math.abs(curZ) > 3.25) {
+    const onTopSurf = ant.y <= world.getSurfaceYMM(ant.x) + 1.5;
+    const transitioningGlass =
+      !onTopSurf || Math.abs(ant.targetZ || 0) >= 4.35 || Boolean(ant._needsGlassZLock);
+    if (transitioningGlass) {
+      const sd = getWorldSDF(world).sample(ant.x, ant.y, curZ, clearance, { filletMM: 1.1 });
+      if (sd.dist <= clearance + 1.8 && Math.abs(sd.nz) > 1e-4) {
+        const clampedNz = clamp(sd.nz, -1, 1);
+        const soilScale = Math.sqrt(Math.max(0, 1 - clampedNz * clampedNz));
+        tNx = legFr.nx * soilScale;
+        tNy = legFr.ny * soilScale;
+        tNz = clampedNz;
+      }
+    }
+  }
+
+  const ang = wrapAngle(ant.angle || 0);
+  const desX = Math.cos(ang);
+  const desY = Math.sin(ang);
+  let fr;
+  if (Number.isFinite(oldNx) && Number.isFinite(oldFx) && oldSf === curSf) {
+    const pt = rotateVecFromTo(oldFx, oldFy, oldFz, oldNx, oldNy, oldNz, tNx, tNy, tNz);
+    const gn = desX * tNx + desY * tNy;
+    const tanLen = Math.hypot(desX - tNx * gn, desY - tNy * gn, -tNz * gn);
+    fr =
+      tanLen >= 0.15
+        ? orthonormalizeFrame(tNx, tNy, tNz, desX, desY, 0)
+        : orthonormalizeFrame(tNx, tNy, tNz, pt.x, pt.y, pt.z);
+  } else {
+    fr = orthonormalizeFrame(tNx, tNy, tNz, desX, desY, 0);
+  }
+
+  ant.nx = fr.nx;
+  ant.ny = fr.ny;
+  ant.nz = fr.nz;
+  ant.fx = fr.fx;
+  ant.fy = fr.fy;
+  ant.fz = fr.fz;
+
+  const ha = wrapAngle(ant.headAngle ?? ang);
+  const ga = wrapAngle(ant.gasterAngle ?? ang);
+  if (curSf !== 0) {
+    ant.headYaw = clamp(-curSf * angleDiff(ang, ha), -0.58, 0.58);
+    ant.gasterYaw = clamp(-curSf * angleDiff(ang, ga), -0.70, 0.70);
+    ant.headPitch = 0;
+    ant.gasterPitch = 0;
+  } else {
+    ant.headYaw = 0;
+    ant.gasterYaw = 0;
+    const flip = ant.facingLeft ? -1 : 1;
+    const soilW = Math.max(0, 1 - Math.abs(ant.nz));
+    ant.headPitch = clamp(angleDiff(ang, ha) * flip, -0.58, 0.58) * soilW;
+    ant.gasterPitch = clamp(angleDiff(ang, ga) * flip, -0.72, 0.72) * soilW;
+  }
+  stampFrameSync(ant);
+
+  return (
+    oldSf !== curSf ||
+    changed(ant.nx, oldNx) ||
+    changed(ant.ny, oldNy) ||
+    changed(ant.nz, oldNz) ||
+    changed(ant.fx, oldFx) ||
+    changed(ant.fy, oldFy) ||
+    changed(ant.fz, oldFz) ||
+    changed(ant.headPitch, oldHP) ||
+    changed(ant.gasterPitch, oldGP) ||
+    changed(ant.headYaw, oldHY) ||
+    changed(ant.gasterYaw, oldGY)
+  );
+}
+
+/**
  * Returns 4 articulated 3D body spheres { part, x, y, z, r } matching public/js/ant-3d.js
  * via exact Rz(-simRoll) * Rx(surfRollX) * Ry(yaw) transform (sim Y-down coordinates).
  */
@@ -287,6 +420,110 @@ export function getAntBodySpheres(ant, overridePos = null) {
   const thoraxOff = 0.08 * s;
   const waistDist = g.waistDist;
   const gasterOff = g.mainOff;
+
+  if (hasValidSyncedFrame(ant)) {
+    let nx = ant.nx;
+    let ny = ant.ny;
+    let nz = ant.nz;
+    let fx = ant.fx;
+    let fy = ant.fy;
+    let fz = ant.fz;
+    let rx;
+    let ry;
+    let rz;
+    const nLen = Math.hypot(nx, ny, nz);
+    if (nLen < 1e-6) {
+      const fr = orthonormalizeFrame(nx, ny, nz, fx, fy, fz);
+      nx = fr.nx; ny = fr.ny; nz = fr.nz;
+      fx = fr.fx; fy = fr.fy; fz = fr.fz;
+      rx = fr.rx; ry = fr.ry; rz = fr.rz;
+    } else {
+      const invN = 1 / nLen;
+      nx *= invN; ny *= invN; nz *= invN;
+      const fn = fx * nx + fy * ny + fz * nz;
+      fx -= nx * fn; fy -= ny * fn; fz -= nz * fn;
+      const fLen = Math.hypot(fx, fy, fz);
+      if (fLen < 1e-6) {
+        const fr = orthonormalizeFrame(ant.nx, ant.ny, ant.nz, ant.fx, ant.fy, ant.fz);
+        nx = fr.nx; ny = fr.ny; nz = fr.nz;
+        fx = fr.fx; fy = fr.fy; fz = fr.fz;
+        rx = fr.rx; ry = fr.ry; rz = fr.rz;
+      } else {
+        const invF = 1 / fLen;
+        fx *= invF; fy *= invF; fz *= invF;
+        rx = ny * fz - nz * fy;
+        ry = nz * fx - nx * fz;
+        rz = nx * fy - ny * fx;
+      }
+    }
+    const fl = Boolean(ant.facingLeft);
+    const flip = fl ? -1 : 1;
+    const headBend = Number.isFinite(ant.headPitch)
+      ? clamp(ant.headPitch, -0.62, 0.62)
+      : isTurning
+      ? 0
+      : clamp(angleDiff(angle, ha) * flip, -0.62, 0.62);
+    const gasterBend = Number.isFinite(ant.gasterPitch)
+      ? clamp(ant.gasterPitch, -0.78, 0.78)
+      : isTurning
+      ? 0
+      : clamp(angleDiff(angle, ga) * flip, -0.78, 0.78);
+    const headYaw = Number.isFinite(ant.headYaw) ? clamp(ant.headYaw, -0.58, 0.58) : 0;
+    const gasterYaw = Number.isFinite(ant.gasterYaw) ? clamp(ant.gasterYaw, -0.70, 0.70) : 0;
+    const oz = clamp(baseZ, -4.4, 4.4);
+
+    const cosHY = Math.cos(headYaw);
+    const sinHY = Math.sin(headYaw);
+    const hx0 = headOff * Math.cos(headBend);
+    const hlx = neckDist + hx0 * cosHY;
+    const hly = headDorsalMM - headOff * Math.sin(headBend);
+    const hlz = -hx0 * sinHY;
+
+    const cosGY = Math.cos(gasterYaw);
+    const sinGY = Math.sin(gasterYaw);
+    const cosGB = Math.cos(gasterBend);
+    const sinGB = Math.sin(gasterBend);
+    const gx0 = -gasterOff * cosGB;
+    const glx = -waistDist + gx0 * cosGY;
+    const gly = gDorsalMM + gasterOff * sinGB;
+    const glz = -gx0 * sinGY;
+
+    const tx0 = -g.tipOff * cosGB;
+    const tlx = -waistDist + tx0 * cosGY;
+    const tly = gTipDorsalMM + g.tipOff * sinGB;
+    const tlz = -tx0 * sinGY;
+
+    return [
+      {
+        part: 'head',
+        x: baseX + hlx * fx + hly * nx + hlz * rx,
+        y: baseY + hlx * fy + hly * ny + hlz * ry,
+        z: oz + hlx * fz + hly * nz + hlz * rz,
+        r: headR,
+      },
+      {
+        part: 'thorax',
+        x: baseX + thoraxOff * fx + thoraxDorsalMM * nx,
+        y: baseY + thoraxOff * fy + thoraxDorsalMM * ny,
+        z: oz + thoraxOff * fz + thoraxDorsalMM * nz,
+        r: thoraxR,
+      },
+      {
+        part: 'gaster',
+        x: baseX + glx * fx + gly * nx + glz * rx,
+        y: baseY + glx * fy + gly * ny + glz * ry,
+        z: oz + glx * fz + gly * nz + glz * rz,
+        r: gasterR,
+      },
+      {
+        part: 'gasterTip',
+        x: baseX + tlx * fx + tly * nx + tlz * rx,
+        y: baseY + tlx * fy + tly * ny + tlz * ry,
+        z: oz + tlx * fz + tly * nz + tlz * rz,
+        r: g.tipR,
+      },
+    ];
+  }
 
   if (isTurning) {
     const tp = clamp(ant.turnProgress, 0, 1);
@@ -3482,7 +3719,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           samePaneLocked ||
           (iter >= 14 && (lockedA || lockedB)) ||
           (iter >= 20 && iter < 36) ||
-          iter >= 40;
+          (iter >= 44 && iter < 54);
 
         // Z-first resolution with 100% wall-clamped remainder transfer to partner
         const xy2 = deepest.dx * deepest.dx + deepest.dy * deepest.dy;
@@ -3552,8 +3789,8 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
                 wbZ = 0;
               }
             }
-            const zOmega = iter >= 2 && iter < 36 && !lockedA && !lockedB ? 1.2 : 1.0;
-            const zCap = allowTeleportRepair ? Infinity : iter >= 36 ? 0.25 : iter >= 16 ? 0.80 : 0.55;
+            const zOmega = iter >= 54 ? 0.65 : iter >= 2 && iter < 36 && !lockedA && !lockedB ? 1.2 : 1.0;
+            const zCap = allowTeleportRepair ? Infinity : iter >= 54 ? 0.10 : iter >= 36 ? 0.25 : iter >= 16 ? 0.80 : 0.55;
             const wantA = clamp(zSign * moveNeed * zOmega * waZ, -zCap, zCap);
             const wantB = clamp(-zSign * moveNeed * zOmega * wbZ, -zCap, zCap);
             const mA = shiftAntZ(a, wantA, lockSurfacePlaneZ, false);
@@ -3732,14 +3969,14 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             if (Math.abs(dxb) > cap) dxb = Math.sign(dxb) * cap;
           }
           const clampBack = (ant, dx) => {
-            if (!ant._stepStart || ant.caste === CASTE.QUEEN) return dx;
+            if (!ant._stepStart) return dx;
             const prevDx = ant._prevStepDx || 0;
-            if (Math.abs(prevDx) > 0.35 && dx * prevDx < 0) {
+            if (Math.abs(prevDx) > 0.35 && dx * prevDx < 0 && (ant.caste !== CASTE.QUEEN || iter < 48)) {
               const allowedX = ant._stepStart.x - Math.sign(prevDx) * 0.42;
               if (prevDx > 0) return Math.max(dx, Math.min(0, allowedX - ant.x));
               return Math.min(dx, Math.max(0, allowedX - ant.x));
             }
-            if (iter >= 34) return dx;
+            if (ant.caste === CASTE.QUEEN || iter >= 34) return dx;
             if ((ant.turnProgress ?? -1) >= 0) {
               const lim = iter < 18 ? 0.42 : iter < 26 ? 1.25 : 2.0;
               const lo = ant._stepStart.x - lim;
@@ -3752,7 +3989,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             if (fwd > 0) return Math.max(dx, Math.min(0, allowedX - ant.x));
             return Math.min(dx, Math.max(0, allowedX - ant.x));
           };
-          if ((onSurfA || onSurfB) && iter < 42) {
+          if ((onSurfA || onSurfB) && iter < 54) {
             const origDxa = dxa;
             const origDxb = dxb;
             if (onSurfA) dxa = clampBack(a, dxa);
@@ -3841,6 +4078,31 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
                 break;
               }
             }
+          }
+        }
+      }
+    }
+
+    if (world) {
+      for (let idx = 0; idx < ants.length; idx++) {
+        const ant = ants[idx];
+        const sync = ant._frameSync;
+        if (!sync) continue;
+        const curSf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
+        if (sync.surfacePlane !== curSf) continue;
+        const zMoved = Math.abs((ant.z ?? 0) - sync.z);
+        const movedDist = Math.hypot(ant.x - sync.x, ant.y - sync.y, (ant.z ?? 0) - sync.z);
+        const curZ = clamp(ant.z ?? 0, -4.4, 4.4);
+        const pushedOutOfFillet =
+          curSf === 0 &&
+          (ant.turnProgress ?? -1) < 0 &&
+          zMoved > 0.8 &&
+          Math.abs(ant.nz || 0) > 0.15 &&
+          Math.abs(curZ) < 3.0;
+        if (movedDist > 2.2 || pushedOutOfFillet) {
+          if (syncAntFrameOnManifold(ant, world)) {
+            spheresByIdx[idx] = null;
+            if (iter < iterations - 1) anyOverlap = true;
           }
         }
       }

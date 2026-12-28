@@ -1120,12 +1120,15 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     if (turnCacheById.size > 600) turnCacheById.clear();
     if (visStateById.size > 600) visStateById.clear();
 
+    const useQuat = !isDead && Array.isArray(ant.q) && ant.q.length === 4;
     let facingLeft;
     let fromFacingLeft;
     let simRoll;
     let yawHead;
     let yawThorax;
     let yawGaster;
+    let headLead = 0;
+    let gasterLag = 0;
     let turnYawDir = 0;
     let activeTurnR = isQueen ? 2.2 : 2.0;
     let localTurnActive = false;
@@ -1173,8 +1176,8 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
       const dGaster = (isQueen ? 0.64 : 0.60) * sizeMM;
       const envHead = Math.pow(Math.sin(clamp(u * 1.12, 0, 1) * Math.PI), 0.6);
       const envGaster = Math.pow(Math.sin(clamp((u - 0.08) / 0.92, 0, 1) * Math.PI), 0.6);
-      const headLead = Math.min(0.55, Math.atan2(dHead, turnR)) * envHead;
-      const gasterLag = Math.min(0.68, Math.atan2(dGaster, turnR)) * envGaster;
+      headLead = Math.min(0.55, Math.atan2(dHead, turnR)) * envHead;
+      gasterLag = Math.min(0.68, Math.atan2(dGaster, turnR)) * envGaster;
       yawHead = yawThorax + turnYawDir * headLead;
       yawGaster = yawThorax - turnYawDir * gasterLag;
 
@@ -1183,6 +1186,36 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         roll: simRoll,
         fl: facingLeft,
         surfBlend: visStateById.get(ant.id)?.surfBlend ?? (ant.sf || 0),
+        localTurn: null,
+        prevX: ant.x,
+        prevY: ant.y,
+        prevZ: ant.z ?? 0,
+        travelYaw: 0,
+      });
+    } else if (useQuat) {
+      const cached = turnCacheById.get(ant.id);
+      if (cached) {
+        facingLeft = ant.fl === 0 || ant.fl === 1 ? ant.fl === 1 : !cached.fromFacingLeft;
+        turnCacheById.delete(ant.id);
+      } else if (ant.fl === 0 || ant.fl === 1) {
+        facingLeft = ant.fl === 1;
+      } else {
+        const cosA = Math.cos(angle);
+        facingLeft = facingLeftById.get(ant.id) ?? cosA < 0;
+        if (cosA < -0.14) facingLeft = true;
+        else if (cosA > 0.14) facingLeft = false;
+      }
+      facingLeftById.set(ant.id, facingLeft);
+      fromFacingLeft = facingLeft;
+      simRoll = facingLeft ? wrapAngleLocal(angle - Math.PI) : angle;
+      yawThorax = 0;
+      yawHead = 0;
+      yawGaster = 0;
+      visStateById.set(ant.id, {
+        yaw: facingLeft ? Math.PI : 0,
+        roll: simRoll,
+        fl: facingLeft,
+        surfBlend: ant.sf || 0,
         localTurn: null,
         prevX: ant.x,
         prevY: ant.y,
@@ -1316,39 +1349,72 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     const activeTurning = isTurning || localTurnActive;
     const isMoving = moving || localTurnActive;
 
-    const visRef = visStateById.get(ant.id);
-    const targetSurf = isDead ? 0 : (ant.sf || 0);
-    if (visRef) {
-      const prevSurf = visRef.surfBlend ?? targetSurf;
-      visRef.surfBlend = prevSurf + (targetSurf - prevSurf) * Math.min(1, dt * 14.0);
-    }
-    const surfBlend = visRef ? visRef.surfBlend : targetSurf;
-    const surfRollX = isDead ? 0 : surfBlend * (Math.PI * 0.5);
     const renderZ = clamp(ant.z ?? 0, -4.4, 4.4);
-
-    // World placement (sim Y-down -> Three.js Y-up)
-    root.position.set(ant.x - 160, 105 - ant.y, renderZ);
-    root.rotation.set(0, 0, -simRoll);
-
     const gaitFreq = alarmed ? lp * 1.25 : lp;
     const bodyBob = !isDead && isMoving && !activeTurning ? Math.abs(Math.sin(gaitFreq)) * 0.014 : 0;
-    if (isDead) {
+
+    if (useQuat) {
+      const scanAmp = pa === 1 ? 0.42 : pa === 2 ? (isQueen ? 0.04 : 0.08) : !moving ? 0.06 : 0;
+      const scanRate = pa === 1 ? 4.2 : pa === 2 ? (isQueen ? 3.5 : 7.5) : 1.05;
+      const idleScan = scanAmp > 0 ? Math.sin(timeSec * scanRate + ant.id * 1.9) * scanAmp : 0;
+      const thoraxScan = pa === 1 ? Math.sin(timeSec * 2.1 + ant.id * 1.9) * 0.08 : 0;
+      const headRelYaw = Number.isFinite(ant.hy) ? ant.hy : isTurning ? turnYawDir * headLead : 0;
+      const gasterRelYaw = Number.isFinite(ant.gy) ? ant.gy : isTurning ? -turnYawDir * gasterLag : 0;
+      yawThorax = thoraxScan;
+      yawHead = yawThorax + headRelYaw + idleScan;
+      yawGaster = yawThorax + gasterRelYaw;
+
+      root.position.set(ant.x - 160, 105 - ant.y, renderZ);
+      root.quaternion.set(ant.q[0], ant.q[1], ant.q[2], ant.q[3]).normalize();
       postureGroup.rotation.set(0, 0, 0);
-      postureGroup.position.set(0, -0.06, 0);
-      postureGroup.scale.set(1, -0.92, 1);
-      thoraxPivot.position.y = isQueen ? 0.1265 : 0;
-    } else {
-      postureGroup.rotation.set(surfRollX, 0, 0);
       postureGroup.position.set(0, 0, 0);
       postureGroup.scale.set(1, 1, 1);
       thoraxPivot.position.y = (isQueen ? 0.1265 : 0) + bodyBob;
+      thoraxPivot.rotation.set(0, yawThorax, 0);
+    } else {
+      const visRef = visStateById.get(ant.id);
+      const targetSurf = isDead ? 0 : (ant.sf || 0);
+      if (visRef) {
+        const prevSurf = visRef.surfBlend ?? targetSurf;
+        visRef.surfBlend = prevSurf + (targetSurf - prevSurf) * Math.min(1, dt * 14.0);
+      }
+      const surfBlend = visRef ? visRef.surfBlend : targetSurf;
+      const surfRollX = isDead ? 0 : surfBlend * (Math.PI * 0.5);
+
+      // World placement (sim Y-down -> Three.js Y-up)
+      root.position.set(ant.x - 160, 105 - ant.y, renderZ);
+      root.rotation.set(0, 0, -simRoll);
+
+      if (isDead) {
+        postureGroup.rotation.set(0, 0, 0);
+        postureGroup.position.set(0, -0.06, 0);
+        postureGroup.scale.set(1, -0.92, 1);
+        thoraxPivot.position.y = isQueen ? 0.1265 : 0;
+      } else {
+        postureGroup.rotation.set(surfRollX, 0, 0);
+        postureGroup.position.set(0, 0, 0);
+        postureGroup.scale.set(1, 1, 1);
+        thoraxPivot.position.y = (isQueen ? 0.1265 : 0) + bodyBob;
+      }
+
+      thoraxPivot.rotation.set(0, yawThorax, 0);
     }
 
-    thoraxPivot.rotation.set(0, yawThorax, 0);
-
     const flipSign = fromFacingLeft ? -1 : 1;
-    let headBend = isDead ? 0.18 : isTurning ? 0 : clamp(angleDiff(angle, ant.ha ?? angle) * flipSign, -0.62, 0.62);
-    let gasterBend = isDead ? -0.22 : isTurning ? 0 : clamp(angleDiff(angle, ant.ga ?? angle) * flipSign, -0.78, 0.78);
+    let headBend = isDead
+      ? 0.18
+      : useQuat && Number.isFinite(ant.hb)
+      ? clamp(ant.hb, -0.62, 0.62)
+      : isTurning
+      ? 0
+      : clamp(angleDiff(angle, ant.ha ?? angle) * flipSign, -0.62, 0.62);
+    let gasterBend = isDead
+      ? -0.22
+      : useQuat && Number.isFinite(ant.gb)
+      ? clamp(ant.gb, -0.78, 0.78)
+      : isTurning
+      ? 0
+      : clamp(angleDiff(angle, ant.ga ?? angle) * flipSign, -0.78, 0.78);
 
     const isGrooming = !isDead && !isMoving && pa === 3;
     const groomIdx = ant.id % 2;
