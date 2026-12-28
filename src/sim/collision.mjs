@@ -7,6 +7,10 @@ const QUEEN_Z_LIMIT = 3.0;
 const WORKER_Z_LIMIT = 4.35;
 const SOLID_EPS = 1e-4;
 const FOOD_CONTACT_EPS = 0.012;
+const FOOD_COMPASS_16 = Array.from({ length: 16 }, (_, k) => {
+  const a = (k / 16) * Math.PI * 2;
+  return [Math.cos(a), Math.sin(a)];
+});
 
 export function getFoodZLimits(f) {
   if (f?.type === FOOD_TYPE.HONEY) return { minZ: -1.4, maxZ: 1.4 };
@@ -971,6 +975,173 @@ export function computeFoodSupportAt(
   };
 }
 
+function getFoodSupportContacts(item, itemBounds, x, cy, z, supportingBounds, world, contactTol = 0.08) {
+  const lowerGrains = [];
+  const lateralGrains = [];
+  const walls = [];
+  const testB = { ...itemBounds, x, y: cy, z };
+
+  for (const b of supportingBounds || []) {
+    if (b.ref?.id === item.id || b.kind === 'honey' || b.ref?._falling) continue;
+    let isLower = false;
+    if (b.y > cy + 0.02) {
+      const ax = itemBounds.rx + b.rx + FOOD_CONTACT_EPS;
+      const dx = x - b.x;
+      const az = itemBounds.rz + b.rz + FOOD_CONTACT_EPS;
+      const dz = z - b.z;
+      if (Math.abs(dx) < ax && Math.abs(dz) < az) {
+        const ux = dx / ax;
+        const uz = dz / az;
+        const r2 = ux * ux + uz * uz;
+        if (r2 < 1.0) {
+          const ay = itemBounds.ry + b.ry + FOOD_CONTACT_EPS;
+          const s = Math.sqrt(Math.max(1e-8, 1.0 - r2));
+          const yb = b.y - ay * s;
+          if (yb <= cy + contactTol) {
+            const invS = ay / s;
+            const gx = (dx / (ax * ax)) * invS;
+            const gz = (dz / (az * az)) * invS;
+            lowerGrains.push({ b, dx, dz, yb, gx, gz });
+            isLower = true;
+          }
+        }
+      }
+    }
+    if (!isLower) {
+      if (
+        Math.abs(b.x - x) <= itemBounds.rx + b.rx + contactTol + 0.05 &&
+        Math.abs(b.y - cy) <= itemBounds.ry + b.ry + contactTol + 0.05 &&
+        Math.abs(b.z - z) <= itemBounds.rz + b.rz + contactTol + 0.05 &&
+        ellipsoidEllipsoidOverlap(testB, b, contactTol)
+      ) {
+        const vx = b.x - x;
+        const vz = b.z - z;
+        const len = Math.hypot(vx, vz);
+        if (len > 1e-3) {
+          lateralGrains.push({ b, bx: vx / len, bz: vz / len });
+        }
+      }
+    }
+  }
+
+  lowerGrains.sort((a, b) => a.yb - b.yb);
+  const { minZ, maxZ } = getFoodZLimits(item);
+  if (z >= maxZ - 0.10) walls.push([0, 1]);
+  if (z <= minZ + 0.10) walls.push([0, -1]);
+  if (x <= WORLD.WALL_MARGIN_MM + 2.15 || (world && world.isSolidMM(x - itemBounds.rx - 0.25, cy))) {
+    walls.push([-1, 0]);
+  }
+  if (
+    x >= WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2.15 ||
+    (world && world.isSolidMM(x + itemBounds.rx + 0.25, cy))
+  ) {
+    walls.push([1, 0]);
+  }
+  return { lowerGrains, lateralGrains, walls };
+}
+
+export function evaluateFoodStability(item, itemBounds, supportState, supportingBounds, world, contactTol = 0.08) {
+  if (!supportState || supportState.supportedBy === null) {
+    return { stable: true, escapeDirs: [], lowerCount: 0, grainCount: 0, wallCount: 0 };
+  }
+  if (supportState.supportedByFalling) {
+    return { stable: false, escapeDirs: [], lowerCount: 0, grainCount: 0, wallCount: 0 };
+  }
+  if (supportState.supportedBy.kind === 'honey') {
+    const dx = supportState.x - supportState.supportedBy.x;
+    const dz = supportState.z - supportState.supportedBy.z;
+    const len = Math.hypot(dx, dz);
+    const escapeDirs = [];
+    if (len > 0.04) escapeDirs.push([dx / len, dz / len]);
+    escapeDirs.push([dx >= 0 ? 1 : -1, 0], [dx >= 0 ? -1 : 1, 0]);
+    return { stable: false, escapeDirs, lowerCount: 0, grainCount: 0, wallCount: 0 };
+  }
+
+  const { lowerGrains, lateralGrains, walls } = getFoodSupportContacts(
+    item,
+    itemBounds,
+    supportState.x,
+    supportState.cy,
+    supportState.z,
+    supportingBounds,
+    world,
+    contactTol
+  );
+  const grainCount = lowerGrains.length + lateralGrains.length;
+
+  // Hard anti-column rule: a grain resting on fewer than 2 grains (or no lower grain) is never stable
+  if (lowerGrains.length < 1 || grainCount < 2) {
+    const escapeDirs = [];
+    if (lowerGrains.length >= 1) {
+      const len = Math.hypot(lowerGrains[0].gx, lowerGrains[0].gz);
+      if (len > 0.02) escapeDirs.push([lowerGrains[0].gx / len, lowerGrains[0].gz / len]);
+    }
+    const detAng = (Math.abs(item.id | 0) * 2.399963) % (Math.PI * 2);
+    escapeDirs.push([Math.cos(detAng), Math.sin(detAng)], [0, 1], [0, -1], [1, 0], [-1, 0]);
+    return { stable: false, escapeDirs, lowerCount: lowerGrains.length, grainCount, wallCount: walls.length };
+  }
+
+  const addSeamTangents = (g0, g1, out) => {
+    const dgx = g0.gx - g1.gx;
+    const dgz = g0.gz - g1.gz;
+    const len = Math.hypot(dgx, dgz);
+    if (len > 1e-6) {
+      const baseAng = Math.atan2(dgx / len, -dgz / len);
+      for (const delta of [0, Math.PI, 0.14, -0.14, Math.PI + 0.14, Math.PI - 0.14]) {
+        out.push([Math.cos(baseAng + delta), Math.sin(baseAng + delta)]);
+      }
+    }
+  };
+
+  const blockAngles = [];
+  for (const g of lowerGrains) {
+    if (Math.hypot(g.gx, g.gz) > 1e-3) {
+      blockAngles.push(Math.atan2(-g.gz, -g.gx));
+    }
+  }
+  for (const lg of lateralGrains) {
+    blockAngles.push(Math.atan2(lg.bz, lg.bx));
+  }
+  for (const [wx, wz] of walls) {
+    blockAngles.push(Math.atan2(wz, wx));
+  }
+
+  if (blockAngles.length < 3) {
+    const escapeDirs = [];
+    if (lowerGrains.length >= 2) addSeamTangents(lowerGrains[0], lowerGrains[1], escapeDirs);
+    return { stable: false, escapeDirs, lowerCount: lowerGrains.length, grainCount, wallCount: walls.length };
+  }
+
+  blockAngles.sort((a, b) => a - b);
+  let maxGap = 0;
+  let gapMid = 0;
+  for (let i = 0; i < blockAngles.length; i++) {
+    const a = blockAngles[i];
+    const b = i + 1 < blockAngles.length ? blockAngles[i + 1] : blockAngles[0] + Math.PI * 2;
+    const gap = b - a;
+    if (gap > maxGap) {
+      maxGap = gap;
+      gapMid = a + gap * 0.5;
+    }
+  }
+
+  if (maxGap < Math.PI - 0.04) {
+    return { stable: true, escapeDirs: [], lowerCount: lowerGrains.length, grainCount, wallCount: walls.length, maxGap };
+  }
+
+  const escapeDirs = [
+    [Math.cos(gapMid), Math.sin(gapMid)],
+    [Math.cos(gapMid + 0.14), Math.sin(gapMid + 0.14)],
+    [Math.cos(gapMid - 0.14), Math.sin(gapMid - 0.14)],
+  ];
+  if (lowerGrains.length >= 2) addSeamTangents(lowerGrains[0], lowerGrains[1], escapeDirs);
+  return { stable: false, escapeDirs, lowerCount: lowerGrains.length, grainCount, wallCount: walls.length, maxGap };
+}
+
+export function isFoodSupportStable(item, itemBounds, supportState, supportingBounds, world, contactTol = 0.08) {
+  return Boolean(evaluateFoodStability(item, itemBounds, supportState, supportingBounds, world, contactTol).stable);
+}
+
 export function settleFoodGrainOnPile(
   item,
   itemBounds,
@@ -981,8 +1152,9 @@ export function settleFoodGrainOnPile(
   dishBox,
   opts = {}
 ) {
+  const { minZ, maxZ } = getFoodZLimits(item);
   const startX = item.x;
-  const startZ = itemBounds.z;
+  const startZ = clamp(itemBounds.z, minZ, maxZ);
   const maxDrift = opts.maxHorizontalDrift;
   const maxZDrift = opts.maxZDrift;
   const withinDrift = (x, z) =>
@@ -991,7 +1163,7 @@ export function settleFoodGrainOnPile(
 
   let filterCenterX = startX;
   let localSup = (supportingBounds || []).filter(
-    (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.0
+    (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.5
   );
 
   let cur = computeFoodSupportAt(item, itemBounds, startX, startZ, refY, ceilY, localSup, world, dishBox, opts);
@@ -1002,7 +1174,7 @@ export function settleFoodGrainOnPile(
       for (let k = 0; k < 12; k++) {
         const ang = (k / 12) * Math.PI * 2;
         const cx = startX + Math.cos(ang) * dr;
-        const cz = startZ + Math.sin(ang) * dr;
+        const cz = clamp(startZ + Math.sin(ang) * dr, minZ, maxZ);
         if (!withinDrift(cx, cz)) continue;
         const cand = computeFoodSupportAt(
           item,
@@ -1029,103 +1201,69 @@ export function settleFoodGrainOnPile(
     cur = best;
     filterCenterX = cur.x;
     localSup = (supportingBounds || []).filter(
-      (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.0
+      (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.5
     );
   }
 
-  const maxRollSteps = opts.maxRollSteps ?? 12;
+  const maxRollSteps = opts.maxRollSteps ?? 48;
+  const maxSeatSteps = 6;
   if (cur.supportedBy === null || cur.supportedByFalling || maxRollSteps === 0) {
     return cur;
   }
 
-  const compassDirs = [];
-  for (let k = 0; k < 8; k++) {
-    const ang = (k / 8) * Math.PI * 2;
-    compassDirs.push([Math.cos(ang), Math.sin(ang)]);
-  }
+  let rollSteps = 0;
+  let seatSteps = 0;
 
-  const d1 = 0.65;
-  const d2 = 1.25;
-
-  for (let step = 0; step < maxRollSteps; step++) {
-    if (cur.supportedBy === null || cur.supportedByFalling) break;
-
-    const slipSlope = cur.supportedBy.kind === 'honey' ? 0.08 : 0.65;
-    const dirs = [...compassDirs];
-    const sup = cur.supportedBy;
-    const rdx = cur.x - sup.x;
-    const rdz = cur.z - sup.z;
-    const rLen = Math.hypot(rdx, rdz);
-    if (rLen > 1e-4) {
-      dirs.push([rdx / rLen, rdz / rLen]);
+  for (let iter = 0; iter < maxRollSteps + maxSeatSteps + 4; iter++) {
+    const stab = evaluateFoodStability(item, itemBounds, cur, localSup, world, 0.08);
+    if (stab.stable) {
+      if (seatSteps >= maxSeatSteps) break;
+    } else if (rollSteps >= maxRollSteps) {
+      break;
     }
-    if (sup.kind === 'honey') {
-      dirs.push([rdx >= 0 ? 1 : -1, 0]);
-    }
+
+    const isHoney = cur.supportedBy.kind === 'honey';
+    const dirs = stab.escapeDirs.length > 0 ? [...stab.escapeDirs, ...FOOD_COMPASS_16] : FOOD_COMPASS_16;
+    const stepSizes = stab.stable
+      ? [0.06, 0.025, 0.008]
+      : isHoney
+      ? [0.55, 0.25, 0.10, 0.03]
+      : [0.22, 0.10, 0.035, 0.012];
+    const barrierSlack = stab.stable ? 0.005 : 0.015;
 
     let bestNext = null;
-    let bestSlope = slipSlope;
-    for (const [ux, uz] of dirs) {
-      const nx = cur.x + ux * d1;
-      const nz = cur.z + uz * d1;
-      if (!withinDrift(nx, nz)) continue;
-      const cand = computeFoodSupportAt(item, itemBounds, nx, nz, refY, ceilY, localSup, world, dishBox, opts);
-      if (!cand) continue;
-      const slope = (cand.cy - cur.cy) / d1;
-      if (slope > bestSlope) {
-        const mx = cur.x + ux * d1 * 0.5;
-        const mz = cur.z + uz * d1 * 0.5;
-        const mid = computeFoodSupportAt(item, itemBounds, mx, mz, refY, ceilY, localSup, world, dishBox, opts);
-        if (mid !== null && mid.cy >= cur.cy - 0.30) {
-          bestSlope = slope;
-          bestNext = cand;
-        }
-      }
-    }
-
-    // Tower-topple check: 3rd+ layer only so centered 2-layer stacks remain stable
-    if (!bestNext && cur.floorCy - cur.cy > 1.75) {
-      let bestToppleSlope = 1.10;
+    let bestCy = cur.cy + 1e-4;
+    for (const d of stepSizes) {
+      let foundAtScale = false;
       for (const [ux, uz] of dirs) {
-        const tx = cur.x + ux * d2;
-        const tz = cur.z + uz * d2;
-        if (!withinDrift(tx, tz)) continue;
-        const far = computeFoodSupportAt(item, itemBounds, tx, tz, refY, ceilY, localSup, world, dishBox, opts);
-        if (!far) continue;
-        const slope = (far.cy - cur.cy) / d2;
-        if (slope > bestToppleSlope) {
-          const mx = cur.x + ux * d2 * 0.5;
-          const mz = cur.z + uz * d2 * 0.5;
-          const mid = computeFoodSupportAt(item, itemBounds, mx, mz, refY, ceilY, localSup, world, dishBox, opts);
-          if (mid !== null && mid.cy >= cur.cy - 0.15) {
-            const stepCand = computeFoodSupportAt(
-              item,
-              itemBounds,
-              cur.x + ux * d1,
-              cur.z + uz * d1,
-              refY,
-              ceilY,
-              localSup,
-              world,
-              dishBox,
-              opts
-            );
-            bestToppleSlope = slope;
-            bestNext = stepCand && stepCand.cy >= cur.cy - 0.15 ? stepCand : mid;
-          }
+        const nx = cur.x + ux * d;
+        const nz = clamp(cur.z + uz * d, minZ, maxZ);
+        if (Math.hypot(nx - cur.x, nz - cur.z) < 1e-4 || !withinDrift(nx, nz)) continue;
+        const cand = computeFoodSupportAt(item, itemBounds, nx, nz, refY, ceilY, localSup, world, dishBox, opts);
+        if (!cand || cand.cy <= bestCy) continue;
+        const mx = (cur.x + nx) * 0.5;
+        const mz = (cur.z + nz) * 0.5;
+        const mid = computeFoodSupportAt(item, itemBounds, mx, mz, refY, ceilY, localSup, world, dishBox, opts);
+        if (mid !== null && mid.cy >= cur.cy - barrierSlack) {
+          bestCy = cand.cy;
+          bestNext = cand;
+          foundAtScale = true;
         }
       }
+      if (foundAtScale && d >= 0.10) break;
     }
 
     if (!bestNext) break;
     cur = bestNext;
+    if (stab.stable) seatSteps++;
+    else rollSteps++;
+    if (cur.supportedBy === null || cur.supportedByFalling) break;
     if (Math.abs(cur.x - filterCenterX) > 2.5) {
       filterCenterX = cur.x;
       localSup = (supportingBounds || []).filter(
-        (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.0
+        (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.5
       );
     }
-    if (cur.supportedBy === null) break;
   }
 
   return cur;
@@ -1212,21 +1350,25 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
     settledBounds.push(e.bounds);
   }
 
-  // Pass 2: Solid Food (bottom-to-top, existing anchored before newly dropped)
+  // Pass 2: Solid Food (existing anchored before newly dropped, then bottom-to-top)
   solidEntries.sort((a, b) => {
-    if (Math.abs(a.bounds.y - b.bounds.y) > 0.05) {
-      return b.bounds.y - a.bounds.y;
-    }
     const aSettle = settleIds && settleIds.has(a.item.id) ? 1 : 0;
     const bSettle = settleIds && settleIds.has(b.item.id) ? 1 : 0;
     if (aSettle !== bSettle) return aSettle - bSettle;
+    if (Math.abs(a.bounds.y - b.bounds.y) > 0.05) {
+      return b.bounds.y - a.bounds.y;
+    }
     return a.item.id - b.item.id;
   });
 
-  const maxRollSteps = opts.maxRollSteps ?? 12;
+  const maxRollSteps = opts.maxRollSteps ?? 48;
+  const movedXs = [];
   for (const e of solidEntries) {
     const overlapsAny = settledBounds.some((o) => ellipsoidEllipsoidOverlap(e.bounds, o, 0));
-    const mustSettle = overlapsAny || Boolean(settleIds && settleIds.has(e.item.id));
+    const mustSettle =
+      overlapsAny ||
+      Boolean(settleIds && settleIds.has(e.item.id)) ||
+      movedXs.some((mx) => Math.abs(e.bounds.x - mx) <= 5.0);
     if (mustSettle) {
       const onClosedSurface = world
         ? !e.item.stored && !world.isOpenShaftMouthAt(e.item.x) && e.bounds.bottomY <= world.getSurfaceYMM(e.item.x) + 2.5
@@ -1255,6 +1397,7 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
           maxZDrift: applyDriftBounds ? opts.maxZDrift : undefined,
         }
       );
+      let itemMoved = false;
       if (res) {
         applyFoodPos(e.item, e.bounds, res.x, res.cy, res.z);
         if (
@@ -1263,6 +1406,7 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
           Math.abs(e.bounds.z - prevZ) > 1e-4
         ) {
           anyMoved = true;
+          itemMoved = true;
         }
       }
 
@@ -1284,7 +1428,7 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
         if (czNeg >= zLimits.minZ) candidates.push({ x: e.bounds.x, cy: e.bounds.y, z: czNeg, cost: hit.zClearNeg });
         candidates.push({ x: e.bounds.x + hit.xClearPos + eps, cy: e.bounds.y, z: e.bounds.z, cost: hit.xClearPos });
         candidates.push({ x: e.bounds.x - hit.xClearNeg - eps, cy: e.bounds.y, z: e.bounds.z, cost: hit.xClearNeg });
-        candidates.push({ x: e.bounds.x, cy: e.bounds.y - (hit.yClearUp + eps), z: e.bounds.z, cost: hit.yClearUp + 0.1 });
+        candidates.push({ x: e.bounds.x, cy: e.bounds.y - (hit.yClearUp + eps), z: e.bounds.z, cost: hit.yClearUp + 2.5 });
         candidates.sort((u, v) => u.cost - v.cost);
 
         let movedSep = false;
@@ -1306,6 +1450,7 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
           if (world && (world.isSolidMM(c.x, c.cy) || world.isSolidMM(c.x, topY))) continue;
           applyFoodPos(e.item, e.bounds, c.x, c.cy, c.z);
           anyMoved = true;
+          itemMoved = true;
           movedSep = true;
           break;
         }
@@ -1319,7 +1464,12 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
           const pushZ = clamp(e.bounds.z + hit.nz * (hit.pen + eps), zLimits.minZ, zLimits.maxZ);
           applyFoodPos(e.item, e.bounds, pushX, pushCy, pushZ);
           anyMoved = true;
+          itemMoved = true;
         }
+      }
+      if (itemMoved) {
+        movedXs.push(prevX);
+        if (Math.abs(e.item.x - prevX) > 1e-4) movedXs.push(e.item.x);
       }
     }
     settledBounds.push(e.bounds);
@@ -2156,7 +2306,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
       }
     }
   };
-  if (resolveFoodCollisions(colony, world, { maxRollSteps: 8 })) {
+  if (resolveFoodCollisions(colony, world, { maxRollSteps: 28 })) {
     syncFoodBoundsInSolidObjects();
   }
   const ants = (colony.ants || []).filter((a) => a.state !== ANT_STATE.DEAD);
@@ -2574,7 +2724,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
       }
     }
     if (foodNudged) {
-      resolveFoodCollisions(colony, world, { maxRollSteps: 4 });
+      resolveFoodCollisions(colony, world, { maxRollSteps: 12 });
       syncFoodBoundsInSolidObjects();
       anyOverlap = true;
     }
@@ -2730,7 +2880,8 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           }
         }
 
-        const allowSlotFlip = bothSurface || (samePaneLocked && iter >= 14);
+        const allowSlotFlip =
+          bothSurface || (samePaneLocked && iter >= 14) || ((lockedA || lockedB) && iter >= 24);
         if (rem && (!skipZForXY || bothSurface || !lockedA || !lockedB || (samePaneLocked && iter >= 14))) {
           const slotOrder = wa >= wb ? [a, b] : [b, a];
           for (const cand of slotOrder) {

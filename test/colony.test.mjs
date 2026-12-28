@@ -13,6 +13,8 @@ import {
   antOverlapsObject,
   foodPiecesOverlap,
   collectSolidObjects,
+  evaluateFoodStability,
+  settleFoodGrainOnPile,
   resolvePhysicalCollisions,
 } from '../src/sim/collision.mjs';
 import { getFoodDimensionsMM, getFoodMassScale, getFoodVisualVariant, FOOD_REST_OFFSET_MM } from '../public/js/food-visuals.js';
@@ -1854,28 +1856,79 @@ test('Burrow food drop-off avoids doorway rock crevices, spreads across open flo
   }
   assert.ok(rescuedXs.size >= 3, `expected rescued legacy pile spread across open floor, got ${rescuedXs.size} columns`);
 
-  // Add an explicit supported 2-layer pile on open floor and verify second sanitizeLoadedState preserves layer height
+  // Add an explicit stably cradled 2-layer pile on open floor and verify sanitizeLoadedState preserves layer height
   colony.food = [];
   const openSpot = colony._findChamberStorageSpot(world, ch, FOOD_TYPE.SEEDS, null, null);
-  const baseFloorY = world.getChamberFloorYMM(ch, openSpot.x) - FOOD_REST_OFFSET_MM.seeds;
-  const pBase = {
-    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: openSpot.x, y: baseFloorY, z: 1.7,
-    mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
-    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+  const cx0 = openSpot.x;
+  const cz0 = 1.2;
+  const mkStoredSeed = (x, z, yOverride = null) => {
+    const fy = yOverride ?? (world.getChamberFloorYMM(ch, x) - FOOD_REST_OFFSET_MM.seeds);
+    return {
+      id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x, y: fy, z,
+      mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
+      ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
+    };
   };
-  const pTop = {
-    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: openSpot.x, y: baseFloorY, z: 1.7,
-    mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
-    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
-  };
-  const baseB = getFoodBounds(pBase);
-  pTop.y = baseFloorY - (2 * baseB.ry + 0.012);
-  colony.food.push(pBase, pTop);
-  assert.equal(foodPiecesOverlap(pBase, pTop, 0), false);
+  const b1 = mkStoredSeed(cx0, cz0);
+  const b2 = mkStoredSeed(cx0, cz0);
+  const b3 = mkStoredSeed(cx0, cz0);
+  const r1 = getFoodBounds(b1);
+  const r2 = getFoodBounds(b2);
+  const r3 = getFoodBounds(b3);
+  const halfX = (r1.rx + r2.rx) * 0.5 + 0.04;
+  const ux = halfX / (Math.min(r1.rx, r2.rx) + r3.rx);
+  const dzNeed = Math.sqrt(Math.max(0.25, 1 - ux * ux)) * (Math.max(r1.rz, r2.rz) + r3.rz) + 0.06;
+  b1.x = cx0 - halfX; b1.z = cz0 - dzNeed * 0.5;
+  b2.x = cx0 + halfX; b2.z = cz0 - dzNeed * 0.5;
+  b3.x = cx0; b3.z = cz0 + dzNeed * 0.5;
+  for (const bs of [b1, b2, b3]) {
+    bs.y = world.getChamberFloorYMM(ch, bs.x) - FOOD_REST_OFFSET_MM.seeds;
+  }
+  const baseTriangle = [b1, b2, b3];
+  assert.equal(foodPiecesOverlap(b1, b2, 0), false);
+  assert.equal(foodPiecesOverlap(b1, b3, 0), false);
+  assert.equal(foodPiecesOverlap(b2, b3, 0), false);
+  const baseTriangleBounds = baseTriangle.map((s) => getFoodBounds(s));
+  const centZ = (b1.z + b2.z + b3.z) / 3;
+  const pTop = mkStoredSeed(cx0, centZ);
+  const topB = getFoodBounds(pTop);
+  const topFloorY = world.getChamberFloorYMM(ch, pTop.x);
+  const topCeilY = world.findCeilingYMM(pTop.x, topFloorY - 0.6, 16) ?? (ch.y - ch.ry);
+  const settledTop = settleFoodGrainOnPile(
+    pTop,
+    topB,
+    topB.bottomY,
+    topCeilY,
+    baseTriangleBounds,
+    world,
+    null,
+    { maxRollSteps: 48 }
+  );
+  assert.ok(settledTop && settledTop.supportedBy !== null, 'expected upper seed to sit cradled on 3-seed base');
+  pTop.x = settledTop.x;
+  pTop.y = settledTop.simY;
+  pTop.z = settledTop.z;
+  assert.equal(evaluateFoodStability(pTop, getFoodBounds(pTop), settledTop, baseTriangleBounds, world).stable, true);
+  colony.food.push(...baseTriangle, pTop);
+  for (const b of baseTriangle) assert.equal(foodPiecesOverlap(b, pTop, 0), false);
   const yBefore = pTop.y;
   colony.sanitizeLoadedState(world);
-  assert.equal(foodPiecesOverlap(pBase, pTop, 0), false);
-  assert.ok(Math.abs(pTop.y - yBefore) < 0.05, `supported upper mound piece should stay at y=${yBefore}, got ${pTop.y}`);
+  for (const b of baseTriangle) assert.equal(foodPiecesOverlap(b, pTop, 0), false);
+  assert.ok(Math.abs(pTop.y - yBefore) < 0.05, `supported cradled mound piece should stay at y=${yBefore}, got ${pTop.y}`);
+
+  // Explicit 1-on-1 vertical column MUST collapse onto the floor under sanitizeLoadedState
+  colony.food = [];
+  const colFloorY = world.getChamberFloorYMM(ch, cx0) - FOOD_REST_OFFSET_MM.seeds;
+  const colBase = mkStoredSeed(cx0, 1.5, colFloorY);
+  const colTop = mkStoredSeed(cx0, 1.5, colFloorY - (2 * getFoodBounds(colBase).ry + 0.012));
+  colony.food.push(colBase, colTop);
+  colony.sanitizeLoadedState(world);
+  assert.equal(foodPiecesOverlap(colBase, colTop, 0), false);
+  const colTopFloor = world.getChamberFloorYMM(ch, colTop.x) - FOOD_REST_OFFSET_MM.seeds;
+  assert.ok(
+    Math.abs(colTop.y - colTopFloor) < 0.15,
+    `1-on-1 vertical stack must collapse onto chamber floor (got y=${colTop.y.toFixed(2)}, floor=${colTopFloor.toFixed(2)})`
+  );
 });
 
 test('Natural nest zoning, food routing away from queen, and forward queen chamber visibility', () => {
@@ -2000,28 +2053,63 @@ test('Physical gravity drops mid-shaft food, undermined seeds, unsupported pile 
   for (let i = 0; i < 30; i++) colony.step(world, 0.05, rng, env);
   assert.ok(Math.abs(digSeed.y - (newFloor - FOOD_REST_OFFSET_MM.seeds)) < 0.15, `expected undermined seed at ${newFloor - FOOD_REST_OFFSET_MM.seeds}, got ${digSeed.y}`);
 
-  // 3. 2-layer pile stays supported while base exists; removing base causes upper piece to fall
+  // 3. Stably cradled 2-layer pile (3-seed triangle + 1 top) stays supported; removing 1 base seed causes upper piece to fall
   const baseY = floorY - FOOD_REST_OFFSET_MM.seeds;
-  const pBase = {
-    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: entX - 4, y: baseY, z: 1.7,
+  const cx3 = entX - 4;
+  const cz3 = 1.2;
+  const mkPileSeed = (x, z) => ({
+    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x, y: world.getChamberFloorYMM(ch, x) - FOOD_REST_OFFSET_MM.seeds, z,
     mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
     ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
-  };
-  const pTop = {
-    id: colony._nextFoodId++, type: FOOD_TYPE.SEEDS, x: entX - 4, y: baseY, z: 1.7,
-    mass: 1, maxMass: 1, carbs: 1, protein: 0.35, water: 0.05,
-    ageSec: 0, spoilSec: 21 * DAY_SEC, evapSec: null, spoiled: false, stored: true, onMidden: false, portable: true, carriedBy: null,
-  };
-  const stackGap = 2 * getFoodBounds(pBase).ry + 0.012;
-  pTop.y = baseY - stackGap;
-  colony.food = [pBase, pTop];
-  assert.equal(foodPiecesOverlap(pBase, pTop, 0), false);
+  });
+  const b1 = mkPileSeed(cx3, cz3);
+  const b2 = mkPileSeed(cx3, cz3);
+  const b3 = mkPileSeed(cx3, cz3);
+  const r1 = getFoodBounds(b1);
+  const r2 = getFoodBounds(b2);
+  const r3 = getFoodBounds(b3);
+  const halfX = (r1.rx + r2.rx) * 0.5 + 0.04;
+  const ux = halfX / (Math.min(r1.rx, r2.rx) + r3.rx);
+  const dzNeed = Math.sqrt(Math.max(0.25, 1 - ux * ux)) * (Math.max(r1.rz, r2.rz) + r3.rz) + 0.06;
+  b1.x = cx3 - halfX; b1.z = cz3 - dzNeed * 0.5;
+  b2.x = cx3 + halfX; b2.z = cz3 - dzNeed * 0.5;
+  b3.x = cx3; b3.z = cz3 + dzNeed * 0.5;
+  for (const bs of [b1, b2, b3]) {
+    bs.y = world.getChamberFloorYMM(ch, bs.x) - FOOD_REST_OFFSET_MM.seeds;
+  }
+  assert.equal(foodPiecesOverlap(b1, b2, 0), false);
+  assert.equal(foodPiecesOverlap(b1, b3, 0), false);
+  assert.equal(foodPiecesOverlap(b2, b3, 0), false);
+  const triBounds = [b1, b2, b3].map((s) => getFoodBounds(s));
+  const centZ = (b1.z + b2.z + b3.z) / 3;
+  const pTop = mkPileSeed(cx3, centZ);
+  const topB = getFoodBounds(pTop);
+  const topFloor = world.getChamberFloorYMM(ch, pTop.x);
+  const topCeil = world.findCeilingYMM(pTop.x, topFloor - 0.6, 16) ?? (ch.y - ch.ry);
+  const settledTop = settleFoodGrainOnPile(pTop, topB, topB.bottomY, topCeil, triBounds, world, null, { maxRollSteps: 48 });
+  assert.ok(settledTop && settledTop.supportedBy !== null, 'expected pTop cradled on 3-seed triangle');
+  pTop.x = settledTop.x;
+  pTop.y = settledTop.simY;
+  pTop.z = settledTop.z;
+  const cradledY = pTop.y;
+  assert.ok(cradledY < baseY - 0.4, `expected cradled pTop elevated above floor (y=${cradledY.toFixed(2)}, base=${baseY.toFixed(2)})`);
+  colony.food = [b1, b2, b3, pTop];
+  for (const b of [b1, b2, b3]) assert.equal(foodPiecesOverlap(b, pTop, 0), false);
   for (let i = 0; i < 10; i++) colony.step(world, 0.05, rng, env);
-  assert.equal(foodPiecesOverlap(pBase, pTop, 0), false);
-  assert.ok(Math.abs(pTop.y - (baseY - stackGap)) < 0.05, `upper piece should remain supported by base (expected ${(baseY - stackGap).toFixed(2)}, got ${pTop.y.toFixed(2)})`);
+  for (const b of [b1, b2, b3]) assert.equal(foodPiecesOverlap(b, pTop, 0), false);
+  assert.ok(Math.abs(pTop.y - cradledY) < 0.05, `cradled upper piece should remain supported (expected ${cradledY.toFixed(2)}, got ${pTop.y.toFixed(2)})`);
+
+  // Removing 1 base seed breaks the cradle -> upper piece rolls off onto the floor
+  colony.food = [b1, b2, pTop];
+  for (let i = 0; i < 40; i++) colony.step(world, 0.05, rng, env);
+  const dropFloor1 = world.getChamberFloorYMM(ch, pTop.x) - FOOD_REST_OFFSET_MM.seeds;
+  assert.ok(Math.abs(pTop.y - dropFloor1) < 0.15, `upper piece should roll onto floor when 1 cradle seed removed, got y=${pTop.y.toFixed(2)} vs floor=${dropFloor1.toFixed(2)}`);
+
+  // Removing all base seeds also keeps upper piece grounded cleanly
   colony.food = [pTop];
   for (let i = 0; i < 20; i++) colony.step(world, 0.05, rng, env);
-  assert.ok(Math.abs(pTop.y - baseY) < 0.1, `upper piece should drop onto floor when base removed, got ${pTop.y}`);
+  const dropFloor2 = world.getChamberFloorYMM(ch, pTop.x) - FOOD_REST_OFFSET_MM.seeds;
+  assert.ok(Math.abs(pTop.y - dropFloor2) < 0.1, `upper piece should stay grounded on floor when base removed, got ${pTop.y}`);
 
   // 4. Uncarried brood and corpse mid-shaft fall cleanly to floor
   const midBrood = {

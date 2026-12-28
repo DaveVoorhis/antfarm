@@ -2,6 +2,7 @@ import { WORLD, SOIL, CASTE, BROOD_STAGE, FOOD_TYPE, ANT_STATE, CARRY, SIM_DEFAU
 import { BIO, FOOD_PRESETS, DAY_SEC, thermalScale } from './biology.mjs';
 import {
   getFoodZ as getSharedFoodZ,
+  getFoodZLimits,
   getBroodZ,
   getCorpseZ,
   getAntBodyRadiusZ,
@@ -20,6 +21,7 @@ import {
   isStepPoseBlocked,
   ellipsoidEllipsoidOverlap,
   computeFoodSupportAt,
+  evaluateFoodStability,
   settleFoodGrainOnPile,
   resolveFoodCollisions,
   resolveFallingObjectAgainstAnts,
@@ -543,7 +545,7 @@ export class Colony {
         if (b) existingBounds.push(b);
       }
     }
-    const zSlots = [1.75, 1.35, 2.15, 0.75];
+    const zSlots = [1.75, 1.15, 2.30, 0.45, -0.35, -1.20, -2.05];
     let best = null;
     let bestScore = Infinity;
 
@@ -572,6 +574,9 @@ export class Colony {
       let chosenZ = 1.75;
       let fy = baseY;
       let foundOpen = false;
+      let foundStableSup = false;
+      let bestStableSupY = -Infinity;
+      let bestStableSupZ = 1.75;
       let bestSupY = -Infinity;
       let bestSupZ = 1.75;
       for (const cz of zSlots) {
@@ -587,12 +592,23 @@ export class Colony {
           foundOpen = true;
           break;
         }
-        if (sup.simY > bestSupY) {
+        const stab = evaluateFoodStability(probe, pBounds, sup, existingBounds, world, 0.10);
+        if (stab.stable) {
+          if (sup.simY > bestStableSupY) {
+            bestStableSupY = sup.simY;
+            bestStableSupZ = cz;
+            foundStableSup = true;
+          }
+        } else if (sup.simY > bestSupY) {
           bestSupY = sup.simY;
           bestSupZ = cz;
         }
       }
-      if (!foundOpen && bestSupY > -Infinity) {
+      if (!foundOpen && foundStableSup) {
+        fy = bestStableSupY;
+        chosenZ = bestStableSupZ;
+        foundOpen = true;
+      } else if (!foundOpen && bestSupY > -Infinity) {
         fy = bestSupY;
         chosenZ = bestSupZ;
         foundOpen = true;
@@ -616,10 +632,12 @@ export class Colony {
         world.isSolidMM(cx + 1.4, floorY - WORKER_FOOT_MM)
           ? 12.0
           : 0;
+      const unstablePenalty = !foundOpen && !foundStableSup ? 18.0 : 0;
       const layerPenalty = Math.max(0, baseY - fy) * 1.4;
       const score =
         localCount * 3.0 +
         layerPenalty +
+        unstablePenalty +
         Math.abs(cx - chamber.x) * 0.06 +
         queenPenalty +
         ledgePenalty +
@@ -803,7 +821,9 @@ export class Colony {
       const spot = this._findChamberStorageSpot(world, destChamber, foodType, rng, ant.carryingId);
       const standX = this._standXForSpot(world, spot.x, spot.floorY, destChamber);
       ant._depositSpotX = spot.x;
-      ant._depositSpotZ = clamp(1.3 + ((Math.abs((ant.carryingId || 1) * 17) % 10) / 10) * 0.95, 1.3, 2.25);
+      ant._depositSpotZ = Number.isFinite(spot.z)
+        ? spot.z
+        : clamp(1.3 + ((Math.abs((ant.carryingId || 1) * 17) % 10) / 10) * 0.95, 1.3, 2.25);
       this._setDestination(ant, standX, spot.floorY - WORKER_FOOT_MM, world);
     } else {
       ant._depositSpotX = null;
@@ -1212,7 +1232,7 @@ export class Colony {
     for (let i = 0; i < preset.count; i++) {
       const offsetX =
         preset.spreadMM > 0
-          ? (i - (preset.count - 1) / 2) * (preset.spreadMM / Math.max(1, preset.count - 1)) * 2 +
+          ? (i - (preset.count - 1) / 2) * (preset.spreadMM / Math.max(1, preset.count - 1)) * 1.35 +
             rng.range(-0.9, 0.9)
           : 0;
       const rawX = clampedX + offsetX;
@@ -1296,7 +1316,7 @@ export class Colony {
     if (type !== FOOD_TYPE.WATER) {
       resolveFoodCollisions(this, world, {
         settleIds: new Set(created.map((c) => c.id)),
-        maxRollSteps: 16,
+        maxRollSteps: 48,
       });
       resolvePhysicalCollisions(this, world, 0.1, { iterations: 16 });
     }
@@ -1718,22 +1738,28 @@ export class Colony {
     const MAX_VY = 90;
     let anyMoved = false;
 
-    const uncarriedFood = this.food
-      .filter((f) => (f.carriedBy === null || f.carriedBy === undefined) && f.type !== FOOD_TYPE.WATER)
-      .sort((a, b) => b.y - a.y || a.id - b.id);
+    const uncarriedFood = [];
+    for (const f of this.food) {
+      if ((f.carriedBy !== null && f.carriedBy !== undefined) || f.type === FOOD_TYPE.WATER) continue;
+      const b = getFoodBounds(f);
+      if (b) uncarriedFood.push({ f, bounds: b });
+    }
+    uncarriedFood.sort((a, b) => b.bounds.y - a.bounds.y || a.f.id - b.f.id);
 
     if (!this._foodSettleSig) this._foodSettleSig = new Map();
-    const liveIds = new Set(uncarriedFood.map((f) => f.id));
+    const liveIds = new Set(uncarriedFood.map((e) => e.f.id));
     for (const k of this._foodSettleSig.keys()) {
       if (!liveIds.has(k)) this._foodSettleSig.delete(k);
     }
 
     const dishBox = getWaterDishBox(world);
     const processedBounds = [];
+    const processedIds = new Set();
+    const allBoundsById = new Map(uncarriedFood.map((e) => [e.f.id, e.bounds]));
 
-    for (const f of uncarriedFood) {
-      let bounds = getFoodBounds(f);
-      if (!bounds) continue;
+    for (const entry of uncarriedFood) {
+      const f = entry.f;
+      let bounds = entry.bounds;
       const restOff = this._foodRestOffsetMM(f.type);
       const onClosedSurface =
         !f.stored && !world.isOpenShaftMouthAt(f.x) && f.y <= world.getSurfaceYMM(f.x) + 2.5;
@@ -1808,7 +1834,7 @@ export class Colony {
                   world,
                   dishBox,
                   {
-                    maxRollSteps: Math.max(2, Math.round(moveDt * 24)),
+                    maxRollSteps: Math.max(4, Math.round(moveDt * 48)),
                     forceSurfaceFloor: onClosedSurface,
                   }
                 );
@@ -1834,7 +1860,7 @@ export class Colony {
             world,
             dishBox,
             {
-              maxRollSteps: 6,
+              maxRollSteps: 12,
               forceSurfaceFloor: onClosedSurface,
             }
           );
@@ -1852,20 +1878,34 @@ export class Colony {
           if (f._vy !== undefined) delete f._vy;
           if (f._falling !== undefined) delete f._falling;
           if (sup && sup.supportedBy !== null && !sup.supportedByFalling) {
+            const restSup = [...processedBounds];
+            for (const ob of allBoundsById.values()) {
+              if (processedIds.has(ob.ref.id) || ob.ref.id === f.id || ob.ref?._falling) continue;
+              if (Math.abs(ob.x - f.x) > 8.5) continue;
+              if (ob.bottomY < bounds.topY - 0.08) continue;
+              const ax = bounds.rx + ob.rx + 0.012;
+              const az = bounds.rz + ob.rz + 0.012;
+              const ux = (f.x - ob.x) / ax;
+              const uz = (bounds.z - ob.z) / az;
+              if (ux * ux + uz * uz >= 1.0) {
+                restSup.push(ob);
+              }
+            }
+            const restLocalSup = restSup.filter((b) => Math.abs(b.x - f.x) <= 7.0);
             let sum = 0;
-            for (const b of localSup) sum += b.x + b.y + b.z;
-            const sig = `${Math.round(f.x * 100)},${Math.round(f.y * 100)},${Math.round(bounds.z * 100)}|${localSup.length}|${Math.round(sum * 100)}`;
+            for (const b of restLocalSup) sum += b.x + b.y + b.z + b.rx + b.ry + b.rz;
+            const sig = `${Math.round(f.x * 100)},${Math.round(f.y * 100)},${Math.round(bounds.z * 100)}|${restLocalSup.length}|${Math.round(sum * 100)}`;
             if (this._foodSettleSig.get(f.id) !== sig) {
               const settled = settleFoodGrainOnPile(
                 f,
                 bounds,
                 bounds.bottomY,
                 ceilY,
-                processedBounds,
+                restSup,
                 world,
                 dishBox,
                 {
-                  maxRollSteps: Math.max(1, Math.round(moveDt * 20)),
+                  maxRollSteps: Math.max(4, Math.round(moveDt * 48)),
                   forceSurfaceFloor: onClosedSurface,
                 }
               );
@@ -1916,7 +1956,11 @@ export class Colony {
       }
 
       const finalBounds = getFoodBounds(f);
-      if (finalBounds) processedBounds.push(finalBounds);
+      if (finalBounds) {
+        processedBounds.push(finalBounds);
+        processedIds.add(f.id);
+        allBoundsById.set(f.id, finalBounds);
+      }
     }
 
     const stepSimpleGravity = (list, restOff, isCorpse = false) => {
@@ -4709,7 +4753,7 @@ export class Colony {
           dist(ant.x, ant.y, ant.targetX, ant.targetY) < 1.8;
 
         let arrivedChamberCenter = false;
-        if (destChamber && !arrivedTargetInChamber) {
+        if (destChamber && !arrivedTargetInChamber && !(ant._retargetDropCount > 0)) {
           const centerFloorY = world.getChamberFloorYMM(destChamber, destChamber.x) - WORKER_FOOT_MM;
           if (dist(ant.x, ant.y, destChamber.x, centerFloorY) < 2.4) {
             const cMinX = destChamber.x - destChamber.rx * 0.68;
@@ -4793,10 +4837,52 @@ export class Colony {
                   ((x < qSpan.minX - 1.4 || x > qSpan.maxX + 1.4) && Math.abs(x - queen.x) >= 4.2);
                 const clearOfQueen = isSpotClearOfQueen(jawX);
                 const hitFallbackCap = (ant._retargetDropCount || 0) >= 2 || ant.stateTimer <= 4;
+                let jawUnstable = false;
+                if (aheadClear && clearOfQueen && nearCount < 3) {
+                  const zLimPreview = getFoodZLimits(f);
+                  const dropZ = clamp(ant.z ?? 1.75, zLimPreview.minZ, zLimPreview.maxZ);
+                  const previewItem = { ...f, x: jawX, y: aheadBaseY, z: dropZ, stored: true, carriedBy: null };
+                  const previewBounds = getFoodBounds(previewItem);
+                  if (previewBounds) {
+                    const localExisting = [];
+                    for (const o of this.food) {
+                      if (
+                        o.id === f.id ||
+                        o.carriedBy !== null ||
+                        o.type === FOOD_TYPE.WATER ||
+                        (o.mass ?? 0) <= 0.01 ||
+                        Math.abs(o.x - jawX) > 5.0
+                      ) {
+                        continue;
+                      }
+                      const ob = getFoodBounds(o);
+                      if (ob) localExisting.push(ob);
+                    }
+                    const jawCeilY = world.findCeilingYMM(jawX, aheadBaseY, 12) ?? (destChamber.y - destChamber.ry);
+                    const jawSup = computeFoodSupportAt(
+                      previewItem,
+                      previewBounds,
+                      jawX,
+                      dropZ,
+                      aheadFloorY,
+                      jawCeilY,
+                      localExisting,
+                      world,
+                      getWaterDishBox(world)
+                    );
+                    if (
+                      !jawSup ||
+                      (jawSup.supportedBy !== null &&
+                        !evaluateFoodStability(previewItem, previewBounds, jawSup, localExisting, world, 0.08).stable)
+                    ) {
+                      jawUnstable = true;
+                    }
+                  }
+                }
 
                 let placeX = null;
                 let placeY = null;
-                if (aheadClear && clearOfQueen && nearCount < 3) {
+                if (aheadClear && clearOfQueen && nearCount < 3 && !jawUnstable) {
                   placeX = jawX;
                   placeY = aheadBaseY - Math.floor(nearCount / 3) * 0.62;
                   if (world.isSolidMM(placeX, placeY)) placeY = aheadBaseY;
@@ -4847,6 +4933,7 @@ export class Colony {
                     // Physically walk over to the open spot carrying the piece in her jaws!
                     ant._retargetDropCount = (ant._retargetDropCount || 0) + 1;
                     ant._depositSpotX = spot.x;
+                    if (Number.isFinite(spot.z)) ant._depositSpotZ = spot.z;
                     const standX = this._standXForSpot(world, spot.x, spot.floorY, destChamber);
                     this._setDestination(ant, standX, spot.floorY - WORKER_FOOT_MM, world);
                     break;
@@ -4857,11 +4944,12 @@ export class Colony {
                 f.stored = Boolean(destChamber || underground);
                 f.x = placeX;
                 f.y = placeY;
-                f.z = clamp(ant.z ?? 1.75, -2.8, 2.8);
+                const zLim = getFoodZLimits(f);
+                f.z = clamp(ant.z ?? 1.75, zLim.minZ, zLim.maxZ);
                 resolveFoodCollisions(this, world, {
                   settleIds: new Set([f.id]),
-                  maxRollSteps: 4,
-                  maxHorizontalDrift: Math.max(0, Math.min(2.0, 2.90 - Math.abs(placeX - ant.x))),
+                  maxRollSteps: 8,
+                  maxHorizontalDrift: Math.max(0, Math.min(2.0, 2.75 - Math.abs(placeX - ant.x))),
                   maxZDrift: 0.25,
                 });
                 ant.pauseKind = 5;
@@ -4903,7 +4991,7 @@ export class Colony {
                 }
                 resolveFoodCollisions(this, world, {
                   settleIds: new Set([f.id]),
-                  maxRollSteps: 4,
+                  maxRollSteps: 8,
                   maxHorizontalDrift: 2.0,
                   maxZDrift: 0.25,
                 });
@@ -9998,11 +10086,11 @@ export class Colony {
     for (const b of this.brood) {
       settleItem(b, 0.55);
     }
-    resolveFoodCollisions(this, world, { maxRollSteps: 16 });
+    resolveFoodCollisions(this, world, { maxRollSteps: 48 });
     for (let i = 0; i < 20; i++) {
       if (!this._stepEntityGravity(world, 0.5)) break;
     }
-    resolveFoodCollisions(this, world, { maxRollSteps: 8 });
+    resolveFoodCollisions(this, world, { maxRollSteps: 24 });
     if (queen && queen.state !== ANT_STATE.DEAD) {
       const wasNearTarget = dist(queen.x, queen.y, queen.targetX, queen.targetY) < 2.0;
       this._constrainBodyInOpenAir(queen, world, 0);

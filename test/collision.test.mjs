@@ -9,6 +9,7 @@ import { FOOD_REST_OFFSET_MM } from '../public/js/food-visuals.js';
 import {
   getAntBodySpheres,
   getFoodBounds,
+  getFoodZLimits,
   getBroodBounds,
   getCorpseBounds,
   getWaterDishBox,
@@ -17,7 +18,10 @@ import {
   antsOverlap,
   antOverlapsWaterDish,
   foodPiecesOverlap,
-  ellipsoidEllipsoidOverlap,
+  computeFoodSupportAt,
+  evaluateFoodStability,
+  settleFoodGrainOnPile,
+  resolveFoodCollisions,
   resolvePhysicalCollisions,
 } from '../src/sim/collision.mjs';
 
@@ -1001,8 +1005,11 @@ test('Surface seed piling: repeated drops form multi-layer non-overlapping mound
 
   let maxHeight = 0;
   let elevatedCount = 0;
+  let highCount = 0;
   let baseCount = 0;
   const allBounds = colony.food.map((f) => ({ f, b: getFoodBounds(f) }));
+  const rawBounds = allBounds.map((e) => e.b);
+  const dishBox = getWaterDishBox(world);
 
   for (const { f, b } of allBounds) {
     assert.ok(b, `missing bounds for seed #${f.id}`);
@@ -1016,30 +1023,37 @@ test('Surface seed piling: repeated drops form multi-layer non-overlapping mound
       );
     }
     if (heightAboveSand > maxHeight) maxHeight = heightAboveSand;
-    if (heightAboveSand > 0.8) elevatedCount++;
+    if (heightAboveSand > 0.5) elevatedCount++;
+    if (heightAboveSand > 0.8) highCount++;
     if (Math.abs(heightAboveSand) <= 0.12) baseCount++;
 
-    // Every elevated seed must rest on at least one lower seed within 0.08 mm (no floating)
+    // Every elevated seed must be stably cradled by >= 2 grains (no floating, no 1-on-1 columns, no overhangs)
     if (heightAboveSand > 0.15) {
-      let supported = false;
-      for (const other of allBounds) {
-        if (other.f.id === f.id || other.b.y <= b.y) continue;
-        if (ellipsoidEllipsoidOverlap(b, other.b, 0.08)) {
-          supported = true;
-          break;
-        }
-      }
-      assert.equal(
-        supported,
-        true,
+      const others = rawBounds.filter((o) => o.ref?.id !== f.id);
+      const sup = computeFoodSupportAt(f, b, b.x, b.z, b.bottomY, null, others, world, dishBox, {
+        forceSurfaceFloor: true,
+      });
+      assert.ok(
+        sup && sup.supportedBy !== null,
         `elevated seed #${f.id} (h=${heightAboveSand.toFixed(2)}mm at x=${f.x.toFixed(2)},y=${f.y.toFixed(2)},z=${f.z.toFixed(2)}) is floating without support`
+      );
+      const stab = evaluateFoodStability(f, b, { x: b.x, cy: b.y, z: b.z, supportedBy: sup.supportedBy }, others, world, 0.10);
+      assert.ok(
+        stab.grainCount >= 2,
+        `elevated seed #${f.id} (h=${heightAboveSand.toFixed(2)}mm) sits on only ${stab.grainCount} grain(s) (vertical column)`
+      );
+      assert.equal(
+        stab.stable,
+        true,
+        `elevated seed #${f.id} (h=${heightAboveSand.toFixed(2)}mm) is not stably cradled (grainCount=${stab.grainCount}, maxGap=${stab.maxGap?.toFixed(2)})`
       );
     }
   }
 
-  assert.ok(baseCount >= 4, `expected base seeds resting on sand, got ${baseCount}`);
-  assert.ok(elevatedCount >= 4, `expected multiple elevated piled seeds (>0.8mm), got ${elevatedCount}`);
-  assert.ok(maxHeight >= 2.0, `expected mound peak height >= 2.0mm above sand, got ${maxHeight.toFixed(2)}mm`);
+  assert.ok(baseCount >= 10, `expected base seeds resting on sand, got ${baseCount}`);
+  assert.ok(elevatedCount >= 8, `expected multiple elevated piled seeds (>0.5mm), got ${elevatedCount}`);
+  assert.ok(highCount >= 6, `expected multiple upper piled seeds (>0.8mm), got ${highCount}`);
+  assert.ok(maxHeight >= 1.35, `expected mound peak height >= 1.35mm above sand, got ${maxHeight.toFixed(2)}mm`);
 });
 
 test('Falling food non-penetration (CCD): stacked mid-air drops never pass through each other and collapse when base removed', () => {
@@ -1180,14 +1194,19 @@ test('Surface ants traverse and harvest from a tall seed pile with zero overlaps
   forager.stateTimer = 80;
 
   let picked = false;
+  let passerMaxX = passer.x;
   for (let t = 0; t < 200; t++) {
     colony.step(world, 0.05, rng, env, 1_700_000_000_000 + t * 50);
     const err = checkAllOverlaps(colony, world, t, 'ant-on-pile');
     assert.equal(err, null, err || '');
+    if (passer.x > passerMaxX) passerMaxX = passer.x;
     if (forager.carrying === CARRY.SEED) picked = true;
   }
 
-  assert.ok(passer.x > pileX + 10, `expected passer to cross seed pile cleanly, x=${passer.x.toFixed(2)}`);
+  assert.ok(
+    passerMaxX > pileX + 10,
+    `expected passer to cross seed pile cleanly, maxX=${passerMaxX.toFixed(2)}, endX=${passer.x.toFixed(2)}`
+  );
   assert.equal(picked, true, 'expected forager to pick up a seed from the pile with zero overlaps');
 });
 
@@ -1197,13 +1216,13 @@ test('Checkpoint sanitizeLoadedState preserves surface seed pile height with zer
   colony.ants = [];
 
   const pileX = world.entranceX + 40;
-  for (let d = 0; d < 6; d++) {
+  for (let d = 0; d < 8; d++) {
     colony.addFood(world, FOOD_TYPE.SEEDS, pileX, rng);
   }
   const peakBefore = Math.max(
     ...colony.food.map((f) => world.getSurfaceYMM(f.x) - FOOD_REST_OFFSET_MM.seeds - f.y)
   );
-  assert.ok(peakBefore >= 1.5, `expected pre-save pile peak >= 1.5mm, got ${peakBefore.toFixed(2)}mm`);
+  assert.ok(peakBefore >= 1.35, `expected pre-save pile peak >= 1.35mm, got ${peakBefore.toFixed(2)}mm`);
 
   const saved = colony.serialize();
   const restored = new Colony();
@@ -1214,5 +1233,211 @@ test('Checkpoint sanitizeLoadedState preserves surface seed pile height with zer
   const peakAfter = Math.max(
     ...restored.food.map((f) => world.getSurfaceYMM(f.x) - FOOD_REST_OFFSET_MM.seeds - f.y)
   );
-  assert.ok(peakAfter >= 1.5, `expected sanitized pile peak >= 1.5mm (not flattened), got ${peakAfter.toFixed(2)}mm`);
+  assert.ok(
+    Math.abs(peakAfter - peakBefore) < 0.05,
+    `expected sanitized pile peak preserved (${peakBefore.toFixed(2)}mm vs ${peakAfter.toFixed(2)}mm)`
+  );
+  const dishBox = getWaterDishBox(world);
+  const restoredBounds = restored.food.map((f) => getFoodBounds(f));
+  for (const b of restoredBounds) {
+    const f = b.ref;
+    const h = world.getSurfaceYMM(f.x) - FOOD_REST_OFFSET_MM.seeds - f.y;
+    if (h <= 0.15) continue;
+    const others = restoredBounds.filter((o) => o.ref.id !== f.id);
+    const sup = computeFoodSupportAt(f, b, b.x, b.z, b.bottomY, null, others, world, dishBox, {
+      forceSurfaceFloor: true,
+    });
+    const stab = evaluateFoodStability(f, b, { x: b.x, cy: b.y, z: b.z, supportedBy: sup?.supportedBy || null }, others, world, 0.10);
+    assert.equal(stab.stable, true, `sanitized elevated seed #${f.id} must remain stably cradled`);
+    assert.ok(stab.grainCount >= 2, `sanitized elevated seed #${f.id} must rest on >= 2 grains`);
+  }
+});
+
+test('Food items pile naturally in 3D cradles and never stack in impossible vertical columns', () => {
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const makeFood = (colony, type, x, y, z, stored = false) => ({
+    id: colony._nextFoodId++,
+    type,
+    x,
+    y,
+    z,
+    mass: type === FOOD_TYPE.BREAD ? 0.75 : type === FOOD_TYPE.CHAFF ? 0.45 : 1.0,
+    maxMass: type === FOOD_TYPE.BREAD ? 0.75 : type === FOOD_TYPE.CHAFF ? 0.45 : 1.0,
+    carbs: 1.0,
+    protein: 0.35,
+    water: 0.05,
+    ageSec: 0,
+    spoilSec: 21 * DAY_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored,
+    onMidden: false,
+    portable: true,
+    carriedBy: null,
+  });
+
+  // 1. 2-, 3-, and 4-high vertical drops at exact same (x, z) collapse onto the floor for all solid food types
+  for (const type of [FOOD_TYPE.SEEDS, FOOD_TYPE.PROTEIN, FOOD_TYPE.BREAD, FOOD_TYPE.CHAFF]) {
+    for (const count of [2, 3, 4]) {
+      const { rng, world, colony } = makeStarter(30300 + count);
+      colony.digTips = [];
+      colony.ants = [];
+      const x = world.entranceX + 40;
+      const floorY = world.getSurfaceYMM(x);
+      const restOff = FOOD_REST_OFFSET_MM[type];
+      colony.food = [];
+      for (let i = 0; i < count; i++) {
+        colony.food.push(makeFood(colony, type, x, floorY - 3 - i * 3, 0, false));
+      }
+      for (let t = 0; t < 120; t++) {
+        colony.step(world, 0.05, rng, env);
+        const err = checkAllOverlaps(colony, world, t, `vertical-${type}-${count}`);
+        assert.equal(err, null, err || '');
+      }
+      for (const f of colony.food) {
+        const h = world.getSurfaceYMM(f.x) - restOff - f.y;
+        assert.ok(
+          h < 0.15,
+          `${type} ${count}-high vertical drop item #${f.id} stayed stacked at h=${h.toFixed(2)}mm (x=${f.x.toFixed(2)}, z=${f.z.toFixed(2)})`
+        );
+      }
+    }
+  }
+
+  // 2. 2-high 1-on-1 stack pressed against the front glass wall (z = maxZ) still topples sideways onto the floor
+  {
+    const { rng, world, colony } = makeStarter(30401);
+    colony.digTips = [];
+    colony.ants = [];
+    const x = world.entranceX + 40;
+    const surfY = world.getSurfaceYMM(x);
+    const base = makeFood(colony, FOOD_TYPE.SEEDS, x, surfY - FOOD_REST_OFFSET_MM.seeds, 0, false);
+    const zLim = getFoodZLimits(base);
+    base.z = zLim.maxZ;
+    const top = makeFood(colony, FOOD_TYPE.SEEDS, x, base.y - (2 * getFoodBounds(base).ry + 0.012), zLim.maxZ, false);
+    colony.food = [base, top];
+    for (let t = 0; t < 80; t++) {
+      colony.step(world, 0.05, rng, env);
+      const err = checkAllOverlaps(colony, world, t, 'glass-wall-stack');
+      assert.equal(err, null, err || '');
+    }
+    const hTop = world.getSurfaceYMM(top.x) - FOOD_REST_OFFSET_MM.seeds - top.y;
+    assert.ok(hTop < 0.15, `glass-wall 1-on-1 stack must topple sideways onto sand, got h=${hTop.toFixed(2)}mm`);
+  }
+
+  // 3. 6 repeated addFood(PROTEIN) batches at the same x: zero overlaps, zero single-grain columns, all elevated pieces cradled
+  {
+    const { rng, world, colony } = makeStarter(30402);
+    colony.digTips = [];
+    colony.ants = [];
+    const x = world.entranceX + 42;
+    for (let d = 0; d < 6; d++) {
+      colony.addFood(world, FOOD_TYPE.PROTEIN, x, rng);
+      const err = checkAllOverlaps(colony, world, d, `protein-drop-${d}`);
+      assert.equal(err, null, err || '');
+    }
+    for (let t = 0; t < 80; t++) {
+      colony.step(world, 0.05, rng, env);
+      const err = checkAllOverlaps(colony, world, t, 'protein-settle');
+      assert.equal(err, null, err || '');
+    }
+    const dishBox = getWaterDishBox(world);
+    const boundsList = colony.food.map((f) => getFoodBounds(f));
+    for (const b of boundsList) {
+      const f = b.ref;
+      const h = world.getSurfaceYMM(f.x) - FOOD_REST_OFFSET_MM.protein - f.y;
+      if (h <= 0.15) continue;
+      const others = boundsList.filter((o) => o.ref.id !== f.id);
+      const sup = computeFoodSupportAt(f, b, b.x, b.z, b.bottomY, null, others, world, dishBox, {
+        forceSurfaceFloor: true,
+      });
+      const stab = evaluateFoodStability(f, b, { x: b.x, cy: b.y, z: b.z, supportedBy: sup?.supportedBy || null }, others, world, 0.10);
+      assert.ok(stab.grainCount >= 2, `protein #${f.id} (h=${h.toFixed(2)}mm) perched on only ${stab.grainCount} grain(s)`);
+      assert.equal(stab.stable, true, `protein #${f.id} (h=${h.toFixed(2)}mm) is not stably cradled`);
+    }
+  }
+
+  // 4. Genuine 3-seed base cradle + 1 upper seed stays elevated; removing ANY ONE base seed collapses upper seed to floor
+  for (let removeIdx = 0; removeIdx < 3; removeIdx++) {
+    const { rng, world, colony } = makeStarter(30410 + removeIdx);
+    colony.digTips = [];
+    colony.ants = [];
+    const cx = world.entranceX + 40;
+    const b1 = makeFood(colony, FOOD_TYPE.SEEDS, cx - 0.95, world.getSurfaceYMM(cx - 0.95) - FOOD_REST_OFFSET_MM.seeds, -0.65, false);
+    const b2 = makeFood(colony, FOOD_TYPE.SEEDS, cx + 0.95, world.getSurfaceYMM(cx + 0.95) - FOOD_REST_OFFSET_MM.seeds, -0.65, false);
+    const b3 = makeFood(colony, FOOD_TYPE.SEEDS, cx, world.getSurfaceYMM(cx) - FOOD_REST_OFFSET_MM.seeds, 0.72, false);
+    const tri = [b1, b2, b3];
+    const triBounds = tri.map((s) => getFoodBounds(s));
+    const top = makeFood(colony, FOOD_TYPE.SEEDS, cx, world.getSurfaceYMM(cx) - FOOD_REST_OFFSET_MM.seeds, -0.15, false);
+    const settled = settleFoodGrainOnPile(
+      top,
+      getFoodBounds(top),
+      world.getSurfaceYMM(cx) - FOOD_REST_OFFSET_MM.seeds,
+      null,
+      triBounds,
+      world,
+      getWaterDishBox(world),
+      { maxRollSteps: 28, forceSurfaceFloor: true }
+    );
+    assert.ok(settled && settled.supportedBy !== null, 'expected upper seed cradled on 3-seed triangle');
+    top.x = settled.x;
+    top.y = settled.simY;
+    top.z = settled.z;
+    const initY = top.y;
+    colony.food = [...tri, top];
+    for (let t = 0; t < 20; t++) {
+      colony.step(world, 0.05, rng, env);
+      assert.equal(checkAllOverlaps(colony, world, t, `cradle-hold-${removeIdx}`), null);
+    }
+    assert.ok(Math.abs(top.y - initY) < 0.05, `3-seed cradle must hold top seed stably (expected ${initY.toFixed(2)}, got ${top.y.toFixed(2)})`);
+
+    colony.food = [...tri.filter((_, idx) => idx !== removeIdx), top];
+    for (let t = 0; t < 60; t++) {
+      colony.step(world, 0.05, rng, env);
+      assert.equal(checkAllOverlaps(colony, world, t, `cradle-drop-${removeIdx}`), null);
+    }
+    const hTop = world.getSurfaceYMM(top.x) - FOOD_REST_OFFSET_MM.seeds - top.y;
+    assert.ok(hTop < 0.15, `removing base seed #${removeIdx} must collapse top seed to floor, got h=${hTop.toFixed(2)}mm`);
+  }
+
+  // 5. Granary chamber with 24 stored seeds at chamber center forms a natural cradled pile with zero single-grain columns
+  {
+    const { rng, world, colony } = makeStarter(30420);
+    colony.digTips = [];
+    colony.ants = [];
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+    const granary = world.carveChamber('granary', entX + 20, entY + 34, 15, 6.4, false);
+    world.recomputeSurfaceProfile();
+    colony.food = [];
+    for (let i = 0; i < 24; i++) {
+      const fx = granary.x + rng.range(-3.0, 3.0);
+      const fy = world.getChamberFloorYMM(granary, fx) - FOOD_REST_OFFSET_MM.seeds;
+      colony.food.push(makeFood(colony, FOOD_TYPE.SEEDS, fx, fy, rng.range(-1.5, 2.0), true));
+      resolveFoodCollisions(colony, world, {
+        settleIds: new Set([colony.food[colony.food.length - 1].id]),
+        maxRollSteps: 28,
+      });
+    }
+    for (let t = 0; t < 80; t++) {
+      colony.step(world, 0.05, rng, env);
+      const err = checkAllOverlaps(colony, world, t, 'granary-pile');
+      assert.equal(err, null, err || '');
+    }
+    const dishBox = getWaterDishBox(world);
+    const boundsList = colony.food.map((f) => getFoodBounds(f));
+    for (const b of boundsList) {
+      const f = b.ref;
+      const floorY = world.getChamberFloorYMM(granary, f.x);
+      const h = floorY - FOOD_REST_OFFSET_MM.seeds - f.y;
+      if (h <= 0.15) continue;
+      const ceilY = world.findCeilingYMM(f.x, Math.min(floorY - 0.5, f.y), 24);
+      const others = boundsList.filter((o) => o.ref.id !== f.id);
+      const sup = computeFoodSupportAt(f, b, b.x, b.z, b.bottomY, ceilY, others, world, dishBox);
+      const stab = evaluateFoodStability(f, b, { x: b.x, cy: b.y, z: b.z, supportedBy: sup?.supportedBy || null }, others, world, 0.10);
+      assert.ok(stab.grainCount >= 2, `granary seed #${f.id} (h=${h.toFixed(2)}mm) perched on only ${stab.grainCount} grain(s)`);
+      assert.equal(stab.stable, true, `granary seed #${f.id} (h=${h.toFixed(2)}mm) is not stably cradled`);
+    }
+  }
 });
