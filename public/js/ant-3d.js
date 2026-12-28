@@ -1184,6 +1184,10 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         fl: facingLeft,
         surfBlend: visStateById.get(ant.id)?.surfBlend ?? (ant.sf || 0),
         localTurn: null,
+        prevX: ant.x,
+        prevY: ant.y,
+        prevZ: ant.z ?? 0,
+        travelYaw: 0,
       });
     } else {
       const cached = turnCacheById.get(ant.id);
@@ -1205,20 +1209,45 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
 
       let vis = visStateById.get(ant.id);
       if (!vis) {
-        vis = { yaw: baseYaw, roll: targetRoll, fl: facingLeft, surfBlend: ant.sf || 0, localTurn: null };
+        vis = {
+          yaw: baseYaw,
+          roll: targetRoll,
+          fl: facingLeft,
+          surfBlend: ant.sf || 0,
+          localTurn: null,
+          prevX: ant.x,
+          prevY: ant.y,
+          prevZ: ant.z ?? 0,
+          travelYaw: 0,
+        };
         visStateById.set(ant.id, vis);
       } else if (vis.fl !== facingLeft && !isDead) {
-        const ltSign = (ant.z ?? 0) > 0 ? 1 : -1;
-        vis.localTurn = {
-          t: 0,
-          dur: isQueen ? 1.15 : 0.72,
-          fromFl: vis.fl,
-          fromRoll: vis.roll,
-          toRoll: targetRoll,
-          turnSign: ltSign,
-        };
-        vis.fl = facingLeft;
+        const onGlassNow = Math.abs(vis.surfBlend ?? (ant.sf || 0)) > 0.65 && (ant.sf === 1 || ant.sf === -1);
+        if (onGlassNow) {
+          vis.fl = facingLeft;
+          vis.yaw = baseYaw;
+          vis.roll = targetRoll;
+          vis.localTurn = null;
+        } else {
+          const ltSign = (ant.z ?? 0) > 0 ? 1 : -1;
+          vis.localTurn = {
+            t: 0,
+            dur: isQueen ? 1.15 : 0.72,
+            fromFl: vis.fl,
+            fromRoll: vis.roll,
+            toRoll: targetRoll,
+            turnSign: ltSign,
+          };
+          vis.fl = facingLeft;
+        }
       }
+
+      const dxVis = ant.x - (vis.prevX ?? ant.x);
+      const dyVis = ant.y - (vis.prevY ?? ant.y);
+      const dzVis = (ant.z ?? 0) - (vis.prevZ ?? (ant.z ?? 0));
+      vis.prevX = ant.x;
+      vis.prevY = ant.y;
+      vis.prevZ = ant.z ?? 0;
 
       if (vis.localTurn && !isDead) {
         const lt = vis.localTurn;
@@ -1242,6 +1271,7 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         yawGaster = yawThorax - turnYawDir * gasterLag;
         vis.yaw = yawThorax;
         vis.roll = simRoll;
+        vis.travelYaw = 0;
         localTurnActive = true;
         if (lt.t >= 1) {
           vis.yaw = baseYaw;
@@ -1255,13 +1285,31 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         vis.fl = facingLeft;
         simRoll = vis.roll;
 
+        let targetTravelYaw = 0;
+        if (
+          !isDead &&
+          Math.abs(vis.surfBlend ?? 0) < 0.25 &&
+          dt > 0.002 &&
+          dt < 0.09 &&
+          Math.hypot(dxVis, dyVis, dzVis) < 4.0
+        ) {
+          const vx = dxVis / dt;
+          const vy = dyVis / dt;
+          const vz = dzVis / dt;
+          const fwdSpeed = vx * Math.cos(angle) + vy * Math.sin(angle);
+          if (fwdSpeed > 0.7 && Math.abs(vz) > 0.22 && Math.abs(ant.z ?? 0) < 3.3) {
+            targetTravelYaw = clamp((facingLeft ? 1 : -1) * Math.atan2(vz, Math.max(1.4, fwdSpeed)), -0.42, 0.42);
+          }
+        }
+        vis.travelYaw = (vis.travelYaw ?? 0) + (targetTravelYaw - (vis.travelYaw ?? 0)) * Math.min(1, dt * 8.0);
+
         const scanAmp = pa === 1 ? 0.42 : pa === 2 ? (isQueen ? 0.04 : 0.08) : !moving && !isDead ? 0.06 : 0;
         const scanRate = pa === 1 ? 4.2 : pa === 2 ? (isQueen ? 3.5 : 7.5) : 1.05;
         const idleScan = !isDead && scanAmp > 0 ? Math.sin(timeSec * scanRate + ant.id * 1.9) * scanAmp : 0;
         const thoraxScan = !isDead && pa === 1 ? Math.sin(timeSec * 2.1 + ant.id * 1.9) * 0.08 : 0;
-        yawThorax = vis.yaw + thoraxScan;
-        yawGaster = vis.yaw;
-        yawHead = vis.yaw + idleScan;
+        yawThorax = vis.yaw + thoraxScan + (isDead ? 0 : vis.travelYaw);
+        yawGaster = vis.yaw + (isDead ? 0 : vis.travelYaw * 0.85);
+        yawHead = vis.yaw + idleScan + (isDead ? 0 : vis.travelYaw * 1.15);
       }
     }
 

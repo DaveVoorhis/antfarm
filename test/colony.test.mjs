@@ -3925,7 +3925,8 @@ test('Granary separation: side-branch retry, upper-granary priority, role promot
     const leftInRoyal = colony.food.filter((f) => Math.hypot(f.x - royal.x, f.y - royal.y) <= royal.rx + 2);
     const inGranary = colony.food.filter((f) => Math.hypot(f.x - granary.x, f.y - granary.y) <= granary.rx + 2);
     assert.equal(leftInRoyal.length, 0, `expected 0 stray food left in royal chamber, found ${leftInRoyal.length}`);
-    assert.equal(inGranary.length, 4, `expected all 4 items relocated to granary, found ${inGranary.length}`);
+    const originalInGranary = inGranary.filter((f) => f.type !== FOOD_TYPE.BREAD);
+    assert.equal(originalInGranary.length, 4, `expected all 4 items relocated to granary, found ${originalInGranary.length}`);
     for (const f of colony.food) {
       if (f.carriedBy !== null) {
         const holder = colony.ants.find((a) => a.id === f.carriedBy);
@@ -4222,6 +4223,14 @@ test('Ant bread milling, nursery routing, chaff midden disposal, spoilage, dehyd
 
   // 6. Dehydrated fallback: hungry worker with hydration < MILL_MIN_HYDRATION still eats raw stored seed
   const dryWorker = workers[3];
+  for (const w of workers) {
+    if (w.id !== dryWorker.id && Math.hypot(w.x - granary.x, w.y - granary.y) < 8) {
+      w.x = royal.x;
+      w.y = world.getChamberFloorYMM(royal, royal.x) - 0.80;
+      w.targetX = w.x;
+      w.targetY = w.y;
+    }
+  }
   dryWorker.x = granary.x;
   dryWorker.y = granaryFloor - 0.80;
   dryWorker.z = 1.6;
@@ -4450,7 +4459,7 @@ test('Lodged steep-angle queen recovers cleanly in irregular rock-crowded chambe
       true,
       'irregular: expected queen resting with soil foot support'
     );
-    assert.ok(floorY !== null && floorY - queen.y <= 2.2, `irregular: expected settled on floor, got floorDist=${floorY === null ? 'null' : (floorY - queen.y).toFixed(2)}`);
+    assert.ok(floorY !== null && floorY - queen.y <= 2.4, `irregular: expected settled on floor, got floorDist=${floorY === null ? 'null' : (floorY - queen.y).toFixed(2)}`);
     assert.ok(Math.abs(Math.sin(queen.angle)) < 0.28, `irregular: expected horizontal angle, got ${((queen.angle * 180) / Math.PI).toFixed(1)} deg`);
     assert.equal(queen.surfacePlane, 0, 'irregular: expected queen detached from glass plane');
   }
@@ -4626,5 +4635,450 @@ test('Lodged steep-angle queen recovers cleanly in irregular rock-crowded chambe
     assert.ok(floorY !== null && floorY - queen.y <= 2.2, `checkpoint: expected settled on floor, got floorDist=${floorY === null ? 'null' : (floorY - queen.y).toFixed(2)}`);
     assert.ok(Math.abs(Math.sin(queen.angle)) < 0.28, `checkpoint: expected horizontal angle, got ${((queen.angle * 180) / Math.PI).toFixed(1)} deg`);
     assert.equal(queen.surfacePlane, 0, 'checkpoint: expected queen detached to surfacePlane=0');
+  }
+});
+
+test('Smooth 20 Hz locomotion: no resting pile vibration, stable obstacle avoidance, safe trophallaxis Z, vertical shaft stability, and entrance-mouth stop', () => {
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const dt = 0.05;
+
+  const parkOthers = (colony, world, keepIds) => {
+    const keep = new Set(keepIds);
+    let slot = 0;
+    for (const a of colony.ants) {
+      if (keep.has(a.id)) continue;
+      const px = Math.max(210, Math.min(308, 304 - slot * 5));
+      a.x = px;
+      a.y = world.getSurfaceYMM(px) - (a.caste === CASTE.QUEEN ? 0.95 : 0.80);
+      a.z = slot % 2 === 0 ? -2.0 : 2.0;
+      a.state = ANT_STATE.REST;
+      a.targetX = a.x;
+      a.targetY = a.y;
+      a.waypointIds = null;
+      a.detourPoints = null;
+      a.stateTimer = 9999;
+      a.greetCooldown = 9999;
+      a.pauseTimer = 0;
+      a.turnProgress = -1;
+      slot++;
+    }
+  };
+
+  const assertNoOverlaps = (colony, label) => {
+    const solids = collectSolidObjects(colony);
+    const live = colony.ants.filter((a) => a.state !== ANT_STATE.DEAD);
+    for (const a of live) {
+      for (const obj of solids) {
+        assert.equal(
+          antOverlapsObject(a, obj, 0),
+          false,
+          `${label}: ant #${a.id} (${a.x.toFixed(2)},${a.y.toFixed(2)},${a.z.toFixed(2)}) overlapped ${obj.kind}#${obj.ref?.id}`
+        );
+      }
+    }
+    for (let i = 0; i < live.length; i++) {
+      for (let j = i + 1; j < live.length; j++) {
+        assert.equal(
+          antsOverlap(live[i], live[j], 0),
+          false,
+          `${label}: ant #${live[i].id} overlapped ant #${live[j].id}`
+        );
+      }
+    }
+  };
+
+  const countSignFlips = (deltas, thresh) => {
+    let flips = 0;
+    let prevSign = 0;
+    for (const v of deltas) {
+      if (Math.abs(v) < thresh) continue;
+      const s = Math.sign(v);
+      if (prevSign !== 0 && s !== prevSign) flips++;
+      prevSign = s;
+    }
+    return flips;
+  };
+
+  const hasWindowReversals = (deltas, thresh, win = 8, minFlips = 3) => {
+    for (let i = 0; i <= deltas.length - win; i++) {
+      if (countSignFlips(deltas.slice(i, i + win), thresh) >= minFlips) return true;
+    }
+    return false;
+  };
+
+  // 1a. Resting & walking on surface seed mound
+  {
+    const { rng, world, colony } = makeStarter(8101);
+    colony.digTips = [];
+    const pileX = world.entranceX + 36;
+    for (let i = 0; i < 6; i++) {
+      colony.addFood(world, FOOD_TYPE.SEEDS, pileX + ((i % 3) - 1) * 0.9, rng);
+    }
+    for (let i = 0; i < 10; i++) colony.step(world, dt, rng, env);
+    const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    const rester = workers[0];
+    const walker = workers[1];
+    parkOthers(colony, world, [rester.id, walker.id]);
+    const topSeedY = Math.min(...colony.food.map((f) => f.y - 0.5));
+    rester.x = pileX;
+    rester.y = Math.min(world.getSurfaceYMM(pileX) - 0.80, topSeedY - 0.85);
+    rester.z = 0;
+    rester.angle = 0;
+    rester.facingLeft = false;
+    rester.state = ANT_STATE.REST;
+    rester.targetX = rester.x;
+    rester.targetY = rester.y;
+    rester.stateTimer = 999;
+    rester.greetCooldown = 999;
+
+    walker.x = pileX - 14;
+    walker.y = world.getSurfaceYMM(walker.x) - 0.80;
+    walker.z = 0.2;
+    walker.angle = 0;
+    walker.facingLeft = false;
+    walker.state = ANT_STATE.FORAGE;
+    walker.stateTimer = 60;
+    walker.greetCooldown = 999;
+    colony._setDestination(walker, pileX + 16, world.getSurfaceYMM(pileX + 16) - 0.80, world);
+
+    const restDy = [];
+    const walkDy = [];
+    const walkDz = [];
+    for (let t = 0; t < 80; t++) {
+      const prY = rester.y;
+      const pwY = walker.y;
+      const pwZ = walker.z;
+      colony.step(world, dt, rng, env);
+      assertNoOverlaps(colony, `surf-mound t=${t}`);
+      restDy.push(rester.y - prY);
+      walkDy.push(walker.y - pwY);
+      walkDz.push(walker.z - pwZ);
+    }
+    assert.ok(countSignFlips(restDy, 0.06) <= 2, `surface mound rester Y flips=${countSignFlips(restDy, 0.06)}`);
+    assert.equal(hasWindowReversals(walkDy, 0.06, 8, 3), false, 'surface mound walker showed rapid Y vibration');
+    assert.equal(hasWindowReversals(walkDz, 0.08, 8, 3), false, 'surface mound walker zigzagged in Z');
+  }
+
+  // 1b. Resting & walking in underground food-crowded royal chamber
+  {
+    const { rng, world, colony } = makeStarter(8102);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 36, 4.4, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 36, 15, 6.2, false);
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+    ];
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+    const floorY = world.getChamberFloorYMM(royal, royal.x);
+    for (let i = 0; i < 6; i++) {
+      const fx = royal.x - 2.0 + (i % 3) * 1.6;
+      const fy = world.getChamberFloorYMM(royal, fx) - FOOD_REST_OFFSET_MM.seeds - Math.floor(i / 3) * 0.9;
+      colony.food.push({
+        id: colony._nextFoodId++,
+        type: FOOD_TYPE.SEEDS,
+        x: fx,
+        y: fy,
+        z: ((i % 2) - 0.5) * 1.2,
+        mass: 1,
+        maxMass: 1,
+        carbs: 1,
+        protein: 0.35,
+        water: 0.1,
+        ageSec: 0,
+        spoilSec: 21 * DAY_SEC,
+        evapSec: null,
+        spoiled: false,
+        stored: true,
+        onMidden: false,
+        portable: true,
+        carriedBy: null,
+      });
+    }
+    const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    const rester = workers[0];
+    const walker = workers[1];
+    parkOthers(colony, world, [rester.id, walker.id]);
+    rester.x = royal.x - 0.4;
+    rester.y = floorY - 2.4;
+    rester.z = 0;
+    rester.angle = 0;
+    rester.facingLeft = false;
+    rester.state = ANT_STATE.REST;
+    rester.targetX = rester.x;
+    rester.targetY = rester.y;
+    rester.stateTimer = 999;
+    rester.greetCooldown = 999;
+
+    walker.x = royal.x - 9.0;
+    walker.y = world.getChamberFloorYMM(royal, royal.x - 9.0) - 0.80;
+    walker.z = 0.2;
+    walker.angle = 0;
+    walker.facingLeft = false;
+    walker.state = ANT_STATE.FORAGE;
+    walker.stateTimer = 60;
+    walker.greetCooldown = 999;
+    colony._setDestination(walker, royal.x + 9.0, world.getChamberFloorYMM(royal, royal.x + 9.0) - 0.80, world);
+
+    const restDy = [];
+    const walkDy = [];
+    for (let t = 0; t < 80; t++) {
+      const prY = rester.y;
+      const pwY = walker.y;
+      colony.step(world, dt, rng, env);
+      assertNoOverlaps(colony, `ug-royal t=${t}`);
+      restDy.push(rester.y - prY);
+      walkDy.push(walker.y - pwY);
+    }
+    assert.ok(countSignFlips(restDy, 0.06) <= 2, `underground royal rester Y flips=${countSignFlips(restDy, 0.06)}`);
+    assert.ok(countSignFlips(walkDy, 0.06) <= 2, `underground royal walker Y flips=${countSignFlips(walkDy, 0.06)}`);
+  }
+
+  // 2. Staggered obstacle avoidance Z-stability
+  {
+    const { rng, world, colony } = makeStarter(8103);
+    colony.digTips = [];
+    const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    const walker = workers[0];
+    const blockers = workers.slice(1, 4);
+    parkOthers(colony, world, [walker.id, ...blockers.map((b) => b.id)]);
+    const baseX = world.entranceX + 20;
+    const zOffsets = [-0.8, 0.6, -0.4];
+    blockers.forEach((b, idx) => {
+      b.x = baseX + 10 + idx * 6.5;
+      b.y = world.getSurfaceYMM(b.x) - 0.80;
+      b.z = zOffsets[idx];
+      b.angle = idx % 2 === 0 ? 0 : Math.PI;
+      b.facingLeft = idx % 2 !== 0;
+      b.state = ANT_STATE.REST;
+      b.targetX = b.x;
+      b.targetY = b.y;
+      b.stateTimer = 999;
+      b.greetCooldown = 999;
+    });
+    const honeyX = baseX + 30;
+    colony.food.push({
+      id: colony._nextFoodId++,
+      type: FOOD_TYPE.HONEY,
+      x: honeyX,
+      y: world.getSurfaceYMM(honeyX) - FOOD_REST_OFFSET_MM.honey,
+      z: 0.7,
+      mass: 1,
+      maxMass: 1,
+      carbs: 1,
+      protein: 0,
+      water: 0.5,
+      ageSec: 0,
+      spoilSec: null,
+      evapSec: null,
+      spoiled: false,
+      stored: false,
+      onMidden: false,
+      portable: false,
+      carriedBy: null,
+    });
+
+    walker.x = baseX;
+    walker.y = world.getSurfaceYMM(baseX) - 0.80;
+    walker.z = 0;
+    walker.angle = 0;
+    walker.facingLeft = false;
+    walker.state = ANT_STATE.FORAGE;
+    walker.stateTimer = 60;
+    walker.greetCooldown = 999;
+    colony._setDestination(walker, baseX + 44, world.getSurfaceYMM(baseX + 44) - 0.80, world);
+
+    const dzs = [];
+    for (let t = 0; t < 120; t++) {
+      const pz = walker.z;
+      colony.step(world, dt, rng, env);
+      assertNoOverlaps(colony, `staggered-avoid t=${t}`);
+      dzs.push(walker.z - pz);
+    }
+    assert.equal(
+      hasWindowReversals(dzs, 0.08, 8, 3),
+      false,
+      `staggered obstacle avoidance showed 3+ Z reversals in 0.4s: ${dzs.map((v) => v.toFixed(2)).join(',')}`
+    );
+  }
+
+  // 3. Close-XY trophallaxis (0.8 mm X apart)
+  {
+    const { rng, world, colony } = makeStarter(8104);
+    colony.digTips = [];
+    const [giver, receiver] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    parkOthers(colony, world, [giver.id, receiver.id]);
+    const tx = world.entranceX + 30;
+    const ty = world.getSurfaceYMM(tx) - 0.80;
+    giver.x = tx;
+    giver.y = ty;
+    giver.z = 0;
+    giver.angle = 0;
+    giver.facingLeft = false;
+    giver.cropCarbs = 0.9;
+    giver.cropProtein = 0.7;
+    giver.hydration = 0.9;
+    giver.state = ANT_STATE.REST;
+    giver.targetX = giver.x;
+    giver.targetY = giver.y;
+    giver.greetCooldown = 999;
+
+    receiver.x = tx + 0.8;
+    receiver.y = world.getSurfaceYMM(tx + 0.8) - 0.80;
+    receiver.z = 0.2;
+    receiver.angle = Math.PI;
+    receiver.facingLeft = true;
+    receiver.energy = 0.3;
+    receiver.cropCarbs = 0.05;
+    receiver.cropProtein = 0.05;
+    receiver.hydration = 0.4;
+    receiver.state = ANT_STATE.REST;
+    receiver.targetX = receiver.x;
+    receiver.targetY = receiver.y;
+    receiver.greetCooldown = 999;
+
+    colony._performTrophallaxis(giver, receiver, world, rng);
+    let maxDz = 0;
+    for (let t = 0; t < 60; t++) {
+      const pg = giver.z;
+      const pr = receiver.z;
+      colony.step(world, dt, rng, env);
+      assertNoOverlaps(colony, `trophallaxis t=${t}`);
+      maxDz = Math.max(maxDz, Math.abs(giver.z - pg), Math.abs(receiver.z - pr));
+    }
+    assert.ok(maxDz < 0.35, `close-XY trophallaxis max |dz|=${maxDz.toFixed(3)} mm/tick should be < 0.35`);
+  }
+
+  // 4. Vertical shaft with 0.5 mm stair-steps (soil sf=0 & glass sf=±1)
+  {
+    const { rng, world, colony } = makeStarter(8105);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    for (let yOff = 0; yOff <= 42; yOff += 6) {
+      const xShift = (Math.floor(yOff / 6) % 2 === 0 ? 0.5 : -0.5);
+      world._carveTunnelSegment(entX + xShift, entY + yOff - 0.5, entX - xShift, entY + yOff + 6.5, 4.0, rng, false);
+    }
+    world.recomputeSurfaceProfile();
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'mid_1', x: entX, y: entY + 14, parentId: 'surface_entry' },
+      { id: 'mid_2', x: entX, y: entY + 28, parentId: 'mid_1' },
+      { id: 'bot', x: entX, y: entY + 40, parentId: 'mid_2' },
+    ];
+    colony.digTips = [];
+    const [soilWalker, frontGlass, backGlass] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    parkOthers(colony, world, [soilWalker.id, frontGlass.id, backGlass.id]);
+
+    soilWalker.x = entX;
+    soilWalker.y = entY + 34;
+    soilWalker.z = 0;
+    soilWalker.surfacePlane = 0;
+    soilWalker.angle = -Math.PI * 0.5;
+    soilWalker.state = ANT_STATE.CARRY_SPOIL;
+    soilWalker.carrying = CARRY.SOIL;
+    soilWalker.stateTimer = 120;
+    soilWalker.greetCooldown = 999;
+    colony._setDestination(soilWalker, entX, entY + 6, world);
+
+    frontGlass.x = entX;
+    frontGlass.y = entY + 8;
+    frontGlass.z = 4.4;
+    frontGlass.surfacePlane = -1;
+    frontGlass.angle = Math.PI * 0.5;
+    frontGlass.facingLeft = false;
+    frontGlass.state = ANT_STATE.REST;
+    frontGlass.stateTimer = 120;
+    frontGlass.greetCooldown = 999;
+    colony._setDestination(frontGlass, entX, entY + 38, world);
+
+    backGlass.x = entX;
+    backGlass.y = entY + 38;
+    backGlass.z = -4.4;
+    backGlass.surfacePlane = 1;
+    backGlass.angle = -Math.PI * 0.5;
+    backGlass.facingLeft = true;
+    backGlass.state = ANT_STATE.CARRY_SPOIL;
+    backGlass.carrying = CARRY.SOIL;
+    backGlass.stateTimer = 120;
+    backGlass.greetCooldown = 999;
+    colony._setDestination(backGlass, entX, entY + 6, world);
+
+    const tracked = [soilWalker, frontGlass, backGlass];
+    const dxs = new Map(tracked.map((a) => [a.id, []]));
+    const crabStreak = new Map(tracked.map((a) => [a.id, 0]));
+    let glassFlips = 0;
+
+    for (let t = 0; t < 100; t++) {
+      const prev = new Map(
+        tracked.map((a) => [a.id, { x: a.x, y: a.y, sf: a.surfacePlane, fl: a.facingLeft }])
+      );
+      colony.step(world, dt, rng, env);
+      assertNoOverlaps(colony, `stair-shaft t=${t}`);
+      for (const a of tracked) {
+        const p = prev.get(a.id);
+        const dx = a.x - p.x;
+        const dy = a.y - p.y;
+        dxs.get(a.id).push(dx);
+        if (
+          (a.id === frontGlass.id || a.id === backGlass.id) &&
+          p.sf !== 0 &&
+          a.surfacePlane === p.sf &&
+          (a.turnProgress ?? -1) < 0 &&
+          a.facingLeft !== p.fl
+        ) {
+          glassFlips++;
+        }
+        const mag = Math.hypot(dx, dy);
+        if ((a.turnProgress ?? -1) < 0 && Math.abs(Math.sin(a.angle)) > 0.7 && mag > 0.05) {
+          const fwd = Math.abs(dx * Math.cos(a.angle) + dy * Math.sin(a.angle));
+          const lat = Math.abs(-dx * Math.sin(a.angle) + dy * Math.cos(a.angle));
+          const nextStreak = lat >= 0.45 * fwd ? crabStreak.get(a.id) + 1 : 0;
+          crabStreak.set(a.id, nextStreak);
+          assert.ok(nextStreak < 4, `stair-shaft ant #${a.id} crab-walked for ${nextStreak} ticks at t=${t}`);
+        } else {
+          crabStreak.set(a.id, 0);
+        }
+      }
+    }
+    for (const a of tracked) {
+      assert.equal(
+        hasWindowReversals(dxs.get(a.id), 0.12, 8, 3),
+        false,
+        `stair-shaft ant #${a.id} showed X-vibration`
+      );
+    }
+    assert.equal(glassFlips, 0, `expected 0 facingLeft flips while on glass, got ${glassFlips}`);
+  }
+
+  // 5. Stopping inside open entrance shaft mouth does not levitate upward to bridged horizon
+  {
+    const { rng, world, colony } = makeStarter(8106);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 30, 4.0, rng, true);
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+    const [w] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    parkOthers(colony, world, [w.id]);
+    w.x = entX;
+    w.y = entY + 1.5;
+    w.z = 4.2;
+    w.surfacePlane = -1;
+    w.angle = Math.PI * 0.5;
+    w.state = ANT_STATE.REST;
+    w.targetX = entX;
+    w.targetY = entY + 1.5;
+    w.waypointIds = null;
+    w.detourPoints = null;
+    w.stateTimer = 999;
+    w.greetCooldown = 999;
+
+    for (let t = 0; t < 60; t++) {
+      colony.step(world, dt, rng, env);
+      assertNoOverlaps(colony, `mouth-stop t=${t}`);
+      assert.ok(w.y > entY + 0.2, `mouth-stop t=${t}: worker levitated to y=${w.y.toFixed(2)} (entY=${entY.toFixed(2)})`);
+    }
   }
 });

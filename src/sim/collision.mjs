@@ -1548,6 +1548,97 @@ export function getClimbableSurfaceYAt(x, z, baseGroundY, solidObjects, excludeC
 }
 
 /**
+ * Exact minimum stand Y clearing all climbable solid objects across all body spheres.
+ * Queens do not climb onto food piles unless explicitly requested (preserving Z/X resolution).
+ */
+export function getAntClimbableStandY(ant, x, z, baseGroundY, solidObjects, world = null, opts = {}) {
+  const isQueen = ant.caste === CASTE.QUEEN;
+  const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
+  const baseStandY = baseGroundY - clearance;
+  if (!solidObjects || solidObjects.length === 0 || (isQueen && !opts.allowQueenClimb)) {
+    return baseStandY;
+  }
+  const ceilY = world ? world.findCeilingYMM(x, baseGroundY - 0.6, 24) : null;
+  const minBottomY = ceilY !== null ? ceilY : world ? 4.0 : baseGroundY - 12.0;
+  const minAllowedY = ceilY !== null ? ceilY + clearance : 2.5;
+  const spheres = getAntBodySpheres(ant, { x, y: baseStandY, z });
+  let bestY = baseStandY;
+  for (const obj of solidObjects) {
+    if (!obj.climbable) continue;
+    if (obj.ref?.carriedBy === ant.id) continue;
+    if (obj.bottomY < minBottomY || obj.topY > baseGroundY + 1.0) continue;
+    if (Math.abs(x - obj.x) > obj.rx + 4.5) continue;
+    if (Math.abs(z - obj.z) > obj.rz + 3.0) continue;
+    for (const sp of spheres) {
+      const ax = obj.rx + sp.r + 0.02;
+      const ay = obj.ry + sp.r + 0.02;
+      const az = obj.rz + sp.r + 0.02;
+      const dx = sp.x - obj.x;
+      const dz = sp.z - obj.z;
+      if (Math.abs(dx) >= ax || Math.abs(dz) >= az) continue;
+      const r2 = (dx / ax) * (dx / ax) + (dz / az) * (dz / az);
+      if (r2 >= 1.0) continue;
+      const spClearY = obj.y - ay * Math.sqrt(1.0 - r2) - 0.02;
+      const candAntY = spClearY - (sp.y - baseStandY);
+      if (candAntY < bestY) {
+        bestY = candAntY;
+      }
+    }
+  }
+  return Math.max(minAllowedY, Math.min(baseStandY, bestY));
+}
+
+export function wouldAntOverlapAt(ant, tx, ty, tz, solidObjects, ants, dishBox = null, ignoreAntId = null) {
+  const spheres = getAntBodySpheres(ant, { x: tx, y: ty, z: tz });
+  if (dishBox) {
+    for (const sp of spheres) {
+      if (sphereBoxOverlap(sp, dishBox, 0.0)) return true;
+    }
+  }
+  if (solidObjects) {
+    for (const obj of solidObjects) {
+      if (obj.ref?.carriedBy === ant.id) continue;
+      if (Math.abs(tx - obj.x) > obj.rx + 6.8 || Math.abs(ty - obj.y) > obj.ry + 6.5) continue;
+      for (const sp of spheres) {
+        if (sphereEllipsoidOverlap(sp, obj, 0.0)) return true;
+      }
+    }
+  }
+  if (ants) {
+    for (const other of ants) {
+      if (other.id === ant.id || other.id === ignoreAntId || other.state === ANT_STATE.DEAD) continue;
+      if (Math.abs(other.x - tx) > 11.5 || Math.abs(other.y - ty) > 9.5) continue;
+      const oSpheres = getAntBodySpheres(other);
+      for (const sp of spheres) {
+        for (const osp of oSpheres) {
+          if (sphereSphereOverlap(sp, osp, 0.0)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export function getMinNonOverlappingZGap(antA, antB, margin = 0.08) {
+  const sA = getAntBodySpheres(antA);
+  const sB = getAntBodySpheres(antB);
+  let maxGap = 0;
+  for (const sa of sA) {
+    for (const sb of sB) {
+      const dx = sa.x - sb.x;
+      const dy = sa.y - sb.y;
+      const minD = sa.r + sb.r + margin;
+      const xy2 = dx * dx + dy * dy;
+      if (xy2 < minD * minD) {
+        const need = Math.sqrt(minD * minD - xy2);
+        if (need > maxGap) maxGap = need;
+      }
+    }
+  }
+  return maxGap;
+}
+
+/**
  * True if the ant's feet rest on top of a climbable solid object (food/brood/corpse).
  */
 export function hasSolidObjectFootSupport(ant, solidObjects, clearance) {
@@ -1555,12 +1646,13 @@ export function hasSolidObjectFootSupport(ant, solidObjects, clearance) {
   const footY = ant.y + clearance;
   const antZ = ant.z ?? 0;
   const antRadZ = getAntBodyRadiusZ(ant);
+  const xPad = ant.caste === CASTE.QUEEN ? 2.2 : 1.85;
   for (const obj of solidObjects) {
     if (!obj.climbable) continue;
     if (obj.ref?.carriedBy === ant.id) continue;
-    if (Math.abs(ant.x - obj.x) > obj.rx + 1.2) continue;
+    if (Math.abs(ant.x - obj.x) > obj.rx + xPad) continue;
     if (Math.abs(antZ - obj.z) > obj.rz + antRadZ + 0.4) continue;
-    if (footY >= obj.topY - 0.85 && footY <= obj.bottomY + 0.35) {
+    if (footY >= obj.topY - 0.95 && footY <= obj.bottomY + 0.35) {
       return true;
     }
   }
@@ -1628,11 +1720,12 @@ export function computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, ants, w
   const px = -ny;
   const py = nx;
 
-  const blockers = [];
+  const allBlockers = [];
   const targetFwd = targetObjRef ? (targetObjRef.x - ant.x) * nx + (targetObjRef.y - ant.y) * ny : -1;
 
   for (const obj of solidObjects || []) {
     if (obj.ref?.carriedBy === ant.id) continue;
+    if (obj.climbable && ant.caste !== CASTE.QUEEN) continue;
     if (targetObjRef && obj.ref === targetObjRef && obj.climbable) continue;
     const dx = obj.x - ant.x;
     const dy = obj.y - ant.y;
@@ -1642,17 +1735,20 @@ export function computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, ants, w
     const lat = Math.abs(dx * px + dy * py);
     const latClear = obj.kind === 'honey' ? Math.max(obj.rx, obj.ry) + antRadXY + 0.55 : obj.ry + antRadXY + 0.35;
     if (lat > latClear) continue;
-    // Skip honey only if we are far past it on X/Y; still avoid clipping on approach even when sipping
-    const zGap = Math.abs(curZ - obj.z) - (obj.rz + antRadZ + 0.18);
-    if (zGap < 0) {
-      blockers.push({
-        zMin: obj.z - (obj.rz + antRadZ + 0.32),
-        zMax: obj.z + (obj.rz + antRadZ + 0.32),
-        weight: obj.kind === 'honey' ? 3.0 : obj.ref === targetObjRef ? 1.8 : 1.4,
-        fwd: Math.max(0, fwd),
-      });
-    }
+    allBlockers.push({
+      zMin: obj.z - (obj.rz + antRadZ + 0.30),
+      zMax: obj.z + (obj.rz + antRadZ + 0.30),
+      weight: obj.kind === 'honey' ? 3.0 : obj.ref === targetObjRef ? 1.8 : 1.4,
+      fwd: Math.max(0, fwd),
+      climbable: Boolean(obj.climbable),
+      oz: obj.z,
+      prefSign: 0,
+      oncoming: false,
+    });
   }
+
+  const antCarriesRefuse =
+    ant.carrying === CARRY.SOIL || ant.carrying === CARRY.CORPSE || ant.carrying === CARRY.CHAFF;
 
   for (const other of ants || []) {
     if (other.id === ant.id || other.state === ANT_STATE.DEAD) continue;
@@ -1669,50 +1765,124 @@ export function computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, ants, w
     const oDirX = Math.cos(other.angle || 0);
     const oDirY = Math.sin(other.angle || 0);
     const oncoming = nx * oDirX + ny * oDirY < -0.25;
-    if (!oncoming && (other.speed || 0) >= (ant.speed || 0) * 0.9 && fwd > 3.0) continue;
-    if (Math.abs(curZ - oz) < antRadZ + oRad + 0.35) {
-      blockers.push({
-        zMin: oz - (antRadZ + oRad + 0.42),
-        zMax: oz + (antRadZ + oRad + 0.42),
-        weight: other.caste === CASTE.QUEEN ? 2.6 : 1.8,
-        fwd: Math.max(0, fwd),
-      });
-    }
+    const slowOrQueen = (other.speed || 0) < 0.5 || other.caste === CASTE.QUEEN;
+    if (!oncoming && !slowOrQueen && fwd > 3.0) continue;
+    const otherCarriesRefuse =
+      other.carrying === CARRY.SOIL || other.carrying === CARRY.CORPSE || other.carrying === CARRY.CHAFF;
+    let prefSign;
+    if (antCarriesRefuse && !otherCarriesRefuse) prefSign = -1;
+    else if (!antCarriesRefuse && otherCarriesRefuse) prefSign = 1;
+    else prefSign = ant.id > other.id ? 1 : -1;
+    const weight = other.caste === CASTE.QUEEN ? 2.8 : oncoming ? 2.4 : 1.8;
+    allBlockers.push({
+      zMin: oz - (antRadZ + oRad + 0.40),
+      zMax: oz + (antRadZ + oRad + 0.40),
+      weight,
+      fwd: Math.max(0, fwd),
+      climbable: false,
+      oz,
+      prefSign,
+      oncoming,
+    });
   }
 
-  if (blockers.length === 0) return null;
+  if (allBlockers.length === 0) return null;
 
-  // Pick the closest clear candidate Z lane within [-zLim, +zLim]
+  const coveringCur = allBlockers.filter((bl) => curZ > bl.zMin + 0.10 && curZ < bl.zMax - 0.10);
+  if (coveringCur.length === 0) {
+    const tgtZ = ant.targetZ;
+    if (Number.isFinite(tgtZ) && Math.abs(tgtZ - curZ) > 0.08) {
+      const zLo = Math.min(curZ, tgtZ);
+      const zHi = Math.max(curZ, tgtZ);
+      const driftsIntoBlocker = allBlockers.some(
+        (bl) =>
+          (tgtZ > bl.zMin && tgtZ < bl.zMax) ||
+          (bl.fwd < 5.0 && bl.oz > zLo && bl.oz < zHi)
+      );
+      if (driftsIntoBlocker) {
+        return { avoidZ: curZ, urgency: 0.85, holdOnly: true };
+      }
+    }
+    return null;
+  }
+
   const candidates = [];
-  for (let z = -zLim; z <= zLim + 0.001; z += 0.35) {
+  for (let z = -zLim; z <= zLim + 0.001; z += 0.25) {
     candidates.push(clamp(z, -zLim, zLim));
   }
-  candidates.push(-zLim, zLim);
+  candidates.push(-zLim, zLim, clamp(curZ, -zLim, zLim), clamp(ant.targetZ ?? curZ, -zLim, zLim));
 
-  let bestZ = curZ;
-  let bestScore = Infinity;
-  for (const z of candidates) {
+  const evalPenalty = (z) => {
     let penalty = 0;
-    for (const bl of blockers) {
+    for (const bl of allBlockers) {
       if (z > bl.zMin && z < bl.zMax) {
         const dIn = Math.min(z - bl.zMin, bl.zMax - z);
         penalty += (10 + dIn * 8) * bl.weight;
       }
     }
+    return penalty;
+  };
+
+  let closestOncoming = null;
+  for (const bl of allBlockers) {
+    if (bl.oncoming && (!closestOncoming || bl.fwd < closestOncoming.fwd)) {
+      closestOncoming = bl;
+    }
+  }
+
+  const curPenalty = evalPenalty(curZ);
+  const lockActive = (ant._avoidZLockTimer || 0) > 0;
+  let bestZ = curZ;
+  let bestScore = Infinity;
+
+  for (const z of candidates) {
+    const pen = evalPenalty(z);
+    let crossPen = 0;
+    const zLo = Math.min(curZ, z);
+    const zHi = Math.max(curZ, z);
+    for (const bl of allBlockers) {
+      if (!bl.climbable && bl.fwd < 2.5 && bl.oz > zLo && bl.oz < zHi) {
+        crossPen += 1.5;
+      }
+    }
     const moveCost = Math.abs(z - curZ);
-    // Slight tie-breaker so opposing ants deterministically pick opposite sides
-    const idBias = ant.id % 2 === 0 ? -z * 0.08 : z * 0.08;
-    const score = penalty + moveCost + idBias;
+    let hystPen = 0;
+    if (lockActive) {
+      if (Number.isFinite(ant._avoidLockedZ)) {
+        hystPen += Math.abs(z - ant._avoidLockedZ) * 0.65;
+      }
+      if ((ant._avoidDir || 0) !== 0 && (z - curZ) * ant._avoidDir < -0.15) {
+        hystPen += 2.2;
+      }
+    }
+    const tieBreak = closestOncoming
+      ? -0.18 * closestOncoming.prefSign * Math.sign(z - closestOncoming.oz)
+      : ant.id % 2 === 0
+      ? -z * 0.08
+      : z * 0.08;
+    const score = pen + crossPen + moveCost + hystPen + tieBreak;
     if (score < bestScore) {
       bestScore = score;
       bestZ = z;
     }
   }
 
-  const maxWeight = Math.max(...blockers.map((b) => b.weight));
+  const bestPen = evalPenalty(bestZ);
+  if (coveringCur.every((bl) => bl.climbable) && bestPen >= curPenalty - 1.5) {
+    return { avoidZ: curZ, urgency: 0.7, holdOnly: true };
+  }
+
+  if (Math.abs(bestZ - curZ) > 0.12) {
+    ant._avoidDir = Math.sign(bestZ - curZ);
+  }
+  ant._avoidLockedZ = bestZ;
+  ant._avoidZLockTimer = 0.75;
+
+  const maxWeight = Math.max(...allBlockers.map((b) => b.weight));
   return {
     avoidZ: bestZ,
     urgency: clamp(maxWeight / 2.2, 0.7, 1.5),
+    holdOnly: false,
   };
 }
 
@@ -1737,10 +1907,10 @@ export function clampStepAgainstObstacles(
   const dy = nextY - prevY;
   const dz = nextZ - prevZ;
   const dist = Math.hypot(dx, dy, dz);
-  if (dist <= 0.65) {
+  if (dist <= 1e-4) {
     return { x: nextX, y: nextY, z: nextZ, blocked: false };
   }
-  const steps = Math.min(12, Math.ceil(dist / 0.60));
+  const steps = dist <= 0.60 ? 1 : Math.min(12, Math.ceil(dist / 0.60));
   const dishBox = world ? getWaterDishBox(world) : null;
   let lastGoodX = prevX;
   let lastGoodY = prevY;
@@ -1800,7 +1970,7 @@ export function clampStepAgainstObstacles(
         let maxP = 0;
         for (const sp of testSpheres) {
           for (const osp of oSpheres) {
-            const h = sphereSphereOverlap(sp, osp, -0.04);
+            const h = sphereSphereOverlap(sp, osp, 0.01);
             if (h && h.pen > maxP) maxP = h.pen;
           }
         }
@@ -1823,8 +1993,22 @@ export function clampStepAgainstObstacles(
         lastGoodY = ty;
         continue;
       }
-      if (allowZ && Math.abs(nextZ - lastGoodZ) > 1e-4 && !hitsAnyObstacle(lastGoodX, lastGoodY, nextZ)) {
-        return { x: lastGoodX, y: lastGoodY, z: nextZ, blocked: true };
+      if (steps === 1) {
+        const hx = prevX + dx * 0.5;
+        const hy = prevY + dy * 0.5;
+        const hz = allowZ ? prevZ + dz * 0.5 : lastGoodZ;
+        if (!hitsAnyObstacle(hx, hy, hz)) {
+          return { x: hx, y: hy, z: hz, blocked: true };
+        }
+        if (allowZ && Math.abs(hz - lastGoodZ) > 1e-4 && !hitsAnyObstacle(hx, hy, lastGoodZ)) {
+          return { x: hx, y: hy, z: lastGoodZ, blocked: true };
+        }
+      }
+      if (allowZ && Math.abs(nextZ - lastGoodZ) > 1e-4) {
+        const candZ = lastGoodZ + clamp(nextZ - lastGoodZ, -0.10, 0.10);
+        if (!hitsAnyObstacle(lastGoodX, lastGoodY, candZ)) {
+          return { x: lastGoodX, y: lastGoodY, z: candZ, blocked: true };
+        }
       }
       return { x: lastGoodX, y: lastGoodY, z: lastGoodZ, blocked: true };
     }
@@ -2098,9 +2282,7 @@ function reseatSurfaceAntY(ant, world, solidObjects, dishBox, ants) {
   // Never snap an ant still inside or emerging from the shaft mouth upward onto the horizon
   if (ant.y > baseGround + 0.15) return;
   const isQueen = ant.caste === CASTE.QUEEN;
-  const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
-  const climbY = getClimbableSurfaceYAt(ant.x, ant.z ?? 0, baseGround, solidObjects, ant.id, getAntBodyRadiusZ(ant), world);
-  const targetY = climbY - clearance;
+  const targetY = getAntClimbableStandY(ant, ant.x, ant.z ?? 0, baseGround, solidObjects, world);
   const dy = clamp(targetY - ant.y, -0.35, 0.35);
   let nextY = ant.y + dy;
   if (ant._stepStart) {
@@ -2177,11 +2359,21 @@ function findClearZSlotForAnt(ant, world, ants, solidObjects, dishBox, lockSurfa
 
   if (!locked) {
     const { minZ, maxZ } = getAntZBounds(ant, lockSurfacePlaneZ, false);
-    const n = 12;
-    for (let k = 0; k <= n; k++) {
-      const z = minZ + ((maxZ - minZ) * k) / n;
+    const seen = new Set();
+    const pushSlot = (rawZ) => {
+      const z = clamp(rawZ, minZ, maxZ);
+      const key = Math.round(z * 1000);
+      if (seen.has(key)) return;
+      seen.add(key);
       slots.push({ z, sf: curSf, dist: Math.abs(z - curZ) });
+    };
+    const offsets = [0.18, 0.36, 0.60, 0.90, 1.25, 1.65, 2.10, 2.70, 3.40, 4.20, 5.20, 6.40, 7.80];
+    for (const off of offsets) {
+      pushSlot(curZ + off);
+      pushSlot(curZ - off);
     }
+    pushSlot(minZ);
+    pushSlot(maxZ);
     slots.sort((u, v) => u.dist - v.dist);
   } else {
     const sameVals = curSf === 1 ? [-3.8, -4.4, -3.28] : [3.8, 4.4, 3.28];
@@ -2315,6 +2507,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
   const lockSurfacePlaneZ = Boolean(opts.lockSurfacePlaneZ);
   const dishBox = world ? getWaterDishBox(world) : null;
   const movedXY = new Set();
+  const initZById = new Map(ants.map((a) => [a.id, a.z ?? 0]));
 
   const targetRefByAntId = new Map();
   for (const ant of ants) {
@@ -2778,7 +2971,9 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         const lockedA = isAntZLocked(a, lockSurfacePlaneZ);
         const lockedB = isAntZLocked(b, lockSurfacePlaneZ);
         const samePaneLocked = lockedA && lockedB && a.surfacePlane === b.surfacePlane;
-        const skipZForXY = (samePaneLocked && iter >= (bothSurface ? 10 : 4)) || iter >= 12;
+        const skipZForXY =
+          (samePaneLocked && iter >= (bothSurface ? 10 : 4)) ||
+          (iter >= 16 && (lockedA || lockedB || iter >= 22));
 
         // Z-first resolution with 100% wall-clamped remainder transfer to partner
         const xy2 = deepest.dx * deepest.dx + deepest.dy * deepest.dy;
@@ -2853,7 +3048,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         const immB = iter < 24 && b.caste === CASTE.QUEEN && getAntWeight(b) === 0;
         const freeA = !isAntZLocked(a, lockSurfacePlaneZ) && !immA;
         const freeB = !isAntZLocked(b, lockSurfacePlaneZ) && !immB;
-        if (rem && !skipZForXY && (freeA || freeB)) {
+        if (rem && !skipZForXY && iter >= 6 && (freeA || freeB)) {
           const candidates = [];
           if (freeA && freeB) {
             if (wa >= wb) candidates.push({ ant: a, dir: -zSign }, { ant: b, dir: zSign });
@@ -2871,8 +3066,12 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             const oppNeed = Math.sqrt(oppMinD * oppMinD - oppXy2) + Math.abs(rem.hit.dz) + 0.02;
             const saved = saveAntZState(cand.ant);
             shiftAntZ(cand.ant, cand.dir * oppNeed, lockSurfacePlaneZ, false);
+            const otherAnt = cand.ant === a ? b : a;
             const test = findDeepest();
-            if (test && test.hit.pen >= rem.hit.pen) {
+            const hitsThird =
+              iter < 12 &&
+              wouldAntOverlapAt(cand.ant, cand.ant.x, cand.ant.y, cand.ant.z, solidObjects, ants, dishBox, otherAnt.id);
+            if (hitsThird || (test && test.hit.pen >= rem.hit.pen)) {
               restoreAntZState(cand.ant, saved);
             } else {
               rem = test;
@@ -2882,7 +3081,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
 
         const allowSlotFlip =
           bothSurface || (samePaneLocked && iter >= 14) || ((lockedA || lockedB) && iter >= 24);
-        if (rem && (!skipZForXY || bothSurface || !lockedA || !lockedB || (samePaneLocked && iter >= 14))) {
+        if (rem && iter >= 8 && (!skipZForXY || bothSurface || !lockedA || !lockedB || (samePaneLocked && iter >= 14))) {
           const slotOrder = wa >= wb ? [a, b] : [b, a];
           for (const cand of slotOrder) {
             if (iter < 24 && cand.caste === CASTE.QUEEN && getAntWeight(cand) === 0) continue;
@@ -3093,6 +3292,25 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
       // Re-verify center soil clearance
       if (world.isSolidMM(ant.x, ant.y) && colony._nudgeToNearestAir) {
         colony._nudgeToNearestAir(ant, world);
+      }
+    }
+  }
+
+  for (const ant of ants) {
+    if (ant.caste === CASTE.QUEEN || (ant.surfacePlane || 0) !== 0 || isAntZLocked(ant, lockSurfacePlaneZ)) {
+      continue;
+    }
+    const isStationary =
+      (ant.speed || 0) < 0.25 ||
+      ant.state === ANT_STATE.REST ||
+      ant.state === ANT_STATE.TROPHALLAXIS ||
+      (ant.pauseTimer || 0) > 0;
+    if (!isStationary) continue;
+    const initZ = initZById.get(ant.id);
+    if (initZ !== undefined && Math.abs((ant.z ?? 0) - initZ) > 0.08) {
+      if (Number.isFinite(ant.targetZ) && (ant.targetZ - ant.z) * (ant.z - initZ) < 0) {
+        ant.targetZ = ant.z;
+        ant._avoidZLockTimer = Math.max(ant._avoidZLockTimer || 0, 0.65);
       }
     }
   }
