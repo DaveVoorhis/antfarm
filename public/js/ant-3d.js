@@ -1077,6 +1077,7 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
   let lastTimeSec = null;
   let lastPa = -1;
   let paElapsed = 0;
+  let lastLp = null;
 
   function setDetailLevel(isMacro) {
     if (isMacro === currentMacro) return;
@@ -1113,7 +1114,9 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
       paElapsed = 0;
     }
     const isTurning = !isDead && (ant.tp ?? -1) >= 0 && ant.tp <= 1;
-    const moving = !isDead && ((ant.sp || 0) > 0.25 || isTurning);
+    const lpDelta = lastLp === null ? 0 : Math.abs(lp - lastLp);
+    lastLp = lp;
+    const moving = !isDead && ((ant.sp || 0) > 0.16 || isTurning || lpDelta > 0.004);
     const alarmed = !isDead && ant.al === 1;
 
     if (facingLeftById.size > 600) facingLeftById.clear();

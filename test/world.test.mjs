@@ -489,3 +489,85 @@ test('getCraterSideBias widens sampled apron with excavated volume and ignores m
   world._subterraneanOpenCells = 35000;
   assert.equal(world.getCraterSideBias(), 0, 'midden mound must be ignored by crater side bias');
 });
+
+test('depositSpoilGrain and relaxSpoilSlopes form low-angle rounded sand mounds without steep triangular peaks', () => {
+  const countSpoil = (w) => {
+    let n = 0;
+    for (let i = 0; i < w.soilType.length; i++) {
+      if (w.soilType[i] === SOIL.SPOIL) n++;
+    }
+    return n;
+  };
+  const measureSpoil = (w) => {
+    let maxAdjStep = 0;
+    let max2mmSlope = 0;
+    let insideMouth = 0;
+    const entX = w.entranceX;
+    for (let gx = 12; gx < WORLD.GRID_W - 12; gx++) {
+      const gy = w._topSolidGy(gx);
+      const t = w.soilType[gy * WORLD.GRID_W + gx];
+      if (t !== SOIL.SPOIL) continue;
+      if (Math.abs(gx / WORLD.CELLS_PER_MM - entX) < 6.5) insideMouth++;
+      if (w._isValidSpoilCol(gx + 1) && w.soilType[w._topSolidGy(gx + 1) * WORLD.GRID_W + (gx + 1)] === SOIL.SPOIL) {
+        const s1 = Math.abs(w._topSolidGy(gx + 1) - gy);
+        if (s1 > maxAdjStep) maxAdjStep = s1;
+      }
+      if (w._isValidSpoilCol(gx + 4)) {
+        const s2 = Math.abs(w._topSolidGy(gx + 4) - gy) / 4;
+        if (s2 > max2mmSlope) max2mmSlope = s2;
+      }
+    }
+    return { maxAdjStep, max2mmSlope, insideMouth };
+  };
+
+  // 1. Concentrated drops form a rounded low-angle mound with zero steep cliffs
+  {
+    const rng = new Mulberry32(777);
+    const world = new World();
+    world.generateInitialTerrain(rng);
+    const dropX = world.entranceX + 24;
+    for (let i = 0; i < 150; i++) {
+      world.depositSpoilGrain(dropX, 28);
+    }
+    const stats = measureSpoil(world);
+    assert.equal(stats.insideMouth, 0, `expected 0 spoil cells within |x - entX| < 6.5mm, got ${stats.insideMouth}`);
+    assert.ok(stats.maxAdjStep <= 1, `expected no >=2-cell vertical steps between adjacent spoil cols, got ${stats.maxAdjStep}`);
+    assert.ok(
+      stats.max2mmSlope <= 0.6,
+      `expected max 2mm slope <= 0.60 (~31 deg), got ${stats.max2mmSlope.toFixed(2)}`
+    );
+  }
+
+  // 2. Legacy steep 63-deg pyramid (including cells inside 5.5..6.5mm) relaxes cleanly & conserves volume
+  {
+    const rng = new Mulberry32(888);
+    const world = new World();
+    world.generateInitialTerrain(rng);
+    const entX = world.entranceX;
+    for (let dx = 5.5; dx <= 16.0; dx += 0.5) {
+      const gx = world.mmToCellX(entX + dx);
+      const natGy = Math.floor(world.getNaturalSurfaceYMM(entX + dx) * WORLD.CELLS_PER_MM);
+      const h = Math.round(Math.min(dx - 5.0, 16.5 - dx) * 2 * WORLD.CELLS_PER_MM);
+      for (let gy = natGy - h; gy < natGy; gy++) {
+        if (world.soilType[gy * WORLD.GRID_W + gx] === SOIL.AIR) {
+          world._setCell(gx, gy, SOIL.SPOIL, 28, false);
+        }
+      }
+      world.recomputeSurfaceColumn(gx);
+    }
+    const beforeCount = countSpoil(world);
+    const beforeStats = measureSpoil(world);
+    assert.ok(beforeStats.insideMouth > 0, 'precondition: legacy pyramid includes cells inside 6.5mm');
+    assert.ok(beforeStats.max2mmSlope > 0.6, `precondition: legacy pyramid should be steep, got ${beforeStats.max2mmSlope}`);
+
+    world.relaxSpoilSlopes(40, false);
+    const afterCount = countSpoil(world);
+    const afterStats = measureSpoil(world);
+    assert.equal(afterCount, beforeCount, `expected volume conservation (${beforeCount} -> ${afterCount})`);
+    assert.equal(afterStats.insideMouth, 0, `expected 0 spoil cells inside |x - entX| < 6.5mm after relax, got ${afterStats.insideMouth}`);
+    assert.ok(
+      afterStats.max2mmSlope <= 0.6,
+      `expected relaxed max 2mm slope <= 0.60 (~31 deg), got ${afterStats.max2mmSlope.toFixed(2)}`
+    );
+  }
+});

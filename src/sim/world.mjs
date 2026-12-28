@@ -1349,84 +1349,212 @@ export class World {
     };
   }
 
+  _spoilBandNoise(gx) {
+    const b = Math.floor(gx / 8);
+    let h = Math.imul(b * 374761393 + 668265263, 1274126177);
+    h = (h ^ (h >>> 13)) >>> 0;
+    return (h % 1000) / 1000;
+  }
+
+  _maxInnerCraterEnvelopeGy(gx) {
+    const xMM = gx / CELLS_PER_MM;
+    const dEnt = Math.abs(xMM - this.entranceX);
+    const maxH = Math.max(0.0, (dEnt - 6.5) * 0.34);
+    return Math.ceil((this.getNaturalSurfaceYMM(xMM) - maxH) * CELLS_PER_MM);
+  }
+
+  _topSolidGy(gx) {
+    for (let gy = 4; gy < GRID_H - 4; gy++) {
+      if (this.soilType[gy * GRID_W + gx] !== SOIL.AIR) return gy;
+    }
+    return GRID_H - 4;
+  }
+
+  _isValidSpoilCol(gx) {
+    if (gx <= 8 || gx >= GRID_W - 9) return false;
+    if (this.isOverOpenShaft(gx)) return false;
+    const xMM = gx / CELLS_PER_MM;
+    return !(this.waterDish && Math.abs(xMM - this.waterDish.x) < this.waterDish.widthMM * 0.62);
+  }
+
+  _evalSpoilSlideDir(curX, curY, dir, preferOutward, onSpoil) {
+    const nx1 = curX + dir;
+    if (!this._isValidSpoilCol(nx1)) return null;
+    const t1 = this._topSolidGy(nx1);
+    if (t1 <= curY) return null;
+
+    if (t1 >= curY + 2) {
+      return { nextX: nx1, nextY: t1 - 1, score: (t1 - curY) * 10 + (preferOutward ? 0.5 : 0) };
+    }
+
+    const ox = curX - dir;
+    const tOther = this._isValidSpoilCol(ox) ? this._topSolidGy(ox) : curY + 2;
+    const isCrest = tOther >= curY + 1;
+
+    const nx2 = curX + dir * 2;
+    if (this._isValidSpoilCol(nx2)) {
+      const t2 = this._topSolidGy(nx2);
+      if (t2 >= curY + 2) {
+        return { nextX: nx2, nextY: t2 - 1, score: (t2 - curY) * 6 + (isCrest ? 2.0 : 0) + (preferOutward ? 0.4 : 0) };
+      }
+      if (onSpoil) {
+        const nx3 = curX + dir * 3;
+        if (t2 >= curY + 1 && this._isValidSpoilCol(nx3)) {
+          const t3 = this._topSolidGy(nx3);
+          if (t3 >= curY + 2 && (isCrest || t3 >= curY + 3 || this._spoilBandNoise(curX) < 0.82)) {
+            return { nextX: nx3, nextY: t3 - 1, score: (t3 - curY) * 3 + (isCrest ? 2.0 : 0) + (preferOutward ? 0.3 : 0) };
+          }
+          const nx4 = curX + dir * 4;
+          if (t3 >= curY + 1 && this._isValidSpoilCol(nx4)) {
+            const t4 = this._topSolidGy(nx4);
+            if (t4 >= curY + 2 && (isCrest || this._spoilBandNoise(curX + 17) < 0.35)) {
+              return { nextX: nx4, nextY: t4 - 1, score: (t4 - curY) * 1.8 + (isCrest ? 1.5 : 0) + (preferOutward ? 0.2 : 0) };
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  _settleSingleSpoilGrain(startGx, clampedVar, seedStep, recordDirty) {
+    let curX = clamp(startGx, 8, GRID_W - 9);
+    const startOutDir = curX / CELLS_PER_MM >= this.entranceX ? 1 : -1;
+    let pushSteps = 0;
+    while (!this._isValidSpoilCol(curX) && pushSteps < 40) {
+      curX += startOutDir;
+      pushSteps++;
+    }
+    if (!this._isValidSpoilCol(curX)) return false;
+
+    let curY = this._topSolidGy(curX) - 1;
+    if (curY < 6) return false;
+
+    for (let iter = 0; iter < 120; iter++) {
+      while (curY + 1 < GRID_H - 4 && this.soilType[(curY + 1) * GRID_W + curX] === SOIL.AIR) {
+        curY++;
+      }
+      const outDir = curX / CELLS_PER_MM >= this.entranceX ? 1 : -1;
+      if (curY < this._maxInnerCraterEnvelopeGy(curX)) {
+        const nextX = curX + outDir;
+        if (this._isValidSpoilCol(nextX)) {
+          curX = nextX;
+          curY = this._topSolidGy(curX) - 1;
+          continue;
+        }
+        break;
+      }
+      const onSpoil = curY + 1 < GRID_H && this.soilType[(curY + 1) * GRID_W + curX] === SOIL.SPOIL;
+      const sL = this._evalSpoilSlideDir(curX, curY, -1, outDir === -1, onSpoil);
+      const sR = this._evalSpoilSlideDir(curX, curY, 1, outDir === 1, onSpoil);
+      const okL = sL && sL.nextY >= this._maxInnerCraterEnvelopeGy(sL.nextX) ? sL : null;
+      const okR = sR && sR.nextY >= this._maxInnerCraterEnvelopeGy(sR.nextX) ? sR : null;
+
+      if (okL && okR) {
+        const pick =
+          Math.abs(okL.score - okR.score) > 0.25
+            ? okL.score > okR.score
+              ? okL
+              : okR
+            : ((curX + curY + seedStep) & 1) === 0
+              ? okL
+              : okR;
+        curX = pick.nextX;
+        curY = pick.nextY;
+      } else if (okL) {
+        curX = okL.nextX;
+        curY = okL.nextY;
+      } else if (okR) {
+        curX = okR.nextX;
+        curY = okR.nextY;
+      } else {
+        break;
+      }
+    }
+
+    const curXMM = curX / CELLS_PER_MM;
+    const curYMM = curY / CELLS_PER_MM;
+    if (
+      curY >= 8 &&
+      curY + 1 < GRID_H &&
+      curYMM <= this.getNaturalSurfaceYMM(curXMM) + 1.5 &&
+      this._isValidSpoilCol(curX) &&
+      this.soilType[curY * GRID_W + curX] === SOIL.AIR &&
+      this.soilType[(curY + 1) * GRID_W + curX] !== SOIL.AIR
+    ) {
+      this._setCell(curX, curY, SOIL.SPOIL, clampedVar, recordDirty);
+      this.recomputeSurfaceColumn(curX);
+      return true;
+    }
+    return false;
+  }
+
+  relaxSpoilSlopes(maxPasses = 24, recordDirty = true) {
+    let totalMoved = 0;
+    for (let pass = 0; pass < maxPasses; pass++) {
+      let moved = 0;
+      const sweepRight = (pass & 1) === 0;
+      for (let i = 9; i < GRID_W - 9; i++) {
+        const gx = sweepRight ? i : GRID_W - 1 - i;
+        const gy = this._topSolidGy(gx);
+        if (gy < 6 || gy >= GRID_H - 6) continue;
+        if (this.soilType[gy * GRID_W + gx] !== SOIL.SPOIL) continue;
+        const outDir = gx / CELLS_PER_MM >= this.entranceX ? 1 : -1;
+        const invalidOrEnv = !this._isValidSpoilCol(gx) || gy < this._maxInnerCraterEnvelopeGy(gx);
+        let shouldMove = invalidOrEnv;
+        if (!shouldMove) {
+          const onSpoil = gy + 1 < GRID_H && this.soilType[(gy + 1) * GRID_W + gx] === SOIL.SPOIL;
+          const sL = this._evalSpoilSlideDir(gx, gy, -1, outDir === -1, onSpoil);
+          const sR = this._evalSpoilSlideDir(gx, gy, 1, outDir === 1, onSpoil);
+          const okL = sL && sL.nextY >= this._maxInnerCraterEnvelopeGy(sL.nextX);
+          const okR = sR && sR.nextY >= this._maxInnerCraterEnvelopeGy(sR.nextX);
+          shouldMove = Boolean(okL || okR);
+        }
+        if (shouldMove) {
+          const variant = this.soilVariant[gy * GRID_W + gx];
+          this._setCell(gx, gy, SOIL.AIR, 0, recordDirty);
+          this.recomputeSurfaceColumn(gx);
+          const startGx = invalidOrEnv ? gx + outDir : gx;
+          if (!this._settleSingleSpoilGrain(startGx, variant, pass, recordDirty)) {
+            if (!invalidOrEnv) {
+              this._setCell(gx, gy, SOIL.SPOIL, variant, recordDirty);
+              this.recomputeSurfaceColumn(gx);
+            } else {
+              this._airCellCount++;
+            }
+          } else {
+            moved++;
+            totalMoved++;
+          }
+        }
+      }
+      if (moved === 0) break;
+    }
+    return totalMoved;
+  }
+
   /**
-   * Drop a spoil grain near xMM on the surface and let it settle down slopes (~35 deg angle of repose).
+   * Drop a spoil grain near xMM on the surface and let it settle down slopes (~18-27 deg rounded sandy repose).
    * Never drops or slides grains into the open entrance shaft or water dish.
    */
   depositSpoilGrain(xMM, soilVariant = 24) {
     let safeX = xMM;
-    if (Math.abs(safeX - this.entranceX) < 9.0) {
-      safeX = this.entranceX + (safeX >= this.entranceX ? 9.0 : -9.0);
+    if (Math.abs(safeX - this.entranceX) < 8.5) {
+      const sign = safeX >= this.entranceX ? 1 : -1;
+      const spread = ((Math.abs(Math.round(xMM * 10)) + Math.round(soilVariant)) % 9) * 0.5;
+      safeX = this.entranceX + sign * (7.5 + spread);
     }
     if (this.waterDish && Math.abs(safeX - this.waterDish.x) < this.waterDish.widthMM * 0.65) {
       safeX = this.waterDish.x + this.waterDish.widthMM * 0.75;
     }
     const gx = clamp(this.mmToCellX(safeX), 8, GRID_W - 9);
-    const dishMinX = this.waterDish ? this.waterDish.x - this.waterDish.widthMM * 0.6 : -999;
-    const dishMaxX = this.waterDish ? this.waterDish.x + this.waterDish.widthMM * 0.6 : -999;
+    const clampedVar = clamp(Math.round(soilVariant), 0, 255);
     let placedCount = 0;
     const pellets = 2;
 
     for (let p = 0; p < pellets; p++) {
-      let curX = clamp(gx + (p === 0 ? 0 : safeX % 1 > 0.5 ? 1 : -1), 8, GRID_W - 9);
-      if (this.isOverOpenShaft(curX)) continue;
-      let curY = Math.max(4, Math.floor(this.surfaceY[curX] * CELLS_PER_MM) - 1);
-
-      // Slide downward until resting on solid soil or reaching angle of repose
-      for (let step = 0; step < GRID_H - 6; step++) {
-        if (curY + 1 >= GRID_H - 4) break;
-        const below = this.soilType[(curY + 1) * GRID_W + curX];
-        if (below === SOIL.AIR) {
-          curY++;
-          continue;
-        }
-        // Check diagonal slide (never slide into open shaft or onto water dish)
-        const leftX = curX - 1;
-        const rightX = curX + 1;
-        const leftMM = leftX / CELLS_PER_MM;
-        const rightMM = rightX / CELLS_PER_MM;
-        const canLeft =
-          leftX > 8 &&
-          !this.isOverOpenShaft(leftX) &&
-          (leftMM < dishMinX || leftMM > dishMaxX) &&
-          this.soilType[(curY + 1) * GRID_W + leftX] === SOIL.AIR &&
-          curY + 2 < GRID_H &&
-          this.soilType[(curY + 2) * GRID_W + leftX] === SOIL.AIR;
-        const canRight =
-          rightX < GRID_W - 9 &&
-          !this.isOverOpenShaft(rightX) &&
-          (rightMM < dishMinX || rightMM > dishMaxX) &&
-          this.soilType[(curY + 1) * GRID_W + rightX] === SOIL.AIR &&
-          curY + 2 < GRID_H &&
-          this.soilType[(curY + 2) * GRID_W + rightX] === SOIL.AIR;
-
-        if (canLeft && canRight) {
-          curX += ((curX + curY + p) & 1) === 0 ? -1 : 1;
-          curY++;
-        } else if (canLeft) {
-          curX--;
-          curY++;
-        } else if (canRight) {
-          curX++;
-          curY++;
-        } else {
-          break;
-        }
-      }
-
-      const curXMM = curX / CELLS_PER_MM;
-      const curYMM = curY / CELLS_PER_MM;
-      if (
-        curY >= 8 &&
-        curY + 1 < GRID_H &&
-        curYMM <= this.getNaturalSurfaceYMM(curXMM) + 1.5 &&
-        !this.isOverOpenShaft(curX) &&
-        this.soilType[curY * GRID_W + curX] === SOIL.AIR &&
-        this.soilType[(curY + 1) * GRID_W + curX] !== SOIL.AIR
-      ) {
-        const clampedVar = clamp(Math.round(soilVariant), 0, 255);
-        this._setCell(curX, curY, SOIL.SPOIL, clampedVar, true);
-        this.recomputeSurfaceColumn(curX);
+      const startGx = clamp(gx + (p === 0 ? 0 : safeX % 1 > 0.5 ? 1 : -1), 8, GRID_W - 9);
+      if (this._settleSingleSpoilGrain(startGx, clampedVar, p, true)) {
         this._airCellCount = Math.max(0, this._airCellCount - 1);
         placedCount++;
       }
@@ -1731,6 +1859,7 @@ export class World {
       }
       this.recomputeSurfaceColumn(gx);
     }
+    this.relaxSpoilSlopes(2, true);
   }
 
   settleDetachedSoilGrains(recordDirty = true, maxGrainCells = 14) {

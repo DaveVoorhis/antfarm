@@ -1716,6 +1716,8 @@ export class Colony {
         y: ant.y,
         z: ant.z ?? 0,
         surfacePlane: ant.surfacePlane || 0,
+        angle: ant.angle,
+        legPhase: ant.legPhase,
       };
       ant._preFrame = ensureAntFrame(ant);
       ant._preFramePos = { x: ant.x, y: ant.y, z: ant.z ?? 0 };
@@ -1759,7 +1761,7 @@ export class Colony {
       if ((ant.surfacePlane || 0) !== prevSf && ant.caste === CASTE.QUEEN) {
         this._constrainBodyInOpenAir(ant, world, 0);
       }
-      this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, false);
+      this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, false, postSolidObjects);
     }
     resolvePhysicalCollisions(this, world, moveDt, {
       solidObjects: postSolidObjects,
@@ -1873,7 +1875,7 @@ export class Colony {
       }
       this._updateSurfaceAttachment(ant, world, moveDt, postSolidObjects, false);
       this._constrainBodyInOpenAir(ant, world, 0);
-      this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true);
+      this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true, postSolidObjects);
       reattachedAnts.push(ant);
     }
     if (reattachedAnts.length > 0) {
@@ -1914,7 +1916,7 @@ export class Colony {
       }
       this._updateSurfaceAttachment(ant, world, moveDt, postSolidObjects, false);
       this._constrainBodyInOpenAir(ant, world, 0);
-      this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true);
+      this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true, postSolidObjects);
       stillFloating.push(ant);
     }
     if (stillFloating.length > 0) {
@@ -1957,7 +1959,7 @@ export class Colony {
             ant.targetZ = ant.surfacePlane === 1 ? -4.4 : 4.4;
             ant.z = ant.targetZ;
             ant._needsGlassZLock = true;
-            this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true);
+            this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true, postSolidObjects);
             snappedFinal = true;
           }
         }
@@ -1975,6 +1977,7 @@ export class Colony {
     // Stamp 3D surface frames to final resolved positions without rotating spheres post-collision;
     // if collision resolution changed surfacePlane/angle/facingLeft/turnProgress (converging on legacyPoseToFrame),
     // rebuild the frame from that exact converged legacy pose.
+    const rebuiltAnts = [];
     for (const ant of this.ants) {
       if (ant.state === ANT_STATE.DEAD) continue;
       if (hasValidSyncedFrame(ant)) {
@@ -1982,8 +1985,49 @@ export class Colony {
       } else {
         delete ant._frameSync;
         ensureAntFrame(ant);
+        rebuiltAnts.push(ant);
       }
       ant._preFrame = null;
+    }
+    let needsRebuiltCollisionPass = false;
+    if (rebuiltAnts.length > 0) {
+      const rebuiltDishBox = getWaterDishBox(world);
+      outerRebuilt: for (const ant of rebuiltAnts) {
+        for (const other of this.ants) {
+          if (other === ant || other.state === ANT_STATE.DEAD) continue;
+          if (antsOverlap(ant, other, 0)) {
+            needsRebuiltCollisionPass = true;
+            break outerRebuilt;
+          }
+        }
+        for (const obj of postSolidObjects) {
+          if (antOverlapsObject(ant, obj, 0)) {
+            needsRebuiltCollisionPass = true;
+            break outerRebuilt;
+          }
+        }
+        if (rebuiltDishBox && antOverlapsWaterDish(ant, rebuiltDishBox, 0)) {
+          needsRebuiltCollisionPass = true;
+          break;
+        }
+      }
+    }
+    if (needsRebuiltCollisionPass) {
+      resolvePhysicalCollisions(this, world, moveDt, {
+        solidObjects: postSolidObjects,
+        iterations: 56,
+        lockSurfacePlaneZ: true,
+        allowTeleportRepair: false,
+      });
+      for (const ant of this.ants) {
+        if (ant.state === ANT_STATE.DEAD) continue;
+        if (hasValidSyncedFrame(ant)) {
+          stampFrameSync(ant);
+        } else {
+          delete ant._frameSync;
+          ensureAntFrame(ant);
+        }
+      }
     }
 
     // Cancel EXCAVATE_DIG if collision separation pushed the worker away from her soil wall
@@ -1997,6 +2041,34 @@ export class Colony {
       ) {
         ant.state = ANT_STATE.EXCAVATE_SEEK;
         ant.stateTimer = Math.min(ant.stateTimer || 4, 4);
+      }
+    }
+
+    // Reconcile legPhase and _visSpeed against final post-collision 3D displacement & rotation
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD || !ant._stepStart) continue;
+      const isQueen = ant.caste === CASTE.QUEEN;
+      const st = ant._stepStart;
+      const netMoved = Math.hypot(ant.x - st.x, ant.y - st.y, (ant.z ?? 0) - st.z);
+      const dAng = Math.abs(angleDiff(st.angle ?? ant.angle, ant.angle));
+      const rotArc = dAng * (isQueen ? 1.45 : 0.90);
+      const effectiveArc = Math.max(netMoved, rotArc);
+      const legRate = isQueen ? 3.0 : 4.8;
+      const dLp = ant.legPhase - (st.legPhase ?? ant.legPhase);
+      const maxVisSpeed = isQueen ? 5.5 : 9.0;
+      const maxDlpStep = isQueen ? 1.2 : 2.0;
+      const needDlp = Math.min(effectiveArc * legRate, maxDlpStep);
+      const isTurning = (ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1;
+
+      if (effectiveArc > 0.008) {
+        if (dLp < needDlp) {
+          ant.legPhase += needDlp - dLp;
+        }
+        ant._visSpeed = Math.min(maxVisSpeed, Math.max(ant.speed || 0, effectiveArc / Math.max(moveDt, 0.001)));
+      } else if (isTurning) {
+        ant._visSpeed = Math.min(maxVisSpeed, Math.max(ant.speed || 0, 0.5));
+      } else {
+        ant._visSpeed = dLp > 0.004 ? Math.min(maxVisSpeed, ant.speed || 0) : 0;
       }
     }
 
@@ -6274,20 +6346,23 @@ export class Colony {
     const open = world.getSubterraneanOpenCells();
     const progress = clamp((open - 6000) / Math.max(1, BIO.MAX_EXCAVATED_CELLS - 6000), 0, 1);
     const minDist = 11 + progress * 4;
-    const maxDist = 28 + progress * 30;
-    let distMM = rng.range(minDist, maxDist);
+    const maxDist = 28 + progress * 44;
+    const distMM = rng.range(minDist, maxDist);
     let dumpX = clamp(world.entranceX + side * distMM, 14, WORLD.WIDTH_MM - 14);
 
-    if (world.getNaturalSurfaceYMM(dumpX) - world.getSurfaceYMM(dumpX) > 14) {
+    const h0 = Math.max(0, world.getNaturalSurfaceYMM(dumpX) - world.getSurfaceYMM(dumpX));
+    if (h0 > 1.8) {
       let bestX = dumpX;
-      let bestH = world.getNaturalSurfaceYMM(dumpX) - world.getSurfaceYMM(dumpX);
-      for (let step = distMM + 4; step <= 116; step += 4) {
+      let bestScore = h0 * 3.5;
+      const maxScan = Math.min(116, maxDist + 36);
+      for (let step = distMM + 5; step <= maxScan; step += 5) {
         const cx = clamp(world.entranceX + side * step, 14, WORLD.WIDTH_MM - 14);
         if (world.waterDish && Math.abs(cx - world.waterDish.x) < world.waterDish.widthMM * 0.75) continue;
         if (Math.abs(cx - world.middenX) < 16) continue;
-        const h = world.getNaturalSurfaceYMM(cx) - world.getSurfaceYMM(cx);
-        if (h < bestH) {
-          bestH = h;
+        const h = Math.max(0, world.getNaturalSurfaceYMM(cx) - world.getSurfaceYMM(cx));
+        const score = h * 3.5 + (step - distMM) * 0.12;
+        if (score < bestScore) {
+          bestScore = score;
           bestX = cx;
         }
       }
@@ -7796,6 +7871,12 @@ export class Colony {
       ant.digTargetX !== null &&
       dist(ant.x, ant.y, ant.digTargetX, ant.digTargetY) < 6.0;
     const floorHere = !isSurfaceHere ? world.findFloorYMM(ant.x, ant.y, isQueen ? 16.0 : 9.0) : null;
+    const climbStandHereY =
+      floorHere !== null
+        ? getAntClimbableStandY(ant, ant.x, ant.z ?? 0, floorHere, solidObjects, world)
+        : Infinity;
+    const effectiveStandHereY =
+      floorHere !== null ? Math.min(floorHere - clearance, climbStandHereY) : null;
     const allowRestLevelingEarly =
       ant.state === ANT_STATE.REST ||
       ant.state === ANT_STATE.NURSE ||
@@ -7804,6 +7885,21 @@ export class Colony {
     const isDepositWalk = ant.state === ANT_STATE.RETURN_FOOD && Number.isFinite(ant._depositSpotX);
     const stopXRadius = isDepositWalk ? 0.35 : 1.5;
     const stopGoalRadius = isDepositWalk ? 0.35 : 1.2;
+    const onGlassStop =
+      !isQueen && ((ant.surfacePlane || 0) !== 0 || (Math.abs(ant.z || 0) > 4.10 && Math.abs(ant.nz || 0) > 0.85));
+    const onGlassDescendingToFloor =
+      onGlassStop &&
+      !isSurfaceHere &&
+      !usingDetour &&
+      (!ant.waypointIds || ant.waypointIds.length === 0) &&
+      Math.sin(ant.angle) > 0.45 &&
+      effectiveStandHereY !== null &&
+      effectiveStandHereY - ant.y > 0.45 &&
+      gy - ant.y > 0.45;
+    const workerNearFloor =
+      effectiveStandHereY !== null &&
+      (Math.abs(ant.y - effectiveStandHereY) < 1.2 ||
+        (climbStandHereY < floorHere - clearance - 0.3 && Math.abs(ant.y - climbStandHereY) < 1.4));
     const settledOverFloorGoal =
       !isSurfaceHere &&
       !usingDetour &&
@@ -7811,15 +7907,21 @@ export class Colony {
       (!ant.waypointIds || ant.waypointIds.length === 0) &&
       floorHere !== null &&
       Math.abs(gx - ant.x) < stopXRadius &&
+      !onGlassDescendingToFloor &&
       ((Math.abs(gy - (floorHere - clearance)) < 2.0 &&
-        (allowRestLevelingEarly ? Math.abs(ant.y - gy) < 5.5 : Math.abs(ant.y - gy) < 2.2)) ||
+        (onGlassStop
+          ? workerNearFloor || Math.abs(ant.y - gy) < 1.2
+          : allowRestLevelingEarly
+          ? Math.abs(ant.y - gy) < 5.5
+          : Math.abs(ant.y - gy) < 2.2)) ||
         (allowRestLevelingEarly &&
           Math.abs(gy - (floorHere - clearance)) < 3.0 &&
-          Math.abs(ant.y - (floorHere - clearance)) < 1.2));
+          (onGlassStop ? workerNearFloor : Math.abs(ant.y - (floorHere - clearance)) < 1.2)));
 
     const hasIntermediateStep = usingDetour || (ant.waypointIds && ant.waypointIds.length > 0);
     const dGoal = dist(ant.x, ant.y, gx, gy);
-    if ((!hasIntermediateStep && dGoal < stopGoalRadius) || settledOverFloorGoal) {
+    const effStopGoalRadius = onGlassDescendingToFloor ? Math.min(stopGoalRadius, 0.45) : stopGoalRadius;
+    if ((!hasIntermediateStep && dGoal < effStopGoalRadius) || settledOverFloorGoal) {
       ant.speed *= 0.4;
       if (!isQueen && (ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE)) {
         ant._groomTimer = (ant._groomTimer ?? rng.range(16, 42)) - moveDt;
@@ -7990,12 +8092,29 @@ export class Colony {
             }
 
             settledHorizontally = true;
+            const onGlassNow =
+              !isQueen && ((ant.surfacePlane || 0) !== 0 || (Math.abs(ant.z || 0) > 4.10 && Math.abs(ant.nz || 0) > 0.85));
+            const dySettle = desiredY - ant.y;
             const settleRate = (isQueen ? 3.5 : 5.5) * moveDt;
-            const nextY = ant.y + clamp(desiredY - ant.y, -settleRate, settleRate);
-            const downClear =
-              nextY <= ant.y + 1e-4 ||
-              !wouldAntOverlapAt(ant, ant.x, nextY, ant.z ?? 0, solidObjects, isQueen ? null : this.ants, stopDishBox);
-            if (!world.isSolidMM(ant.x, nextY) && downClear) {
+            const candDownY = ant.y + clamp(dySettle, -settleRate, settleRate);
+            const downClearForCand =
+              candDownY <= ant.y + 1e-4 ||
+              (!world.isSolidMM(ant.x, candDownY) &&
+                !wouldAntOverlapAt(ant, ant.x, candDownY, ant.z ?? 0, solidObjects, isQueen ? null : this.ants, stopDishBox));
+            const turnDownToDescend =
+              onGlassNow && dySettle > 0.45 && Math.sin(ant.angle) <= 0.72 && downClearForCand;
+            const holdGlassSidewaysY =
+              onGlassNow &&
+              Math.abs(dySettle) > 0.15 &&
+              (dySettle > 0 ? Math.sin(ant.angle) <= 0.72 : Math.sin(ant.angle) >= -0.72);
+            const nextY = holdGlassSidewaysY ? ant.y : candDownY;
+            const canStepDown =
+              !holdGlassSidewaysY &&
+              !world.isSolidMM(ant.x, nextY) &&
+              (nextY <= ant.y + 1e-4 || downClearForCand);
+            const finishGlassDescentFirst =
+              onGlassNow && Math.sin(ant.angle) > 0.72 && dySettle > 0.20 && canStepDown;
+            if (canStepDown) {
               if (!isQueen) {
                 ant.y = nextY;
               } else {
@@ -8009,12 +8128,27 @@ export class Colony {
               }
             }
 
-            const nextAng = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, targetRestAngle), -maxTurn, maxTurn));
-            const straightPts = this.getAntSegmentPoints(ant, nextAng, nextAng, nextAng);
-            const straightHeadClear = !world.isSolidMM(straightPts.headX, straightPts.headY);
-            const straightGasterClear = !this._isGasterSolid(straightPts, world);
-            const levelRes = this._tryLevelPoseAt(ant, world, ant.x, ant.y, nextAng, targetRestAngle);
-            if (levelRes) {
+            let aimRestAngle = turnDownToDescend ? Math.PI * 0.5 : targetRestAngle;
+            let nextAng = finishGlassDescentFirst
+              ? ant.angle
+              : wrapAngle(ant.angle + clamp(angleDiff(ant.angle, aimRestAngle), -maxTurn, maxTurn));
+            let straightPts = this.getAntSegmentPoints(ant, nextAng, nextAng, nextAng);
+            let straightHeadClear = !world.isSolidMM(straightPts.headX, straightPts.headY);
+            let straightGasterClear = !this._isGasterSolid(straightPts, world);
+            let levelRes = finishGlassDescentFirst
+              ? null
+              : this._tryLevelPoseAt(ant, world, ant.x, ant.y, nextAng, aimRestAngle);
+            if (turnDownToDescend && !levelRes) {
+              aimRestAngle = targetRestAngle;
+              nextAng = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, aimRestAngle), -maxTurn, maxTurn));
+              straightPts = this.getAntSegmentPoints(ant, nextAng, nextAng, nextAng);
+              straightHeadClear = !world.isSolidMM(straightPts.headX, straightPts.headY);
+              straightGasterClear = !this._isGasterSolid(straightPts, world);
+              levelRes = this._tryLevelPoseAt(ant, world, ant.x, ant.y, nextAng, aimRestAngle);
+            }
+            if (finishGlassDescentFirst) {
+              // Keep vertical heading while finishing descent along glass to floor
+            } else if (levelRes) {
               ant.angle = nextAng;
               if (straightHeadClear) {
                 ant.headAngle = wrapAngle(ant.headAngle + clamp(angleDiff(ant.headAngle, levelRes.headAngle), -maxTurn, maxTurn));
@@ -8752,12 +8886,56 @@ export class Colony {
         ant.speed *= 0.25;
         if (avoid) ant.targetZ = clamp(avoid.avoidZ, -zLim, zLim);
       }
-      ant.angle = wrapAngle(ant.angle + clamp(turn, -maxTurn, maxTurn));
+      let pitchedSurfGlass = false;
+      if (
+        !isQueen &&
+        (ant.surfacePlane || 0) !== 0 &&
+        clamped.y - prevY > 0.04
+      ) {
+        const surfYHere = world.getSurfaceYMM(clamped.x);
+        const stepDx = clamped.x - prevX;
+        const stepDy = clamped.y - prevY;
+        const remainingDrop = surfYHere - clearance - clamped.y;
+        if (
+          clamped.y < surfYHere - 1.5 &&
+          remainingDrop > stepDy * 2.5 &&
+          Math.hypot(stepDx, stepDy) > 0.05 &&
+          stepDy > Math.abs(stepDx) * 1.1
+        ) {
+          const descAng = Math.atan2(stepDy, stepDx);
+          if (Math.cos(descAng) * dir > 0.05) {
+            const maxPitchStep = Math.min(maxTurn * 1.5, 0.32);
+            const candAng = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, descAng), -maxPitchStep, maxPitchStep));
+            const candPts = this.getAntSegmentPoints(ant, candAng, candAng, candAng);
+            if (
+              !world.isSolidMM(candPts.headX, candPts.headY) &&
+              !this._isGasterSolid(candPts, world) &&
+              !wouldAntOverlapAt(
+                { ...ant, angle: candAng, headAngle: candAng, gasterAngle: candAng, _frameSync: null },
+                ant.x,
+                ant.y,
+                ant.z ?? 0,
+                solidObjects,
+                this.ants,
+                getWaterDishBox(world)
+              )
+            ) {
+              ant.angle = candAng;
+              pitchedSurfGlass = true;
+            }
+          }
+        }
+      }
+      if (!pitchedSurfGlass) {
+        ant.angle = wrapAngle(ant.angle + clamp(turn, -maxTurn, maxTurn));
+      }
       // facingLeft is governed cleanly by isReversal -> _startPivotTurn; never snap mid-exit.
       const prevHead = ant.headAngle ?? ant.angle;
       const prevGaster = ant.gasterAngle ?? ant.angle;
-      ant.headAngle = wrapAngle(prevHead + clamp(angleDiff(prevHead, headSlope + headPosture), -maxTurn * 1.4, maxTurn * 1.4));
-      ant.gasterAngle = wrapAngle(prevGaster + clamp(angleDiff(prevGaster, gasterSlope), -maxTurn * 0.9, maxTurn * 0.9));
+      const tgtHead = pitchedSurfGlass ? wrapAngle(ant.angle + headPosture) : headSlope + headPosture;
+      const tgtGaster = pitchedSurfGlass ? ant.angle : gasterSlope;
+      ant.headAngle = wrapAngle(prevHead + clamp(angleDiff(prevHead, tgtHead), -maxTurn * 1.4, maxTurn * 1.4));
+      ant.gasterAngle = wrapAngle(prevGaster + clamp(angleDiff(prevGaster, tgtGaster), -maxTurn * 0.9, maxTurn * 0.9));
       const movedDist = Math.hypot(ant.x - prevX, ant.y - prevY, approachingOpenMouth ? ant.z - prevZ : 0);
       ant.speed = Math.min(ant.speed, movedDist / Math.max(moveDt, 0.001));
       ant.legPhase += movedDist * legRate;
@@ -9215,7 +9393,8 @@ export class Colony {
         if (Math.abs(nextUgZ - curUgZ) > 1e-4 && !wouldAntOverlapAt(ant, ant.x, ant.y, nextUgZ, solidObjects, this.ants, getWaterDishBox(world))) {
           ant.z = nextUgZ;
         }
-        ant.legPhase += step * (legRate * 0.5);
+        const wallMoved = Math.hypot(ant.x - prevX, ant.y - prevY, (ant.z ?? 0) - curUgZ);
+        ant.legPhase += wallMoved * legRate;
       }
 
       // Clamp to glass enclosure bounds
@@ -10000,7 +10179,7 @@ export class Colony {
     ant.gasterAngle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, ant.gasterAngle), -0.76, 0.76));
   }
 
-  _updateAntFrame3D(ant, world, moveDt, prevPos = null, isPostCollision = false) {
+  _updateAntFrame3D(ant, world, moveDt, prevPos = null, isPostCollision = false, solidObjects = null) {
     if (!ant || ant.state === ANT_STATE.DEAD) return;
     const hasLiveFrame =
       Number.isFinite(ant.nx) &&
@@ -10072,7 +10251,29 @@ export class Colony {
     } else if (needsSdfSample) {
       const sdf = getWorldSDF(world);
       const sd = sdf.sample(ant.x, ant.y, curZ, clearance, { filletMM: 1.1 });
-      if (sd.dist <= clearance + 1.8 && Math.abs(sd.nz) > 1e-4) {
+      const wantsGlass = Boolean(ant._needsGlassZLock) || Math.abs(ant.targetZ || 0) >= 4.35;
+      const hasObjSup = Boolean(
+        !wantsGlass &&
+        Math.abs(curZ) <= 3.65 &&
+        solidObjects &&
+        solidObjects.length > 0 &&
+        hasSolidObjectFootSupport(ant, solidObjects, clearance)
+      );
+      if (hasObjSup && sd.soilDist > clearance + 0.25) {
+        const k = 1.1;
+        const a = clearance;
+        const b = GLASS_STAND_Z + clearance - Math.abs(curZ);
+        if (b - a < k) {
+          const wGlass = clamp(0.5 + (a - b) / (2 * k), 0, 1);
+          const wGround = 1 - wGlass;
+          const len = Math.hypot(wGround, wGlass) || 1;
+          const clampedNz = -Math.sign(curZ) * (wGlass / len);
+          const soilScale = wGround / len;
+          tNx = legFr.nx * soilScale;
+          tNy = legFr.ny * soilScale;
+          tNz = clampedNz;
+        }
+      } else if (sd.dist <= clearance + 1.8 && Math.abs(sd.nz) > 1e-4) {
         const clampedNz = clamp(sd.nz, -1, 1);
         const soilScale = Math.sqrt(Math.max(0, 1 - clampedNz * clampedNz));
         tNx = legFr.nx * soilScale;
@@ -10918,6 +11119,7 @@ export class Colony {
         headYaw: Number.isFinite(a.headYaw) ? a.headYaw : undefined,
         gasterYaw: Number.isFinite(a.gasterYaw) ? a.gasterYaw : undefined,
         _frameSync: undefined,
+        _visSpeed: undefined,
       };
     });
     this.brood = data.brood || [];

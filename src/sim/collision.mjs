@@ -1,6 +1,6 @@
 import { WORLD, CASTE, BROOD_STAGE, FOOD_TYPE, ANT_STATE, CARRY } from '../config.mjs';
 import { getFoodDimensionsMM, FOOD_REST_OFFSET_MM } from '../../public/js/food-visuals.js';
-import { getWorldSDF } from './world-sdf.mjs';
+import { getWorldSDF, GLASS_STAND_Z } from './world-sdf.mjs';
 import {
   hasValidSyncedFrame,
   orthonormalizeFrame,
@@ -271,7 +271,7 @@ function shiftAntZ(ant, dz, lockSurfacePlaneZ = false, allowSurfacePlane = false
  * rendering coherent with zero stale fillet banking.
  * Returns true if the surface plane or any frame/bend value changed meaningfully.
  */
-export function syncAntFrameOnManifold(ant, world) {
+export function syncAntFrameOnManifold(ant, world, solidObjects = null) {
   if (!ant || ant.state === ANT_STATE.DEAD) return false;
   const oldNx = ant.nx;
   const oldNy = ant.ny;
@@ -325,7 +325,29 @@ export function syncAntFrameOnManifold(ant, world) {
       !onTopSurf || Math.abs(ant.targetZ || 0) >= 4.35 || Boolean(ant._needsGlassZLock);
     if (transitioningGlass) {
       const sd = getWorldSDF(world).sample(ant.x, ant.y, curZ, clearance, { filletMM: 1.1 });
-      if (sd.dist <= clearance + 1.8 && Math.abs(sd.nz) > 1e-4) {
+      const wantsGlass = Boolean(ant._needsGlassZLock) || Math.abs(ant.targetZ || 0) >= 4.35;
+      const hasObjSup = Boolean(
+        !wantsGlass &&
+        Math.abs(curZ) <= 3.65 &&
+        solidObjects &&
+        solidObjects.length > 0 &&
+        hasSolidObjectFootSupport(ant, solidObjects, clearance)
+      );
+      if (hasObjSup && sd.soilDist > clearance + 0.25) {
+        const k = 1.1;
+        const a = clearance;
+        const b = GLASS_STAND_Z + clearance - Math.abs(curZ);
+        if (b - a < k) {
+          const wGlass = clamp(0.5 + (a - b) / (2 * k), 0, 1);
+          const wGround = 1 - wGlass;
+          const len = Math.hypot(wGround, wGlass) || 1;
+          const clampedNz = -Math.sign(curZ) * (wGlass / len);
+          const soilScale = wGround / len;
+          tNx = legFr.nx * soilScale;
+          tNy = legFr.ny * soilScale;
+          tNz = clampedNz;
+        }
+      } else if (sd.dist <= clearance + 1.8 && Math.abs(sd.nz) > 1e-4) {
         const clampedNz = clamp(sd.nz, -1, 1);
         const soilScale = Math.sqrt(Math.max(0, 1 - clampedNz * clampedNz));
         tNx = legFr.nx * soilScale;
@@ -4236,7 +4258,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           Math.abs(ant.nz || 0) > 0.15 &&
           Math.abs(curZ) < 3.25;
         if (movedDist > 2.2 || pushedOutOfFillet) {
-          if (syncAntFrameOnManifold(ant, world)) {
+          if (syncAntFrameOnManifold(ant, world, solidObjects)) {
             spheresByIdx[idx] = null;
             if (iter < iterations - 1) anyOverlap = true;
           }

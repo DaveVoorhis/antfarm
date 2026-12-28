@@ -172,7 +172,7 @@ export class SimulationEngine {
       fl: a.facingLeft ? 1 : 0,
       ha: Math.round((a.headAngle ?? a.angle) * 1000) / 1000,
       ga: Math.round((a.gasterAngle ?? a.angle) * 1000) / 1000,
-      sp: Math.round(a.speed * 100) / 100,
+      sp: Math.round((Number.isFinite(a._visSpeed) ? a._visSpeed : a.speed) * 100) / 100,
       lp: Math.round(a.legPhase * 100) / 100,
       tp: a.turnProgress >= 0 ? Math.round(a.turnProgress * 1000) / 1000 : -1,
       age: Math.round(a.ageSec),
@@ -290,6 +290,7 @@ export class SimulationEngine {
     this.world.deserializeBinary(worldBinary);
     this.world.purgeUndergroundSpoil(false);
     this.world.settleDetachedSoilGrains(false);
+    this.world.relaxSpoilSlopes(40, false);
     this.colony.deserialize(meta.colony || {});
     this.colony.sanitizeLoadedState(this.world);
     this.rng.setState(meta.rngState ?? 0x51a7f00d);

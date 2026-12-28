@@ -24,6 +24,7 @@ import {
   antsOverlap,
   resolvePhysicalCollisions,
   syncAntFrameOnManifold,
+  collectSolidObjects,
 } from '../src/sim/collision.mjs';
 import { SimulationEngine } from '../src/sim/engine.mjs';
 
@@ -1226,5 +1227,342 @@ test('Solver sphere-level Z-crossing guard prevents pushing worker through protr
   );
   if (Math.abs(midWorker.z) < 3.25) {
     assert.ok(Math.abs(midWorker.nz) < 0.5, `expected stale corner normal cleared below |z|<3.25, got nz=${midWorker.nz.toFixed(2)}`);
+  }
+});
+
+test('Glass-descending worker settles head-first with active leg motion and zero lateral glide', () => {
+  const fixedDate = new Date('2025-06-15T12:00:00Z');
+  for (const cfg of [
+    { name: 'front-glass', sf: -1, z: 4.4 },
+    { name: 'back-glass', sf: 1, z: -4.4 },
+  ]) {
+    const engine = new SimulationEngine({ seed: 8105 });
+    engine.initNewColony(8105);
+    const { world, rng, colony } = engine;
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 44, 4.4, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 44, 14, 6.2, false);
+    world.recomputeSurfaceProfile();
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'mid_1', x: entX, y: entY + 20, parentId: 'surface_entry' },
+      { id: 'bot', x: royal.x, y: royal.y, parentId: 'mid_1' },
+    ];
+    colony.digTips = [];
+    const [w] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    colony.ants = [w];
+    const floorY = world.getChamberFloorYMM(royal, royal.x);
+    w.x = royal.x;
+    w.y = floorY - 12.0;
+    w.z = cfg.z;
+    w.surfacePlane = cfg.sf;
+    w.surfaceHoldTimer = 0.45;
+    w.angle = Math.PI * 0.5;
+    w.headAngle = w.angle;
+    w.gasterAngle = w.angle;
+    w.facingLeft = false;
+    w.state = ANT_STATE.REST;
+    w.stateTimer = 120;
+    w.greetCooldown = 999;
+    w.turnProgress = -1;
+    delete w._frameSync;
+    colony._setDestination(w, royal.x, floorY - 0.8, world);
+    ensureAntFrame(w);
+
+    let prev = engine._packAnt(w);
+    let sawFloor = false;
+    let sawDetach = false;
+    for (let t = 0; t < 180; t++) {
+      engine.step(0.05, fixedDate);
+      const p = engine._packAnt(w);
+      const b = quatToThreeBasis(p.q);
+      const dx = p.x - prev.x;
+      const dy = p.y - prev.y;
+      const dz = (p.z ?? 0) - (prev.z ?? 0);
+      const d3 = Math.hypot(dx, dy, dz);
+      const dlp = Math.abs(p.lp - prev.lp);
+      const lat = dx * b.rx + dy * b.ry + dz * b.rz;
+      if (d3 > 0.04 && (p.tp ?? -1) < 0) {
+        assert.ok(
+          p.sp > 0.16 && dlp >= 0.005,
+          `${cfg.name} t=${t}: moved d3=${d3.toFixed(3)} without leg motion (sp=${p.sp}, dlp=${dlp.toFixed(4)})`
+        );
+      }
+      if (
+        (p.tp ?? -1) < 0 &&
+        Math.abs(b.nz) > 0.65 &&
+        Math.abs(b.fx) > 0.75 &&
+        Math.abs(dy) > 0.08 &&
+        Math.abs(lat) > 0.7 * d3
+      ) {
+        assert.fail(
+          `${cfg.name} t=${t}: lateral vertical glide on glass (dy=${dy.toFixed(3)}, lat=${lat.toFixed(3)}, fx=${b.fx.toFixed(2)}, nz=${b.nz.toFixed(2)})`
+        );
+      }
+      if (Math.abs(w.y - (floorY - 0.8)) < 1.2) sawFloor = true;
+      if (sawFloor && w.surfacePlane === 0) sawDetach = true;
+      prev = p;
+    }
+    assert.ok(sawFloor, `${cfg.name}: expected worker to reach chamber floor, ended at y=${w.y.toFixed(2)} vs floor=${(floorY - 0.8).toFixed(2)}`);
+    assert.ok(sawDetach, `${cfg.name}: expected worker to detach from glass plane after reaching floor`);
+  }
+});
+
+test('Food-pile-supported underground worker near z=3.35 stays upright instead of rolling onto glass', () => {
+  const { rng, world } = makeFlatWorld(7373);
+  const colony = new Colony();
+  colony.initStarterColony(world, rng, 1_700_000_000_000);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 44, 4.4, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 44, 14, 7.0, false);
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+  const floorY = world.getChamberFloorYMM(royal, royal.x);
+  // Build a thick seed mound reaching ~4 mm above the soil floor around z=3.35
+  const seedX = royal.x;
+  const seedY = floorY - 2.6;
+  colony.food.push({
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: seedX,
+    y: seedY,
+    z: 3.0,
+    mass: 1,
+    maxMass: 1,
+    carbs: 1,
+    protein: 0.3,
+    water: 0.1,
+    ageSec: 0,
+    spoilSec: 10 * 86400,
+    evapSec: null,
+    spoiled: false,
+    stored: true,
+    onMidden: false,
+    portable: true,
+    carriedBy: null,
+  });
+  const solids = collectSolidObjects(colony);
+  const worker = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  worker.x = seedX;
+  worker.y = seedY - 1.3;
+  worker.z = 3.35;
+  worker.surfacePlane = 0;
+  worker.angle = 0;
+  worker.headAngle = 0;
+  worker.gasterAngle = 0;
+  worker.facingLeft = false;
+  worker.turnProgress = -1;
+  worker.targetZ = 3.35;
+  worker.nx = 0;
+  worker.ny = -1;
+  worker.nz = 0;
+  worker.fx = 1;
+  worker.fy = 0;
+  worker.fz = 0;
+  delete worker._frameSync;
+
+  colony._updateAntFrame3D(worker, world, 0.05, null, false, solids);
+  assert.ok(
+    Math.abs(worker.nz) < 0.25,
+    `expected food-pile-supported worker at z=3.35 to stay upright (|nz| < 0.25), got nz=${worker.nz.toFixed(3)}`
+  );
+
+  // syncAntFrameOnManifold must match the same upright food-pile projection
+  worker.nz = -0.8;
+  worker.ny = -0.6;
+  syncAntFrameOnManifold(worker, world, solids);
+  assert.ok(
+    Math.abs(worker.nz) < 0.25,
+    `expected syncAntFrameOnManifold to keep food-pile worker upright (|nz| < 0.25), got nz=${worker.nz.toFixed(3)}`
+  );
+});
+
+test('Partial-block surface obstacle creep keeps packed.sp > 0.25 and advancing packed.lp', () => {
+  const fixedDate = new Date('2025-06-15T12:00:00Z');
+  const engine = new SimulationEngine({ seed: 7474 });
+  engine.initNewColony(7474);
+  const { world, colony } = engine;
+  colony.digTips = [];
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const walker = workers[0];
+  const blocker = workers[1];
+  colony.ants = [walker, blocker];
+
+  const startX = world.entranceX + 18;
+  walker.x = startX;
+  walker.y = world.getSurfaceYMM(startX) - 0.80;
+  walker.z = 0;
+  walker.angle = 0;
+  walker.headAngle = 0;
+  walker.gasterAngle = 0;
+  walker.facingLeft = false;
+  walker.surfacePlane = 0;
+  walker.speed = 2.0;
+  walker.state = ANT_STATE.FORAGE;
+  walker.stateTimer = 60;
+  walker.greetCooldown = 999;
+  walker.turnProgress = -1;
+  colony._setDestination(walker, startX + 20, world.getSurfaceYMM(startX + 20) - 0.80, world);
+
+  blocker.x = startX + 3.2;
+  blocker.y = world.getSurfaceYMM(startX + 3.2) - 0.80;
+  blocker.z = 0.05;
+  blocker.angle = Math.PI;
+  blocker.headAngle = Math.PI;
+  blocker.gasterAngle = Math.PI;
+  blocker.facingLeft = true;
+  blocker.surfacePlane = 0;
+  blocker.speed = 0;
+  blocker.state = ANT_STATE.REST;
+  blocker.targetX = blocker.x;
+  blocker.targetY = blocker.y;
+  blocker.stateTimer = 999;
+  blocker.greetCooldown = 999;
+  blocker.turnProgress = -1;
+
+  let prev = engine._packAnt(walker);
+  let checkedSteps = 0;
+  for (let t = 0; t < 80; t++) {
+    engine.step(0.05, fixedDate);
+    const p = engine._packAnt(walker);
+    const d3 = Math.hypot(p.x - prev.x, p.y - prev.y, (p.z ?? 0) - (prev.z ?? 0));
+    const dlp = Math.abs(p.lp - prev.lp);
+    if (d3 > 0.025 && (p.tp ?? -1) < 0) {
+      checkedSteps++;
+      assert.ok(
+        p.sp > 0.25 && dlp > 0.005,
+        `t=${t}: surface creep d3=${d3.toFixed(3)} had frozen leg state sp=${p.sp}, dlp=${dlp.toFixed(4)}`
+      );
+    }
+    prev = p;
+  }
+  assert.ok(checkedSteps >= 5, `expected >= 5 moving steps checked, got ${checkedSteps}`);
+});
+
+test('Multi-chamber crowded colony 200-tick sweep maintains 0 overlaps, 0 no-leg motion, and 0 glass lateral streaks', () => {
+  const fixedDate = new Date('2025-06-15T12:00:00Z');
+  const engine = new SimulationEngine({ seed: 7575 });
+  engine.initNewColony(7575);
+  const { world, rng, colony } = engine;
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 46, 4.4, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 46, 15, 6.5, false);
+  const gran = world.carveChamber('granary', entX + 26, entY + 26, 12, 5.5, false);
+  world._carveTunnelSegment(entX, entY + 24, gran.x - 8, gran.y, 3.8, rng, false);
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'mid', x: entX, y: entY + 24, parentId: 'surface_entry' },
+    { id: 'royal', x: royal.x, y: royal.y, parentId: 'mid' },
+    { id: 'gran', x: gran.x, y: gran.y, parentId: 'mid' },
+  ];
+  colony.digTips = [];
+  colony.addFood(world, FOOD_TYPE.SEEDS, entX + 20, rng);
+  colony.addFood(world, FOOD_TYPE.PROTEIN, entX - 18, rng);
+
+  const qFloor = world.getChamberFloorYMM(royal, royal.x);
+  const queen = colony.getQueen();
+  queen.x = royal.x;
+  queen.y = qFloor - 0.95;
+  queen.z = 2.0;
+  queen.surfacePlane = 0;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 40;
+  delete queen._frameSync;
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  workers.forEach((w, idx) => {
+    delete w._frameSync;
+    if (idx < 4) {
+      w.x = entX;
+      w.y = entY + 10 + idx * 7;
+      w.z = idx % 2 === 0 ? 4.4 : -4.4;
+      w.surfacePlane = idx % 2 === 0 ? -1 : 1;
+      w.surfaceHoldTimer = 0.45;
+      w.angle = idx % 2 === 0 ? Math.PI * 0.5 : -Math.PI * 0.5;
+      w.facingLeft = false;
+      w.state = ANT_STATE.REST;
+      colony._setDestination(w, royal.x + (idx - 1.5) * 3, qFloor - 0.8, world);
+    } else if (idx < 10) {
+      const fx = royal.x - 8 + (idx - 4) * 3.0;
+      const tx = royal.x + (idx - 6.5) * 2.2;
+      w.x = fx;
+      w.y = world.getChamberFloorYMM(royal, fx) - 0.80;
+      w.z = idx % 2 === 0 ? -2.4 : 2.2;
+      w.surfacePlane = 0;
+      w.state = ANT_STATE.NURSE;
+      colony._setDestination(w, tx, world.getChamberFloorYMM(royal, tx) - 0.80, world);
+    } else {
+      const sx = entX - 12 + (idx - 10) * 6;
+      w.x = sx;
+      w.y = world.getSurfaceYMM(sx) - 0.80;
+      w.z = idx % 2 === 0 ? -1.8 : 1.8;
+      w.surfacePlane = 0;
+      w.state = ANT_STATE.FORAGE;
+    }
+    w.headAngle = w.angle;
+    w.gasterAngle = w.angle;
+    w.stateTimer = 60;
+    w.turnProgress = -1;
+  });
+
+  colony.sanitizeLoadedState(world);
+  let prev = new Map(colony.ants.filter((a) => a.state !== ANT_STATE.DEAD).map((a) => [a.id, engine._packAnt(a)]));
+  const glassLatStreak = new Map();
+
+  for (let t = 0; t < 200; t++) {
+    engine.step(0.05, fixedDate);
+    const live = colony.ants.filter((a) => a.state !== ANT_STATE.DEAD);
+    for (let i = 0; i < live.length; i++) {
+      const a = live[i];
+      assert.equal(world.isSolidMM(a.x, a.y), false, `t=${t}: ant #${a.id} center in solid soil`);
+      for (let j = i + 1; j < live.length; j++) {
+        assert.equal(antsOverlap(a, live[j], 0), false, `t=${t}: overlap ${a.id} vs ${live[j].id}`);
+      }
+      const p = engine._packAnt(a);
+      const maxSp = a.caste === CASTE.QUEEN ? 5.51 : 9.01;
+      assert.ok(p.sp <= maxSp, `t=${t} ant #${a.id}: packed sp=${p.sp} exceeded cap ${maxSp}`);
+      const pr = prev.get(a.id);
+      if (pr) {
+        const dx = p.x - pr.x;
+        const dy = p.y - pr.y;
+        const dz = (p.z ?? 0) - (pr.z ?? 0);
+        const d3 = Math.hypot(dx, dy, dz);
+        const dlp = Math.abs(p.lp - pr.lp);
+        const b = quatToThreeBasis(p.q);
+        const lat = dx * b.rx + dy * b.ry + dz * b.rz;
+        if (d3 > 0.04 && (p.tp ?? -1) < 0) {
+          assert.ok(
+            p.sp > 0.16 && dlp >= 0.005,
+            `t=${t} ant #${a.id}: moved d3=${d3.toFixed(3)} without leg motion (sp=${p.sp}, dlp=${dlp.toFixed(4)}, st=${a.state}, sf=${a.surfacePlane})`
+          );
+        }
+        const isGlassLat =
+          (p.tp ?? -1) < 0 &&
+          Math.abs(b.nz) > 0.85 &&
+          Math.abs(dz) < 0.25 &&
+          d3 > 0.08 &&
+          Math.abs(lat) > 0.85 * d3;
+        const prevSt = glassLatStreak.get(a.id) || { streak: 0, cum: 0, sign: 0 };
+        let st;
+        if (isGlassLat) {
+          const sign = Math.sign(lat);
+          st = sign === prevSt.sign
+            ? { streak: prevSt.streak + 1, cum: prevSt.cum + Math.abs(lat), sign }
+            : { streak: 1, cum: Math.abs(lat), sign };
+        } else {
+          st = { streak: 0, cum: 0, sign: 0 };
+        }
+        glassLatStreak.set(a.id, st);
+        assert.ok(
+          st.streak < 4 && st.cum < 0.85,
+          `t=${t} ant #${a.id}: sustained glass lateral glide streak=${st.streak} cum=${st.cum.toFixed(3)} (d=[${dx.toFixed(3)},${dy.toFixed(3)},${dz.toFixed(3)}], lat=${lat.toFixed(3)}, f=[${b.fx.toFixed(2)},${b.fy.toFixed(2)},${b.fz.toFixed(2)}], n=[${b.nx.toFixed(2)},${b.ny.toFixed(2)},${b.nz.toFixed(2)}])`
+        );
+      }
+      prev.set(a.id, p);
+    }
   }
 });
