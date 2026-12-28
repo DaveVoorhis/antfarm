@@ -2899,42 +2899,177 @@ export class Colony {
     return pen;
   }
 
+  _isQueenHorizontalPoseClear(ant, world, x, y, facingLeft) {
+    if (world.isSolidMM(x, y) || world.isSolidMM(x, y - 3.2)) return false;
+    const flatA = facingLeft ? Math.PI : 0;
+    if (
+      !world.isSolidMM(x, y + QUEEN_FOOT_MM + 0.55) ||
+      !world.hasSoilFootSupport(x, y, flatA, facingLeft, QUEEN_FOOT_MM, 4.45)
+    ) {
+      return false;
+    }
+    const probe = {
+      ...ant,
+      x,
+      y,
+      angle: flatA,
+      headAngle: flatA,
+      gasterAngle: flatA,
+      facingLeft,
+      surfacePlane: 0,
+      turnProgress: -1,
+    };
+    const pts = this.getAntSegmentPoints(probe, flatA, flatA, flatA);
+    return (
+      !world.isSolidMM(pts.headX, pts.headY) &&
+      !world.isSolidMM(pts.neckX, pts.neckY) &&
+      !world.isSolidMM(pts.waistX, pts.waistY) &&
+      !this._isGasterSolid(pts, world)
+    );
+  }
+
+  _tryLevelPoseAt(ant, world, x, y, testAng, targetRestAngle) {
+    if (world.isSolidMM(x, y)) return null;
+    const probe = { ...ant, x, y };
+    let ha = testAng;
+    let ga = testAng;
+    let pts = this.getAntSegmentPoints(probe, testAng, ha, ga);
+    if (world.isSolidMM(pts.neckX, pts.neckY) || world.isSolidMM(pts.waistX, pts.waistY)) {
+      return null;
+    }
+
+    if (world.isSolidMM(pts.headX, pts.headY)) {
+      const headPref = angleDiff(testAng, targetRestAngle) >= 0 ? 1 : -1;
+      const headCandidates = [
+        wrapAngle(testAng + clamp(angleDiff(testAng, targetRestAngle), -0.55, 0.55)),
+        wrapAngle(testAng + clamp(angleDiff(testAng, ant.headAngle ?? testAng), -0.55, 0.55)),
+        wrapAngle(testAng + 0.22 * headPref),
+        wrapAngle(testAng - 0.22 * headPref),
+        wrapAngle(testAng + 0.40 * headPref),
+        wrapAngle(testAng - 0.40 * headPref),
+        wrapAngle(testAng + 0.55 * headPref),
+        wrapAngle(testAng - 0.55 * headPref),
+      ];
+      let foundHead = false;
+      for (const candHa of headCandidates) {
+        const p = this.getAntSegmentPoints(probe, testAng, candHa, ga);
+        if (!world.isSolidMM(p.headX, p.headY)) {
+          ha = candHa;
+          pts = p;
+          foundHead = true;
+          break;
+        }
+      }
+      if (!foundHead) return null;
+    }
+
+    if (this._isGasterSolid(pts, world)) {
+      const gasterPref = angleDiff(testAng, targetRestAngle) >= 0 ? 1 : -1;
+      const gasterCandidates = [
+        wrapAngle(testAng + clamp(angleDiff(testAng, targetRestAngle), -0.72, 0.72)),
+        wrapAngle(testAng + clamp(angleDiff(testAng, ant.gasterAngle ?? testAng), -0.72, 0.72)),
+        wrapAngle(testAng + 0.22 * gasterPref),
+        wrapAngle(testAng - 0.22 * gasterPref),
+        wrapAngle(testAng + 0.42 * gasterPref),
+        wrapAngle(testAng - 0.42 * gasterPref),
+        wrapAngle(testAng + 0.60 * gasterPref),
+        wrapAngle(testAng - 0.60 * gasterPref),
+        wrapAngle(testAng + 0.72 * gasterPref),
+        wrapAngle(testAng - 0.72 * gasterPref),
+      ];
+      let foundGaster = false;
+      for (const candGa of gasterCandidates) {
+        const p = this.getAntSegmentPoints(probe, testAng, ha, candGa);
+        if (!this._isGasterSolid(p, world)) {
+          ga = candGa;
+          foundGaster = true;
+          break;
+        }
+      }
+      if (!foundGaster) return null;
+    }
+
+    return { headAngle: ha, gasterAngle: ga };
+  }
+
   _findQueenRestSpot(ant, world, royal, rng = null) {
     const royalCenterFloor = world.getChamberFloorYMM(royal, royal.x);
-    const maxOff = Math.max(1.5, Math.min(royal.rx * 0.42, royal.rx - 6.8));
+    const maxOff = Math.max(2.0, royal.rx - 4.0);
     const candidates = [royal.x];
-    for (let tx = royal.x - maxOff; tx <= royal.x + maxOff + 0.001; tx += 1.0) {
+    for (let tx = royal.x - maxOff; tx <= royal.x + maxOff + 0.001; tx += 0.75) {
       if (Math.abs(tx - royal.x) > 0.05) candidates.push(tx);
     }
     let best = null;
     let bestScore = Infinity;
     for (const tx of candidates) {
-      const floorY = world.getChamberFloorYMM(royal, tx);
-      const ceilY = world.findCeilingYMM(tx, floorY - 1.0, royal.ry + 4.0);
-      const tight = ceilY !== null && floorY - ceilY < 4.6;
+      const foundFloor = world.findFloorYMM(tx, royal.y, royal.ry + 8.0);
+      if (foundFloor === null) continue;
+      const floorY = foundFloor;
+      const standY = floorY - QUEEN_FOOT_MM;
+      if (world.isSolidMM(tx, standY)) continue;
+      const ceilY = world.findCeilingYMM(tx, floorY - 1.0, royal.ry + 6.0);
+      if (ceilY !== null && floorY - ceilY < 4.4) continue;
+      const clearRight = this._isQueenHorizontalPoseClear(ant, world, tx, standY, false);
+      const clearLeft = this._isQueenHorizontalPoseClear(ant, world, tx, standY, true);
+      if (!clearRight && !clearLeft) continue;
+
       const sideBlocked =
-        world.isSolidMM(tx + 6.2, floorY - QUEEN_FOOT_MM) ||
-        world.isSolidMM(tx - 6.2, floorY - QUEEN_FOOT_MM) ||
+        world.isSolidMM(tx + 6.2, standY) ||
+        world.isSolidMM(tx - 6.2, standY) ||
         world.isSolidMM(tx + 6.2, floorY - 2.6) ||
         world.isSolidMM(tx - 6.2, floorY - 2.6) ||
         world.isSolidMM(tx + 3.5, floorY - 4.0) ||
         world.isSolidMM(tx - 3.5, floorY - 4.0);
-      if (tight || sideBlocked) continue;
+      let marginPenalty = sideBlocked ? 8.0 : 0;
+      const preferredFacingLeft =
+        clearRight && !clearLeft ? false : clearLeft && !clearRight ? true : null;
+      if (preferredFacingLeft !== null) {
+        marginPenalty += 14.0;
+        if (Boolean(ant.facingLeft) !== preferredFacingLeft) {
+          marginPenalty += 2.5;
+        }
+      }
       const foodPenalty = this._queenFloorFoodPenalty(tx, floorY);
       const score =
         foodPenalty +
+        marginPenalty +
         Math.abs(tx - royal.x) * 0.35 +
         (rng ? rng.range(0, 1.4) : 0);
       if (score < bestScore) {
         bestScore = score;
-        best = { x: tx, floorY, foodPenalty };
+        best = { x: tx, floorY, foodPenalty, preferredFacingLeft };
       }
     }
     if (best) return best;
+
+    let fbBest = null;
+    let fbScore = -Infinity;
+    const fbOff = royal.rx * 0.65;
+    for (let tx = royal.x - fbOff; tx <= royal.x + fbOff + 0.001; tx += 1.0) {
+      const foundFloor = world.findFloorYMM(tx, royal.y, royal.ry + 8.0);
+      if (foundFloor === null) continue;
+      const floorY = foundFloor;
+      const standY = floorY - QUEEN_FOOT_MM;
+      if (world.isSolidMM(tx, standY)) continue;
+      const ceilY = world.findCeilingYMM(tx, floorY - 1.0, royal.ry + 6.0);
+      const headroom = ceilY !== null ? floorY - ceilY : royal.ry * 2.0;
+      const lw = world.findSideWallXMM(tx, standY, -1, 12.0);
+      const rw = world.findSideWallXMM(tx, standY, 1, 12.0);
+      const openWidth = (rw ?? tx + 12.0) - (lw ?? tx - 12.0);
+      const foodPenalty = this._queenFloorFoodPenalty(tx, floorY);
+      const score = headroom + openWidth - foodPenalty * 0.2;
+      if (score > fbScore) {
+        fbScore = score;
+        fbBest = { x: tx, floorY, foodPenalty, preferredFacingLeft: null };
+      }
+    }
+    if (fbBest) return fbBest;
+
     return {
       x: royal.x,
       floorY: royalCenterFloor,
       foodPenalty: this._queenFloorFoodPenalty(royal.x, royalCenterFloor),
+      preferredFacingLeft: null,
     };
   }
 
@@ -2944,6 +3079,7 @@ export class Colony {
     const entY = world.getNaturalSurfaceYMM(entX);
 
     if (ant.state === ANT_STATE.TROPHALLAXIS) {
+      ant._queenLodgedTimer = 0;
       ant.stateTimer -= dtSec;
       ant.speed = 0;
       const cz = ant.z ?? 0;
@@ -2957,6 +3093,49 @@ export class Colony {
       const royalCenterFloor = world.getChamberFloorYMM(royal, royal.x);
       const distToRoyal = dist(ant.x, ant.y, royal.x, royalCenterFloor - QUEEN_FOOT_MM);
       ant.stateTimer -= dtSec;
+      if (distToRoyal < royal.rx + 6.0 && ant.turnProgress < 0) {
+        const qFloorY = world.findFloorYMM(ant.x, ant.y, 16.0);
+        const isSteep = Math.abs(Math.sin(ant.angle)) > 0.36;
+        const isOffFloorGlass =
+          (ant.surfacePlane || 0) !== 0 &&
+          qFloorY !== null &&
+          (qFloorY - ant.y > 2.2 || isSteep);
+        const needsRescue = isSteep || isOffFloorGlass;
+        if (!needsRescue) {
+          ant._queenLodgedTimer = 0;
+          ant._queenLodgedX = ant.x;
+          ant._queenLodgedY = ant.y;
+        } else if (
+          ant._queenLodgedX === undefined ||
+          dist(ant.x, ant.y, ant._queenLodgedX, ant._queenLodgedY) >= 1.2
+        ) {
+          ant._queenLodgedX = ant.x;
+          ant._queenLodgedY = ant.y;
+          ant._queenLodgedTimer = 0;
+        } else {
+          ant._queenLodgedTimer = (ant._queenLodgedTimer || 0) + dtSec;
+        }
+        if (ant._queenLodgedTimer >= 2.5) {
+          ant._queenLodgedTimer = 0;
+          ant._queenLodgedX = ant.x;
+          ant._queenLodgedY = ant.y;
+          const spot = this._findQueenRestSpot(ant, world, royal, null);
+          const spotY = spot.floorY - QUEEN_FOOT_MM;
+          if (dist(ant.x, ant.y, spot.x, spotY) >= 1.5) {
+            this._setDestination(ant, spot.x, spotY, world, true);
+          } else {
+            ant.targetX = spot.x;
+            ant.targetY = spotY;
+            ant.waypointIds = null;
+            ant.detourPoints = null;
+          }
+          ant.stateTimer = rng.range(18, 30);
+        }
+      } else {
+        ant._queenLodgedTimer = 0;
+        ant._queenLodgedX = ant.x;
+        ant._queenLodgedY = ant.y;
+      }
       if (distToRoyal < royal.rx * 0.65 && ant.speed < 0.25 && ant.turnProgress < 0 && ant.stateTimer > 1.5) {
         const curFoodPen = this._queenFloorFoodPenalty(ant.x, world.getChamberFloorYMM(royal, ant.x));
         if (curFoodPen > 15 && this._findQueenRestSpot(ant, world, royal, null).foodPenalty + 10 < curFoodPen) {
@@ -2984,9 +3163,16 @@ export class Colony {
         const shelterY = Math.max(entY + 12, deepest.y - 12);
         const shelterX = deepest.x;
         const dShelter = dist(ant.x, ant.y, shelterX, shelterY);
+        const lw = world.findSideWallXMM(ant.x, ant.y, -1, 12.0);
+        const rw = world.findSideWallXMM(ant.x, ant.y, 1, 12.0);
+        const inWideCavity = (rw ?? ant.x + 12.0) - (lw ?? ant.x - 12.0) >= 9.5;
         const inShelterBand =
-          Math.abs(ant.x - shelterX) <= 6.5 && ant.y >= entY + 12 && ant.y <= deepest.y - 2;
+          Math.abs(ant.x - shelterX) <= (inWideCavity ? 14.0 : 6.5) &&
+          ant.y >= entY + 12 &&
+          ant.y <= (inWideCavity ? deepest.y + 10 : deepest.y - 2);
         if (dShelter <= 6.5 || inShelterBand) {
+          ant.waypointIds = null;
+          ant.detourPoints = null;
           ant.targetX = ant.x;
           ant.targetY = ant.y;
           ant.speed = 0;
@@ -7004,7 +7190,7 @@ export class Colony {
       ant.state === ANT_STATE.EXCAVATE_SEEK &&
       ant.digTargetX !== null &&
       dist(ant.x, ant.y, ant.digTargetX, ant.digTargetY) < 6.0;
-    const floorHere = !isSurfaceHere ? world.findFloorYMM(ant.x, ant.y, 9.0) : null;
+    const floorHere = !isSurfaceHere ? world.findFloorYMM(ant.x, ant.y, isQueen ? 16.0 : 9.0) : null;
     const allowRestLevelingEarly =
       ant.state === ANT_STATE.REST ||
       ant.state === ANT_STATE.NURSE ||
@@ -7088,75 +7274,167 @@ export class Colony {
           ant.state === ANT_STATE.NURSE ||
           ant.state === ANT_STATE.RETURN_FOOD ||
           isQueen;
-        const floorY = allowRestLeveling ? world.findFloorYMM(ant.x, ant.y, 9.0) : null;
+        const floorY = allowRestLeveling ? world.findFloorYMM(ant.x, ant.y, isQueen ? 16.0 : 9.0) : null;
         let settledHorizontally = false;
         if (floorY !== null) {
-          if (
-            Math.abs(Math.sin(ant.angle)) < 0.70 &&
-            Math.cos(ant.angle) * (ant.facingLeft ? -1 : 1) < -0.35
-          ) {
-            if ((ant.surfacePlane || 0) !== 0) {
-              ant.facingLeft = Math.cos(ant.angle) < 0;
-            } else if ((ant._uTurnCooldown || 0) <= 0) {
-              const tgtA = Math.cos(ant.angle) < 0 ? Math.PI : 0;
-              if (this._startPivotTurn(ant, tgtA, world, rng, { toFacingLeft: Math.cos(ant.angle) < 0 })) {
-                return;
-              }
+          const checkY = Math.min(ant.y, floorY - clearance - 1.2);
+          const wallLook = isQueen ? 12.0 : 5.0;
+          let leftW = world.findSideWallXMM(ant.x, checkY, -1, wallLook);
+          let rightW = world.findSideWallXMM(ant.x, checkY, 1, wallLook);
+          let openWidth = (rightW ?? ant.x + wallLook) - (leftW ?? ant.x - wallLook);
+          if (isQueen && floorY - ant.y > 2.5 && !world.isSolidMM(ant.x, floorY - clearance - 1.6)) {
+            const altY = floorY - clearance - 1.6;
+            const altLW = world.findSideWallXMM(ant.x, altY, -1, wallLook);
+            const altRW = world.findSideWallXMM(ant.x, altY, 1, wallLook);
+            const altWidth = (altRW ?? ant.x + wallLook) - (altLW ?? ant.x - wallLook);
+            if (altWidth > openWidth) {
+              leftW = altLW;
+              rightW = altRW;
+              openWidth = altWidth;
             }
           }
-          const dir = ant.facingLeft ? -1 : 1;
-          const fx = clamp(ant.x + dir * (0.55 * s), 2, WORLD.WIDTH_MM - 2);
-          const rx = clamp(ant.x - dir * (0.55 * s), 2, WORLD.WIDTH_MM - 2);
-          const fFront = world.findFloorYMM(fx, ant.y, 9.0);
-          const fRear = world.findFloorYMM(rx, ant.y, 9.0);
-          const validF = fFront !== null && Math.abs(fFront - floorY) <= 3.5 ? fFront : floorY;
-          const validR = fRear !== null && Math.abs(fRear - floorY) <= 3.5 ? fRear : floorY;
-          const rawSlope = Math.atan2(validF - validR, fx - rx || dir * 0.01);
-          const maxTilt = isQueen ? 0.24 : 0.40;
-          const baseHoriz = dir === 1 ? 0 : Math.PI;
-          const targetRestAngle = wrapAngle(baseHoriz + clamp(angleDiff(baseHoriz, rawSlope), -maxTilt, maxTilt));
-          const groundRef = Math.max(floorY - 0.35, Math.min(floorY, (validF + validR) * 0.5));
-          const effClearance = clearance / Math.max(0.65, Math.abs(Math.cos(targetRestAngle)));
-          let standY = groundRef - effClearance;
-          const ceilY = world.findCeilingYMM(ant.x, ant.y, 8.0);
-          if (ceilY !== null && standY < ceilY + clearance) {
-            standY = Math.max(ceilY + 0.5, (ceilY + groundRef) * 0.5);
-          }
-
-          const checkY = Math.min(ant.y, standY - 1.2);
-          const wallLook = isQueen ? 6.5 : 5.0;
-          const leftW = world.findSideWallXMM(ant.x, checkY, -1, wallLook);
-          const rightW = world.findSideWallXMM(ant.x, checkY, 1, wallLook);
-          const openWidth = (rightW ?? ant.x + wallLook) - (leftW ?? ant.x - wallLook);
           const minRestWidth = isQueen ? 9.5 : 5.0;
 
           if (openWidth >= minRestWidth) {
+            if (
+              (isQueen || Math.abs(Math.sin(ant.angle)) < 0.70) &&
+              Math.cos(ant.angle) * (ant.facingLeft ? -1 : 1) < (isQueen ? -0.18 : -0.35)
+            ) {
+              const wantLeft = Math.cos(ant.angle) < 0;
+              if ((ant.surfacePlane || 0) !== 0) {
+                ant.facingLeft = wantLeft;
+              } else if ((ant._uTurnCooldown || 0) <= 0) {
+                const tgtA = wantLeft ? Math.PI : 0;
+                if (this._startPivotTurn(ant, tgtA, world, rng, { toFacingLeft: wantLeft })) {
+                  return;
+                }
+              }
+            } else if (isQueen && Math.abs(Math.cos(ant.angle)) <= 0.18 && (ant.surfacePlane || 0) !== 0) {
+              const clearR = this._isQueenHorizontalPoseClear(ant, world, ant.x, floorY - QUEEN_FOOT_MM, false);
+              const clearL = this._isQueenHorizontalPoseClear(ant, world, ant.x, floorY - QUEEN_FOOT_MM, true);
+              if (clearR && !clearL) {
+                ant.facingLeft = false;
+              } else if (clearL && !clearR) {
+                ant.facingLeft = true;
+              } else {
+                const leftSpace = ant.x - (leftW ?? ant.x - wallLook);
+                const rightSpace = (rightW ?? ant.x + wallLook) - ant.x;
+                ant.facingLeft = rightSpace >= leftSpace;
+              }
+            }
+
+            const dir = ant.facingLeft ? -1 : 1;
+            const fx = clamp(ant.x + dir * (0.55 * s), 2, WORLD.WIDTH_MM - 2);
+            const rx = clamp(ant.x - dir * (0.55 * s), 2, WORLD.WIDTH_MM - 2);
+            const fFront = world.findFloorYMM(fx, ant.y, isQueen ? 16.0 : 9.0);
+            const fRear = world.findFloorYMM(rx, ant.y, isQueen ? 16.0 : 9.0);
+            const validF = fFront !== null && Math.abs(fFront - floorY) <= 3.5 ? fFront : floorY;
+            const validR = fRear !== null && Math.abs(fRear - floorY) <= 3.5 ? fRear : floorY;
+            const rawSlope = Math.atan2(validF - validR, fx - rx || dir * 0.01);
+            const maxTilt = isQueen ? 0.24 : 0.40;
+            const baseHoriz = dir === 1 ? 0 : Math.PI;
+            const targetRestAngle = wrapAngle(baseHoriz + clamp(angleDiff(baseHoriz, rawSlope), -maxTilt, maxTilt));
+            const groundRef = Math.max(floorY - 0.35, Math.min(floorY, (validF + validR) * 0.5));
+            const effClearance = clearance / Math.max(0.65, Math.abs(Math.cos(targetRestAngle)));
+            let standY = groundRef - effClearance;
+            const ceilY = world.findCeilingYMM(ant.x, ant.y, isQueen ? 14.0 : 8.0);
+            if (ceilY !== null && standY < ceilY + clearance) {
+              standY = Math.max(ceilY + 0.5, (ceilY + groundRef) * 0.5);
+            }
+
+            let desiredY = standY;
+            if (isQueen) {
+              const sinA = Math.sin(ant.angle);
+              const cosA = Math.abs(Math.cos(ant.angle));
+              const onGlass = (ant.surfacePlane || 0) !== 0;
+              const flankPad = onGlass ? cosA * 1.55 + 0.15 : 0;
+              const downNeed = Math.max(effClearance, sinA * 3.15 + 0.30, -sinA * 5.85 + 0.30, flankPad);
+              const upNeed = Math.max(clearance, -sinA * 3.15 + 0.30, sinA * 5.85 + 0.30, flankPad);
+              if (ceilY !== null && floorY - ceilY < downNeed + upNeed) {
+                desiredY = ceilY + (floorY - ceilY) * (upNeed / (upNeed + downNeed));
+              } else {
+                desiredY = Math.min(standY, floorY - downNeed);
+              }
+            }
+
             settledHorizontally = true;
             const settleRate = (isQueen ? 3.5 : 5.5) * moveDt;
-            const nextY = ant.y + clamp(standY - ant.y, -settleRate, settleRate);
-            if (!world.isSolidMM(ant.x, nextY)) ant.y = nextY;
+            const nextY = ant.y + clamp(desiredY - ant.y, -settleRate, settleRate);
+            if (!world.isSolidMM(ant.x, nextY)) {
+              if (!isQueen) {
+                ant.y = nextY;
+              } else {
+                const curPts = this.getAntSegmentPoints(ant);
+                const curClear = !world.isSolidMM(curPts.headX, curPts.headY) && !this._isGasterSolid(curPts, world);
+                const nextPts = this.getAntSegmentPoints({ ...ant, y: nextY });
+                const nextClear = !world.isSolidMM(nextPts.headX, nextPts.headY) && !this._isGasterSolid(nextPts, world);
+                if (!curClear || nextClear) {
+                  ant.y = nextY;
+                }
+              }
+            }
 
             const nextAng = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, targetRestAngle), -maxTurn, maxTurn));
-            const testPts = this.getAntSegmentPoints(ant, nextAng, nextAng, nextAng);
-            const hBlk = world.isSolidMM(testPts.headX, testPts.headY);
-            const gBlk = this._isGasterSolid(testPts, world);
-            if (!hBlk && !gBlk) {
+            const straightPts = this.getAntSegmentPoints(ant, nextAng, nextAng, nextAng);
+            const straightHeadClear = !world.isSolidMM(straightPts.headX, straightPts.headY);
+            const straightGasterClear = !this._isGasterSolid(straightPts, world);
+            const levelRes = this._tryLevelPoseAt(ant, world, ant.x, ant.y, nextAng, targetRestAngle);
+            if (levelRes) {
               ant.angle = nextAng;
+              if (straightHeadClear) {
+                ant.headAngle = wrapAngle(ant.headAngle + clamp(angleDiff(ant.headAngle, levelRes.headAngle), -maxTurn, maxTurn));
+              } else {
+                ant.headAngle = levelRes.headAngle;
+              }
+              if (straightGasterClear) {
+                ant.gasterAngle = wrapAngle(ant.gasterAngle + clamp(angleDiff(ant.gasterAngle, levelRes.gasterAngle), -maxTurn, maxTurn));
+              } else {
+                ant.gasterAngle = levelRes.gasterAngle;
+              }
             } else {
-              const nudgeDir = hBlk && !gBlk ? -dir : gBlk && !hBlk ? dir : 0;
-              if (nudgeDir !== 0) {
-                const nx = clamp(ant.x + nudgeDir * Math.min(1.5, moveDt * 6.0), 3, WORLD.WIDTH_MM - 3);
-                if (!world.isSolidMM(nx, ant.y)) {
+              const hBlk = !straightHeadClear;
+              const gBlk = !straightGasterClear;
+              const leftSpace = ant.x - (leftW ?? ant.x - wallLook);
+              const rightSpace = (rightW ?? ant.x + wallLook) - ant.x;
+              const openDirX = hBlk && !gBlk ? -dir : gBlk && !hBlk ? dir : (rightSpace >= leftSpace ? 1 : -1);
+              const stepMM = Math.min(1.5, moveDt * 6.0);
+              const shifts = [
+                [openDirX * stepMM, 0],
+                [openDirX * stepMM, -stepMM * 0.6],
+                [openDirX * stepMM, stepMM * 0.6],
+                [0, -stepMM * 0.8],
+                [0, stepMM * 0.8],
+                [-openDirX * stepMM, 0],
+              ];
+              let leveledByShift = false;
+              for (const [sdx, sdy] of shifts) {
+                const nx = clamp(ant.x + sdx, 3, WORLD.WIDTH_MM - 3);
+                const ny = clamp(ant.y + sdy, 4, WORLD.HEIGHT_MM - 4);
+                if (world.isSolidMM(nx, ny) || !world.hasClearLine(ant.x, ant.y, nx, ny)) continue;
+                const r = this._tryLevelPoseAt(ant, world, nx, ny, nextAng, targetRestAngle);
+                if (r) {
                   ant.x = nx;
-                  const retryPts = this.getAntSegmentPoints(ant, nextAng, nextAng, nextAng);
-                  if (!world.isSolidMM(retryPts.headX, retryPts.headY) && !this._isGasterSolid(retryPts, world)) {
-                    ant.angle = nextAng;
+                  ant.y = ny;
+                  ant.angle = nextAng;
+                  ant.headAngle = r.headAngle;
+                  ant.gasterAngle = r.gasterAngle;
+                  leveledByShift = true;
+                  break;
+                }
+              }
+              if (!leveledByShift && isQueen) {
+                const midY = ceilY !== null ? (ceilY + floorY) * 0.5 : floorY - 4.0;
+                const gxShift = clamp(ant.x + openDirX * stepMM * 0.7, 3, WORLD.WIDTH_MM - 3);
+                const gyShift = clamp(ant.y + clamp(midY - ant.y, -stepMM * 0.5, stepMM * 0.5), 4, WORLD.HEIGHT_MM - 4);
+                if (!world.isSolidMM(gxShift, gyShift) && world.hasClearLine(ant.x, ant.y, gxShift, gyShift)) {
+                  const pShift = this.getAntSegmentPoints({ ...ant, x: gxShift, y: gyShift });
+                  if (!world.isSolidMM(pShift.headX, pShift.headY) && !this._isGasterSolid(pShift, world)) {
+                    ant.x = gxShift;
+                    ant.y = gyShift;
                   }
                 }
               }
             }
-            ant.headAngle = wrapAngle(ant.headAngle + clamp(angleDiff(ant.headAngle, ant.angle), -maxTurn, maxTurn));
-            ant.gasterAngle = wrapAngle(ant.gasterAngle + clamp(angleDiff(ant.gasterAngle, ant.angle), -maxTurn, maxTurn));
           }
         }
         if (allowRestLeveling && !settledHorizontally) {
@@ -7210,7 +7488,8 @@ export class Colony {
         }
       }
       if ((ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE || isQueen) && !usingDetour && (!ant.waypointIds || ant.waypointIds.length === 0)) {
-        const settleDone = onSurfStop || floorHere === null || Math.abs(ant.y - (floorHere - clearance)) < 1.2;
+        const queenSettled = !isQueen || (Math.abs(Math.sin(ant.angle)) < 0.30 && (ant.surfacePlane || 0) === 0);
+        const settleDone = onSurfStop || (floorHere === null ? !isQueen : Math.abs(ant.y - (floorHere - clearance)) < 1.2 && queenSettled);
         if (settleDone) {
           ant.targetX = ant.x;
           ant.targetY = ant.y;
@@ -8886,9 +9165,11 @@ export class Colony {
           }
           if (!clearedByOffset) {
             ant.y = prevY;
-            for (const lat of [0.4, -0.4, 0.8, -0.8]) {
+            const latList = isQueen ? [0.4, -0.4, 0.8, -0.8, 1.4, -1.4, 2.2, -2.2] : [0.4, -0.4, 0.8, -0.8];
+            for (const lat of latList) {
               const lx = clamp(prevX + lat, 3, WORLD.WIDTH_MM - 3);
               if (world.isSolidMM(lx, prevY)) continue;
+              if (isQueen && !world.hasClearLine(prevX, prevY, lx, prevY)) continue;
               ant.x = lx;
               const p = this.getAntSegmentPoints(ant);
               if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
@@ -8896,15 +9177,39 @@ export class Colony {
                 break;
               }
             }
+            if (!clearedByOffset && isQueen) {
+              for (const dx of [0.8, -0.8, 1.6, -1.6]) {
+                for (const dy of [-0.5, 0.5, -1.0]) {
+                  const lx = clamp(prevX + dx, 3, WORLD.WIDTH_MM - 3);
+                  const ly = clamp(prevY + dy, 2, WORLD.HEIGHT_MM - 4);
+                  if (world.isSolidMM(lx, ly) || !world.hasClearLine(prevX, prevY, lx, ly)) continue;
+                  ant.x = lx;
+                  ant.y = ly;
+                  const p = this.getAntSegmentPoints(ant);
+                  if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
+                    clearedByOffset = true;
+                    break;
+                  }
+                }
+                if (clearedByOffset) break;
+              }
+            }
             if (!clearedByOffset) {
               ant.x = prevX;
+              ant.y = prevY;
             }
           }
         }
         if (!clearedByOffset) {
           const axisOffsets = [];
+          const toHorizSign =
+            angleDiff(ant.angle, Math.cos(ant.angle) >= 0 ? 0 : Math.PI) >= 0 ? 1 : -1;
           for (let d = 0.12; d <= Math.PI * 0.48; d += 0.12) {
-            axisOffsets.push(d, -d);
+            if (isQueen) {
+              axisOffsets.push(d * toHorizSign, -d * toHorizSign);
+            } else {
+              axisOffsets.push(d, -d);
+            }
           }
           for (const off of axisOffsets) {
             const testA = wrapAngle(ant.angle + off);
@@ -8951,9 +9256,26 @@ export class Colony {
       clearance,
       s
     );
-    const hasSoil = hasSoilSupport || hasSolidObjectFootSupport(ant, solidObjects, clearance);
-    ant._needsGlassZLock = !hasSoilSupport;
     const surfHere = world.getSurfaceYMM(ant.x);
+    let queenLanding = false;
+    if (
+      isQueen &&
+      !hasSoilSupport &&
+      ant.y > surfHere + 1.5 &&
+      Math.abs(Math.sin(ant.angle)) < 0.35 &&
+      (ant.turnProgress ?? -1) < 0
+    ) {
+      const landFloorY = world.findFloorYMM(ant.x, ant.y, 2.8);
+      if (
+        landFloorY !== null &&
+        landFloorY - ant.y <= 2.8 &&
+        this._isQueenHorizontalPoseClear(ant, world, ant.x, landFloorY - QUEEN_FOOT_MM, ant.facingLeft)
+      ) {
+        queenLanding = true;
+      }
+    }
+    const hasSoil = hasSoilSupport || queenLanding || hasSolidObjectFootSupport(ant, solidObjects, clearance);
+    ant._needsGlassZLock = !hasSoilSupport && !queenLanding;
     const goalSurf = world.getSurfaceYMM(ant.targetX ?? ant.x);
     const crossingMouthHoriz =
       ant.y <= surfHere + 1.5 &&
@@ -9687,6 +10009,18 @@ export class Colony {
       if (wasNearTarget) {
         queen.targetX = queen.x;
         queen.targetY = queen.y;
+      }
+      const royal = world.chambers.find((c) => c.type === 'royal') || world.chambers[0] || null;
+      if (royal && (queen.turnProgress ?? -1) < 0 && dist(queen.x, queen.y, royal.x, royal.y) <= royal.rx + 8) {
+        const qFloorY = world.findFloorYMM(queen.x, queen.y, 16.0);
+        const lodged =
+          Math.abs(Math.sin(queen.angle)) > 0.36 ||
+          ((queen.surfacePlane || 0) !== 0 && qFloorY !== null && qFloorY - queen.y > 2.0);
+        if (lodged) {
+          const spot = this._findQueenRestSpot(queen, world, royal, null);
+          this._setDestination(queen, spot.x, spot.floorY - QUEEN_FOOT_MM, world, true);
+          queen.stateTimer = Math.min(queen.stateTimer || 10, 10);
+        }
       }
     }
     resolvePhysicalCollisions(this, world, 0.1, { iterations: 16 });

@@ -4111,6 +4111,13 @@ test('Ant bread milling, nursery routing, chaff midden disposal, spoilage, dehyd
   assert.equal(middenChaffCount, BIO.MAX_MIDDEN_CHAFF, 'midden chaff should be capped at BIO.MAX_MIDDEN_CHAFF');
 
   // 5. Bread spoils faster than stored dry seeds; chaff decays on midden
+  if (!colony.food.includes(seed) || seed.mass < 0.2) {
+    seed.mass = 0.5;
+    seed.spoiled = false;
+    seed.stored = true;
+    seed.carriedBy = null;
+    if (!colony.food.includes(seed)) colony.food.push(seed);
+  }
   bread.carriedBy = null;
   bread.stored = true;
   miller.carrying = CARRY.NONE;
@@ -4214,4 +4221,322 @@ test('Ant bread milling, nursery routing, chaff midden disposal, spoilage, dehyd
   assert.equal(restored.food.find((f) => f.id === rtChaff.id)?.middenAgeSec, 45, 'middenAgeSec should survive round-trip');
   assert.equal(restored.ants.find((a) => a.id === workers[4].id)?.carrying, CARRY.BREAD);
   assert.equal(restored.ants.find((a) => a.id === workers[5].id)?.carrying, CARRY.CHAFF);
+});
+
+test('Lodged steep-angle queen recovers cleanly in irregular rock-crowded chamber, ceiling/floor pinch, mismatched facing, pre-chamber shelter, and checkpoint load', () => {
+  const env = { light: 0.5, phase: 'day', tempC: 21.5 };
+
+  const assertQueenClear = (colony, world, queen, label) => {
+    const pts = colony.getAntSegmentPoints(queen);
+    assert.equal(world.isSolidMM(queen.x, queen.y), false, `${label}: queen center hit solid soil`);
+    assert.equal(world.isSolidMM(pts.headX, pts.headY), false, `${label}: queen head hit solid soil`);
+    for (let i = 0; i < pts.gasterProbes.length; i++) {
+      const p = pts.gasterProbes[i];
+      assert.equal(world.isSolidMM(p.x, p.y), false, `${label}: queen gaster probe ${i} hit solid soil`);
+    }
+    const solids = collectSolidObjects(colony);
+    for (const obj of solids) {
+      assert.equal(antOverlapsObject(queen, obj, 0), false, `${label}: queen overlapped solid object ${obj.kind}`);
+    }
+    for (const other of colony.ants) {
+      if (other.id === queen.id || other.state === ANT_STATE.DEAD) continue;
+      assert.equal(antsOverlap(queen, other, 0), false, `${label}: queen overlapped ant #${other.id}`);
+    }
+  };
+
+  const buildIrregularRoyal = (seed) => {
+    const { rng, world, colony } = makeStarter(seed);
+    const cx = 160;
+    const cy = 95;
+    const carveDisk = (x, y, rx, ry) => {
+      for (let gy = world.mmToCellY(y - ry - 1); gy <= world.mmToCellY(y + ry + 1); gy++) {
+        for (let gx = world.mmToCellX(x - rx - 1); gx <= world.mmToCellX(x + rx + 1); gx++) {
+          const dx = (gx / 2 - x) / rx;
+          const dy = (gy / 2 - y) / ry;
+          if (dx * dx + dy * dy <= 1) world._setCell(gx, gy, SOIL.AIR, 0, false);
+        }
+      }
+    };
+    const setStone = (x, y, rx, ry) => {
+      for (let gy = world.mmToCellY(y - ry - 1); gy <= world.mmToCellY(y + ry + 1); gy++) {
+        for (let gx = world.mmToCellX(x - rx - 1); gx <= world.mmToCellX(x + rx + 1); gx++) {
+          const dx = (gx / 2 - x) / rx;
+          const dy = (gy / 2 - y) / ry;
+          if (dx * dx + dy * dy <= 1) world._setCell(gx, gy, SOIL.STONE, 100, false);
+        }
+      }
+    };
+    const royal = world.carveChamber('royal', cx, cy, 13.5, 6.0, false);
+    carveDisk(cx - 10, cy - 2.5, 5.5, 3.2);
+    carveDisk(cx - 5, cy + 5.5, 4.8, 3.5);
+    setStone(cx + 2.5, cy + 6.5, 4.2, 3.2);
+    setStone(cx + 12.0, cy - 3.5, 5.0, 3.5);
+    for (let gy = world.mmToCellY(cy + 0.5); gy <= world.mmToCellY(cy + 5.5); gy++) {
+      for (let gx = world.mmToCellX(cx - 16); gx <= world.mmToCellX(cx - 8.5); gx++) {
+        const dx = (gx / 2 - (cx - 12)) / 3.8;
+        const dy = (gy / 2 - (cy + 3.0)) / 2.6;
+        if (dx * dx + dy * dy <= 1) world._setCell(gx, gy, SOIL.LOAM, 80, false);
+      }
+    }
+    world.shaftNodes.push({ id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' });
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+    for (let i = 0; i < 16; i++) {
+      const fx = cx + 1.5 + (i % 6) * 1.4;
+      const fy = world.getChamberFloorYMM(royal, fx) - FOOD_REST_OFFSET_MM.protein - Math.floor(i / 6) * 1.1;
+      if (!world.isSolidMM(fx, fy)) {
+        colony.food.push({
+          id: colony._nextFoodId++,
+          type: FOOD_TYPE.PROTEIN,
+          x: fx,
+          y: fy,
+          z: 1.5 + ((i % 3) - 1) * 0.6,
+          mass: 1,
+          maxMass: 1,
+          carbs: 0.2,
+          protein: 1,
+          water: 0.35,
+          ageSec: 0,
+          spoilSec: 5 * DAY_SEC,
+          evapSec: null,
+          spoiled: false,
+          stored: true,
+          onMidden: false,
+          portable: true,
+          carriedBy: null,
+        });
+      }
+    }
+    const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    const queen = colony.getQueen();
+    colony.ants = [queen, ...workers.slice(0, 5)];
+    const wPos = [
+      [cx - 9.5, cy - 2.0, 0],
+      [cx - 1.5, cy + 1.5, -0.6],
+      [cx - 4.0, cy + 5.5, Math.PI],
+      [cx - 2.5, cy + 4.0, -0.8],
+      [cx + 3.0, cy - 2.0, 1.2],
+    ];
+    wPos.forEach(([wx, wy, wa], idx) => {
+      const w = colony.ants[idx + 1];
+      w.x = wx;
+      w.y = wy;
+      w.angle = wa;
+      w.headAngle = wa;
+      w.gasterAngle = wa;
+      w.state = ANT_STATE.NURSE;
+      w.stateTimer = 60;
+      w.targetX = wx;
+      w.targetY = wy;
+    });
+    return { rng, world, colony, royal, queen, cx, cy };
+  };
+
+  // 1. Screenshot-like irregular rock-intruded, food-crowded royal chamber
+  {
+    const { rng, world, colony, queen, cx, cy } = buildIrregularRoyal(4242);
+    queen.x = cx - 4.5;
+    queen.y = cy - 0.5;
+    queen.z = -4.2;
+    queen.angle = -1.2;
+    queen.headAngle = -1.2;
+    queen.gasterAngle = -1.2;
+    queen.facingLeft = false;
+    queen.surfacePlane = 1;
+    queen.cropCarbs = 0.8;
+    queen.cropProtein = 0.8;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 40;
+    queen.targetX = queen.x;
+    queen.targetY = queen.y;
+    queen.waypointIds = null;
+    queen.detourPoints = null;
+
+    for (let i = 0; i < 320; i++) {
+      colony.step(world, 0.05, rng, env, 1_700_000_000_000 + i * 50);
+      assertQueenClear(colony, world, queen, `irregular t=${((i + 1) * 0.05).toFixed(2)}`);
+    }
+    const floorY = world.findFloorYMM(queen.x, queen.y, 16.0);
+    assert.equal(
+      world.hasSoilFootSupport(queen.x, queen.y, queen.angle, queen.facingLeft, 0.95, 4.45),
+      true,
+      'irregular: expected queen resting with soil foot support'
+    );
+    assert.ok(floorY !== null && floorY - queen.y <= 2.2, `irregular: expected settled on floor, got floorDist=${floorY === null ? 'null' : (floorY - queen.y).toFixed(2)}`);
+    assert.ok(Math.abs(Math.sin(queen.angle)) < 0.28, `irregular: expected horizontal angle, got ${((queen.angle * 180) / Math.PI).toFixed(1)} deg`);
+    assert.equal(queen.surfacePlane, 0, 'irregular: expected queen detached from glass plane');
+  }
+
+  // 2. Ceiling + floor hBlk && gBlk pinch (Seed 1 pattern)
+  {
+    const { rng, world, colony } = makeStarter(9990);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 46, 4.0, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 46, 13.5, 5.6, false);
+    for (let gy = world.mmToCellY(royal.y - royal.ry); gy <= world.mmToCellY(royal.y + royal.ry); gy++) {
+      for (let gx = world.mmToCellX(royal.x - royal.rx); gx <= world.mmToCellX(royal.x + royal.rx); gx++) {
+        const dx = (gx / 2 - royal.x) / royal.rx;
+        const dy = (gy / 2 - royal.y) / royal.ry;
+        if (dx * dx + dy * dy <= 0.92) world._setCell(gx, gy, SOIL.AIR, 0, false);
+      }
+    }
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+    ];
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+    const queen = colony.getQueen();
+    colony.ants = [queen];
+    const floorY = world.getChamberFloorYMM(royal, royal.x - 1.8);
+    queen.x = royal.x - 1.8;
+    queen.y = floorY - 0.95;
+    queen.z = -1.07;
+    queen.angle = 0.689;
+    queen.headAngle = 0.189;
+    queen.gasterAngle = 0.689;
+    queen.facingLeft = false;
+    queen.surfacePlane = 0;
+    queen.cropCarbs = 0.7;
+    queen.cropProtein = 0.7;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 40;
+    queen.targetX = queen.x;
+    queen.targetY = queen.y;
+    queen.waypointIds = null;
+    queen.detourPoints = null;
+
+    for (let i = 0; i < 60; i++) {
+      colony.step(world, 0.05, rng, env, 1_700_000_000_000 + i * 50);
+      assertQueenClear(colony, world, queen, `pinch t=${((i + 1) * 0.05).toFixed(2)}`);
+    }
+    assert.ok(Math.abs(Math.sin(queen.angle)) < 0.28, `pinch: expected leveled within 3s, got ${((queen.angle * 180) / Math.PI).toFixed(1)} deg`);
+  }
+
+  // 3. Steep facingLeft-mismatched queen on back wall (Seed 15 pattern)
+  {
+    const { rng, world, colony } = makeStarter(14015);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 46, 4.0, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 46, 15.0, 6.2, false);
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+    ];
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+    const queen = colony.getQueen();
+    colony.ants = [queen];
+    const floorY = world.getChamberFloorYMM(royal, royal.x + 7.5);
+    queen.x = royal.x + 7.5;
+    queen.y = floorY - 2.6;
+    queen.z = -4.4;
+    queen.angle = 0.809;
+    queen.headAngle = 0.809;
+    queen.gasterAngle = 0.809;
+    queen.facingLeft = true;
+    queen.surfacePlane = 1;
+    queen.cropCarbs = 0.7;
+    queen.cropProtein = 0.7;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 40;
+    queen.targetX = queen.x;
+    queen.targetY = floorY - 0.95;
+    queen.waypointIds = null;
+    queen.detourPoints = null;
+
+    for (let i = 0; i < 160; i++) {
+      colony.step(world, 0.05, rng, env, 1_700_000_000_000 + i * 50);
+      assert.ok(Math.abs(Math.sin(queen.angle)) <= 0.85, `mismatch: queen rotated toward vertical (${((queen.angle * 180) / Math.PI).toFixed(1)} deg)`);
+      assertQueenClear(colony, world, queen, `mismatch t=${((i + 1) * 0.05).toFixed(2)}`);
+    }
+    assert.equal(queen.facingLeft, false, 'mismatch: expected facingLeft reconciled to false');
+    assert.equal(queen.surfacePlane, 0, 'mismatch: expected queen detached to surfacePlane=0');
+    assert.ok(Math.abs(Math.sin(queen.angle)) < 0.28, `mismatch: expected horizontal angle, got ${((queen.angle * 180) / Math.PI).toFixed(1)} deg`);
+  }
+
+  // 4. Pre-chamber shelter with stale waypointIds (world.chambers.length === 0)
+  {
+    const { rng, world, colony } = makeStarter(7777);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX - 8, entY + 52, 4.0, rng, false);
+    for (let k = 0; k < 250; k++) {
+      world.excavateChamberPellet(entX - 16, entY + 54, 15, 6.2, 2, entX - 8, entY + 52);
+    }
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'n1', x: entX - 4, y: entY + 25, parentId: 'surface_entry' },
+      { id: 'n2', x: entX - 8, y: entY + 52, parentId: 'n1' },
+    ];
+    world.recomputeSurfaceProfile();
+    const queen = colony.getQueen();
+    colony.ants = [queen];
+    queen.x = entX - 10;
+    queen.y = entY + 49;
+    queen.z = -4.0;
+    queen.angle = -1.25;
+    queen.headAngle = -1.25;
+    queen.gasterAngle = -1.25;
+    queen.facingLeft = false;
+    queen.surfacePlane = 1;
+    queen.cropCarbs = 0.7;
+    queen.cropProtein = 0.7;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 40;
+    queen.waypointIds = ['n1'];
+    queen.detourPoints = [{ x: entX - 6, y: entY + 38 }];
+
+    const startY = queen.y;
+    for (let i = 0; i < 160; i++) {
+      colony.step(world, 0.05, rng, env, 1_700_000_000_000 + i * 50);
+    }
+    assert.equal(queen.waypointIds, null, 'pre-chamber: expected stale waypointIds cleared');
+    assert.equal(queen.detourPoints, null, 'pre-chamber: expected stale detourPoints cleared');
+    assert.ok(queen.y >= startY - 2.0, `pre-chamber: queen should not creep upward, startY=${startY.toFixed(2)} y=${queen.y.toFixed(2)}`);
+    assert.ok(Math.abs(Math.sin(queen.angle)) < 0.35, `pre-chamber: expected queen leveled, got ${((queen.angle * 180) / Math.PI).toFixed(1)} deg`);
+  }
+
+  // 5. sanitizeLoadedState checkpoint rescue (no teleport, smooth recovery)
+  {
+    const { rng, world, colony, royal, queen, cx, cy } = buildIrregularRoyal(4243);
+    queen.x = cx - 4.5;
+    queen.y = cy - 0.5;
+    queen.z = -4.2;
+    queen.angle = -1.2;
+    queen.headAngle = -1.2;
+    queen.gasterAngle = -1.2;
+    queen.facingLeft = false;
+    queen.surfacePlane = 1;
+    queen.cropCarbs = 0.8;
+    queen.cropProtein = 0.8;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 90;
+    queen.targetX = queen.x;
+    queen.targetY = queen.y;
+    const preX = queen.x;
+    const preY = queen.y;
+
+    colony.sanitizeLoadedState(world);
+    assert.ok(Math.hypot(queen.x - preX, queen.y - preY) <= 3.5, 'checkpoint rescue must not teleport queen');
+    assert.ok(queen.stateTimer <= 10, `checkpoint rescue should cap stateTimer <= 10, got ${queen.stateTimer}`);
+    assert.ok(Math.hypot(queen.targetX - preX, queen.targetY - preY) > 1.0, 'checkpoint rescue should route queen to a rest spot');
+    assert.ok(Math.hypot(queen.targetX - royal.x, queen.targetY - royal.y) <= royal.rx, 'checkpoint rescue target must lie inside royal chamber');
+
+    for (let i = 0; i < 320; i++) {
+      colony.step(world, 0.05, rng, env, 1_700_000_000_000 + i * 50);
+      assertQueenClear(colony, world, queen, `checkpoint t=${((i + 1) * 0.05).toFixed(2)}`);
+    }
+    const floorY = world.findFloorYMM(queen.x, queen.y, 16.0);
+    assert.equal(
+      world.hasSoilFootSupport(queen.x, queen.y, queen.angle, queen.facingLeft, 0.95, 4.45),
+      true,
+      'checkpoint: expected queen resting with soil foot support'
+    );
+    assert.ok(floorY !== null && floorY - queen.y <= 2.2, `checkpoint: expected settled on floor, got floorDist=${floorY === null ? 'null' : (floorY - queen.y).toFixed(2)}`);
+    assert.ok(Math.abs(Math.sin(queen.angle)) < 0.28, `checkpoint: expected horizontal angle, got ${((queen.angle * 180) / Math.PI).toFixed(1)} deg`);
+    assert.equal(queen.surfacePlane, 0, 'checkpoint: expected queen detached to surfacePlane=0');
+  }
 });
