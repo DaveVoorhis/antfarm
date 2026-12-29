@@ -542,3 +542,296 @@ test('Live colony invariant & parity sweep (seed 1337 + food): 0 overlaps, 0 pie
   assert.ok(maxParityErr < 0.02, `expected quaternion render parity < 0.02, got ${maxParityErr.toFixed(4)}`);
   assert.ok(blockedPct < 0.15, `expected live colony blocked ratio < 15%, got ${(blockedPct * 100).toFixed(1)}% (${blockedTicks}/${activeTicks})`);
 });
+
+test('Open entrance mouth crossing with occupied glass & resting neighbor succeeds with 0 reverts', () => {
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const { rng, world, colony } = makeStarter(9201);
+  const entX = world.entranceX;
+  const natY = world.getNaturalSurfaceYMM(entX);
+  for (let i = 0; i < 8; i++) world.excavatePellet(entX, natY + 1.5, 8.0, 2);
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  const [glassAnt, lipRester, forager] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  parkUnused(colony, world, [glassAnt.id, lipRester.id, forager.id]);
+
+  glassAnt.x = entX;
+  glassAnt.y = world.getSurfaceYMM(entX) - 0.8;
+  glassAnt.z = -4.4;
+  glassAnt.surfacePlane = 1;
+  glassAnt.surfaceHoldTimer = 10;
+  glassAnt.state = ANT_STATE.REST;
+  glassAnt.targetX = glassAnt.x;
+  glassAnt.targetY = glassAnt.y;
+  glassAnt.stateTimer = 999;
+  glassAnt.greetCooldown = 999;
+
+  const lipX = entX - 4.0;
+  lipRester.x = lipX;
+  lipRester.y = world.getSurfaceYMM(lipX) - 0.8;
+  lipRester.z = 0;
+  lipRester.targetZ = 0;
+  lipRester.surfacePlane = 0;
+  lipRester.state = ANT_STATE.REST;
+  lipRester.targetX = lipRester.x;
+  lipRester.targetY = lipRester.y;
+  lipRester.stateTimer = 999;
+  lipRester.greetCooldown = 999;
+
+  const startX = entX - 12;
+  forager.x = startX;
+  forager.y = world.getSurfaceYMM(startX) - 0.8;
+  forager.z = 0;
+  forager.targetZ = 0;
+  forager.surfacePlane = 0;
+  forager.angle = 0;
+  forager.facingLeft = false;
+  forager.state = ANT_STATE.FORAGE;
+  forager.stateTimer = 120;
+  forager.greetCooldown = 999;
+  colony._setDestination(forager, entX + 45, world.getSurfaceYMM(entX + 45) - 0.8, world);
+
+  let attachReverts = 0;
+  let unsupportedFloating = 0;
+  const origAttach = colony._updateSurfaceAttachment.bind(colony);
+  colony._updateSurfaceAttachment = function (ant, w, moveDt, solids, allowRevert) {
+    const preX = ant.x;
+    const preZ = ant.z;
+    origAttach(ant, w, moveDt, solids, allowRevert);
+    if (
+      ant._stepStart &&
+      Math.abs(ant.x - ant._stepStart.x) < 1e-6 &&
+      Math.abs(ant.z - ant._stepStart.z) < 1e-6 &&
+      Math.hypot(preX - ant._stepStart.x, preZ - ant._stepStart.z) > 1e-4
+    ) {
+      attachReverts++;
+    }
+  };
+
+  let cleared = false;
+  for (let t = 0; t < 320; t++) {
+    colony.step(world, 0.05, rng, env);
+    const err = checkNoOverlaps(colony, world, t, 'mouth-cross');
+    assert.equal(err, null, err || '');
+    assert.equal(
+      isAntGasterSoilBlocked(forager, world, undefined, undefined, null, { useLiveFrame: true }),
+      false,
+      `t=${t} forager gaster pierced soil`
+    );
+    const hasSoil = world.hasSoilFootSupport(forager.x, forager.y, forager.angle, forager.facingLeft, 0.8, 2.75);
+    if (!hasSoil && ((forager.surfacePlane !== 1 && forager.surfacePlane !== -1) || Math.abs(forager.z) < 3.2)) {
+      unsupportedFloating++;
+    }
+    if (forager.x > entX + 15) {
+      cleared = true;
+      assert.equal(forager.state, ANT_STATE.FORAGE, `forager changed state to ${forager.state} while crossing mouth`);
+      break;
+    }
+  }
+
+  assert.equal(cleared, true, `expected forager to cross past entX+15 (${(entX + 15).toFixed(1)}), ended at x=${forager.x.toFixed(2)} st=${forager.state}`);
+  assert.equal(attachReverts, 0, `expected 0 _updateSurfaceAttachment reverts, got ${attachReverts}`);
+  assert.equal(unsupportedFloating, 0, `expected 0 unsupported floating ticks, got ${unsupportedFloating}`);
+});
+
+test('Surface glass crosser vs climbing shaft ants at entrance lip clear cleanly with 0 glass glitches', () => {
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const engine = new SimulationEngine({ seed: 9202 });
+  engine.initNewColony(9202);
+  const { world, colony, rng } = engine;
+  const entX = world.entranceX;
+  const natY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, natY - 0.5, entX, natY + 34, 4.0, rng, true);
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: natY - 0.8, parentId: null },
+    { id: 'mid', x: entX, y: natY + 18, parentId: 'surface_entry' },
+    { id: 'bot', x: entX, y: natY + 32, parentId: 'mid' },
+  ];
+  colony.digTips = [];
+
+  const [crosser, climber1, climber2] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  parkUnused(colony, world, [crosser.id, climber1.id, climber2.id]);
+
+  crosser.x = entX - 6.0;
+  crosser.y = world.getSurfaceYMM(crosser.x) - 0.8;
+  crosser.z = 4.4;
+  crosser.surfacePlane = -1;
+  crosser.surfaceHoldTimer = 0.6;
+  crosser.angle = 0;
+  crosser.facingLeft = false;
+  crosser.state = ANT_STATE.FORAGE;
+  crosser.stateTimer = 120;
+  crosser.greetCooldown = 999;
+  colony._setDestination(crosser, entX + 35, world.getSurfaceYMM(entX + 35) - 0.8, world);
+
+  climber1.x = entX - 0.8;
+  climber1.y = natY + 5.5;
+  climber1.z = 4.4;
+  climber1.surfacePlane = -1;
+  climber1.surfaceHoldTimer = 0.6;
+  climber1.angle = -Math.PI * 0.5;
+  climber1.facingLeft = false;
+  climber1.state = ANT_STATE.FORAGE;
+  climber1.stateTimer = 120;
+  climber1.greetCooldown = 999;
+  colony._setDestination(climber1, entX - 35, world.getSurfaceYMM(entX - 35) - 0.8, world);
+
+  climber2.x = entX + 1.4;
+  climber2.y = natY + 10.5;
+  climber2.z = 4.4;
+  climber2.surfacePlane = -1;
+  climber2.surfaceHoldTimer = 0.6;
+  climber2.angle = -Math.PI * 0.5;
+  climber2.facingLeft = true;
+  climber2.state = ANT_STATE.FORAGE;
+  climber2.stateTimer = 120;
+  climber2.greetCooldown = 999;
+  colony._setDestination(climber2, entX + 35, world.getSurfaceYMM(entX + 35) - 0.8, world);
+
+  const tracked = [crosser, climber1, climber2];
+  const glassLatStreak = new Map();
+  let glassFlips = 0;
+  const clearedSet = new Set();
+
+  for (let t = 0; t < 400; t++) {
+    const prev = new Map(
+      tracked.map((a) => [a.id, { x: a.x, y: a.y, z: a.z ?? 0, sf: a.surfacePlane || 0, fl: a.facingLeft }])
+    );
+    colony.step(world, 0.05, rng, env);
+    const err = checkNoOverlaps(colony, world, t, 'lip-glass');
+    assert.equal(err, null, err || '');
+
+    for (const a of tracked) {
+      const p = prev.get(a.id);
+      if (p.sf !== 0 && a.surfacePlane === p.sf && (a.turnProgress ?? -1) < 0 && a.facingLeft !== p.fl) {
+        glassFlips++;
+      }
+      const packed = engine._packAnt(a);
+      const b = quatToThreeBasis(packed.q);
+      const dx = a.x - p.x;
+      const dy = a.y - p.y;
+      const dz = (a.z ?? 0) - p.z;
+      const d3 = Math.hypot(dx, dy, dz);
+      const lat = dx * b.rx + dy * b.ry + dz * b.rz;
+      const isGlassLat =
+        (packed.tp ?? -1) < 0 &&
+        Math.abs(b.nz) > 0.85 &&
+        Math.abs(dz) < 0.25 &&
+        d3 > 0.08 &&
+        Math.abs(lat) > 0.85 * d3;
+      const prevSt = glassLatStreak.get(a.id) || { streak: 0, cum: 0, sign: 0 };
+      const st = isGlassLat
+        ? Math.sign(lat) === prevSt.sign
+          ? { streak: prevSt.streak + 1, cum: prevSt.cum + Math.abs(lat), sign: Math.sign(lat) }
+          : { streak: 1, cum: Math.abs(lat), sign: Math.sign(lat) }
+        : { streak: 0, cum: 0, sign: 0 };
+      glassLatStreak.set(a.id, st);
+      assert.ok(
+        st.streak < 4 && st.cum < 0.85,
+        `t=${t} ant #${a.id} glass lateral glide streak=${st.streak} cum=${st.cum.toFixed(3)}`
+      );
+      if (a.y <= world.getSurfaceYMM(a.x) + 2.5 && Math.abs(a.x - entX) > 10 && a.state === ANT_STATE.FORAGE) {
+        clearedSet.add(a.id);
+      }
+    }
+  }
+
+  assert.ok(
+    clearedSet.size >= 2,
+    `expected >= 2/3 lip-glass ants to clear |x - entX| > 10 in FORAGE, got ${clearedSet.size}/3`
+  );
+  assert.equal(glassFlips, 0, `expected 0 glass facingLeft flips, got ${glassFlips}`);
+});
+
+test('Founding colony exploration continuity & entrance-mouth smoothness (seed 42, 600s)', () => {
+  const nowDay = new Date('2026-12-29T12:12:00Z');
+  const engine = new SimulationEngine({ seed: 42 });
+  engine.initNewColony(42);
+  const { colony, world } = engine;
+  const entX = world.entranceX;
+
+  let mouthReverts = 0;
+  let surfaceCrosserReverts = 0;
+  let stage3ForageOnMouth = 0;
+  let stage3ForageNearEnt = 0;
+  let maxZeroForageStreakSec = 0;
+  let curZeroStreak = 0;
+  let farExploreSamples = 0;
+
+  const origAttach = colony._updateSurfaceAttachment.bind(colony);
+  colony._updateSurfaceAttachment = function (ant, w, moveDt, solids, allowRevert) {
+    const preX = ant.x;
+    const preZ = ant.z;
+    origAttach(ant, w, moveDt, solids, allowRevert);
+    if (
+      ant._stepStart &&
+      Math.abs(ant.x - ant._stepStart.x) < 1e-6 &&
+      Math.abs(ant.z - ant._stepStart.z) < 1e-6 &&
+      Math.hypot(preX - ant._stepStart.x, preZ - ant._stepStart.z) > 1e-4
+    ) {
+      if (w.isOpenShaftMouthAt(preX) || Math.abs(preX - entX) < 10) {
+        mouthReverts++;
+        if (ant.state !== ANT_STATE.EXCAVATE_SEEK && ant.state !== ANT_STATE.EXCAVATE_DIG) {
+          surfaceCrosserReverts++;
+        }
+      }
+    }
+  };
+
+  const origResolve = colony._resolveMovementLoop.bind(colony);
+  colony._resolveMovementLoop = function (ant, w, rng) {
+    const nextStage = (ant._loopStage || 0) + 1;
+    const wasForage = ant.state === ANT_STATE.FORAGE;
+    const onMouth = w.isOpenShaftMouthAt(ant.x);
+    const nearEnt = Math.abs(ant.x - entX) <= 18;
+    origResolve(ant, w, rng);
+    if (nextStage >= 3 && wasForage && onMouth) {
+      stage3ForageOnMouth++;
+    }
+    if (nextStage >= 3 && wasForage && nearEnt) {
+      stage3ForageNearEnt++;
+    }
+  };
+
+  for (let sec = 1; sec <= 600; sec++) {
+    for (let k = 0; k < 10; k++) {
+      engine.step(0.1, nowDay);
+    }
+    const fCount = colony.ants.filter((a) => a.state === ANT_STATE.FORAGE).length;
+    if (fCount === 0) {
+      curZeroStreak++;
+      if (curZeroStreak > maxZeroForageStreakSec) maxZeroForageStreakSec = curZeroStreak;
+    } else {
+      curZeroStreak = 0;
+    }
+    if (sec % 10 === 0) {
+      const err = checkNoOverlaps(colony, world, sec, 'founding-600s');
+      assert.equal(err, null, err || '');
+      for (const a of colony.ants) {
+        if (a.state === ANT_STATE.DEAD) continue;
+        assert.equal(
+          isAntGasterSoilBlocked(a, world, undefined, undefined, null, { useLiveFrame: true }),
+          false,
+          `sec=${sec} ant #${a.id} gaster pierced soil`
+        );
+        if (a.state === ANT_STATE.FORAGE && Math.abs(a.x - entX) >= 25) {
+          farExploreSamples++;
+        }
+      }
+    }
+  }
+
+  assert.ok(
+    surfaceCrosserReverts < 40,
+    `expected surfaceCrosserReverts < 40, got ${surfaceCrosserReverts}`
+  );
+  assert.ok(mouthReverts < 100, `expected mouthReverts < 100, got ${mouthReverts}`);
+  assert.ok(
+    stage3ForageOnMouth <= 4,
+    `expected stage3ForageOnMouth <= 4, got ${stage3ForageOnMouth}`
+  );
+  assert.ok(stage3ForageNearEnt <= 8, `expected stage3ForageNearEnt <= 8, got ${stage3ForageNearEnt}`);
+  assert.ok(maxZeroForageStreakSec < 25, `expected maxZeroForageStreakSec < 25, got ${maxZeroForageStreakSec}`);
+  assert.ok(farExploreSamples > 0, `expected farExploreSamples > 0, got ${farExploreSamples}`);
+});
