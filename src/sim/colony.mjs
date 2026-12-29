@@ -2018,6 +2018,7 @@ export class Colony {
   step(world, dtSec, rng, env, wallMs = Date.now()) {
     if (dtSec <= 0) return;
     this._lastWorld = world;
+    this._lastEffectiveLight = this._getEffectiveLight(env);
 
     const moveDt = Math.min(dtSec, 0.5); // Keep physical positions stable during fast-forward tests
     this._ensureNodeLinks(world);
@@ -3857,19 +3858,23 @@ export class Colony {
     }
     const density = (ch) => (counts.get(ch.id) || 0) / Math.max(8, ch.rx);
 
+    const isNurse = ant.ageSec < BIO.NURSE_MAX_AGE_SEC;
     const homeCh = ant.homeChamberId ? pool.find((c) => c.id === ant.homeChamberId) : null;
     if (homeCh) {
+      const hasLiving = pool.some((o) => o.type === 'living');
       const overcrowdedRoyal =
         homeCh.type === 'royal' &&
-        pool.some(
-          (o) =>
-            (o.type === 'living' || o.type === 'nursery') &&
-            density(homeCh) > density(o) + 0.55
-        );
+        ((!isNurse &&
+          (hasLiving ||
+            pool.some((o) => o.type === 'nursery' && density(homeCh) > density(o) + 0.15))) ||
+          pool.some(
+            (o) =>
+              (o.type === 'living' || o.type === 'nursery') &&
+              density(homeCh) > density(o) + 0.35
+          ));
       if (!overcrowdedRoyal) return homeCh;
     }
 
-    const isNurse = ant.ageSec < BIO.NURSE_MAX_AGE_SEC;
     let chosen = pool[0];
     let bestScore = Infinity;
     for (const ch of pool) {
@@ -3878,8 +3883,9 @@ export class Colony {
         if (ch.type === 'nursery') roleBias = -0.25;
         else if (ch.type === 'royal') roleBias = -0.12;
       } else {
-        if (ch.type === 'living') roleBias = -0.22;
-        else if (ch.type === 'royal') roleBias = 0.15;
+        if (ch.type === 'living') roleBias = -0.40;
+        else if (ch.type === 'nursery') roleBias = -0.12;
+        else if (ch.type === 'royal') roleBias = 0.45;
       }
       const score = density(ch) + roleBias + (rng ? rng.range(0, 0.15) : 0);
       if (score < bestScore) {
@@ -3891,6 +3897,77 @@ export class Colony {
       ant.homeChamberId = chosen.id;
     }
     return chosen;
+  }
+
+  _pickChamberRestSpot(ant, ch, world, rng, queen) {
+    const isNurse = ant.ageSec < BIO.NURSE_MAX_AGE_SEC;
+    const hasQueenHere = Boolean(queen && dist(queen.x, queen.y, ch.x, ch.y) <= ch.rx + 2);
+    const minRestX = ch.x - ch.rx * 0.76;
+    const maxRestX = ch.x + ch.rx * 0.76;
+    const restMate = !hasQueenHere
+      ? this.ants.find(
+          (o) =>
+            o.id !== ant.id &&
+            o.state === ANT_STATE.REST &&
+            dist(o.x, o.y, ch.x, ch.y) < ch.rx
+        )
+      : null;
+
+    let bestX = ch.x;
+    let bestY = world.getChamberFloorYMM(ch, ch.x) - WORKER_FOOT_MM;
+    let bestScore = Infinity;
+    for (let k = 0; k < 8; k++) {
+      let tx;
+      if (restMate && k < 3) {
+        const off = rng ? rng.range(-ch.rx * 0.45, ch.rx * 0.45) : 0;
+        tx = clamp(restMate.x + off, minRestX, maxRestX);
+      } else {
+        const off = rng ? rng.range(-ch.rx * 0.76, ch.rx * 0.76) : 0;
+        tx = clamp(ch.x + off, minRestX, maxRestX);
+      }
+      const ty = world.getChamberFloorYMM(ch, tx) - WORKER_FOOT_MM;
+      let score = 0;
+      if (world.isSolidMM(tx, ty)) score += 30;
+      if (hasQueenHere) {
+        const dq = Math.abs(tx - queen.x);
+        if (dq < 3.8) score += 12;
+        else if (!isNurse && dq < 5.8) score += 4.5;
+      }
+      for (const f of this.food) {
+        if (!f.stored || f.carriedBy !== null || f.type === FOOD_TYPE.WATER) continue;
+        if (dist(f.x, f.y, tx, ty) < 2.6) score += 6;
+      }
+      let crowd = 0;
+      for (const o of this.ants) {
+        if (o.id === ant.id || o.state === ANT_STATE.DEAD) continue;
+        if (Math.abs(o.x - tx) < 3.4 && Math.abs(o.y - ty) < 4.0) crowd++;
+      }
+      score += crowd * 2.5 + (rng ? rng.range(0, 0.35) : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        bestX = tx;
+        bestY = ty;
+      }
+    }
+
+    let bestZ = ant.targetZ ?? (ant.z ?? 0);
+    let bestZScore = Infinity;
+    for (const cz of [-3.0, -1.8, -0.6, 0.6, 1.8, 3.0]) {
+      let pen = 0;
+      for (const o of this.ants) {
+        if (o.id === ant.id || o.state === ANT_STATE.DEAD) continue;
+        if (Math.abs(o.x - bestX) < 5.0 && Math.abs((o.z ?? 0) - cz) < 1.5) pen += 1;
+      }
+      if (hasQueenHere && Math.abs(bestX - queen.x) < 5.0 && Math.abs((queen.z ?? 0) - cz) < 1.8) {
+        pen += 3;
+      }
+      const zSc = pen * 10 + Math.abs(cz - (ant.z ?? 0)) * 0.1 + (rng ? rng.range(0, 0.4) : 0);
+      if (zSc < bestZScore) {
+        bestZScore = zSc;
+        bestZ = cz;
+      }
+    }
+    return { x: bestX, y: bestY, z: bestZ };
   }
 
   getAntSegmentPoints(ant, testAngle = undefined, testHeadAngle = undefined, testGasterAngle = undefined) {
@@ -4846,11 +4923,12 @@ export class Colony {
             ant.stateTimer = rng.range(16, 36);
             break;
           }
+          const isDark = effLight < BIO.DIURNAL_NIGHT_LIGHT;
           const stayRestChance =
             world.chambers.length === 0
               ? 0.35
-              : effLight < BIO.DIURNAL_NIGHT_LIGHT
-              ? 0.80
+              : isDark
+              ? 0.90
               : avgEnergy > 0.60
               ? 0.52
               : 0.35;
@@ -4860,32 +4938,63 @@ export class Colony {
           } else {
             const ch = this._selectRestChamber(ant, world, rng) || royal;
             if (ch) {
-              // Social aggregation (thigmotaxis) near queen or fellow resting ants, avoiding stacking
-              const restMate =
-                queen && dist(queen.x, queen.y, ch.x, ch.y) < ch.rx
-                  ? queen
-                  : this.ants.find(
-                      (o) =>
-                        o.id !== ant.id &&
-                        o.state === ANT_STATE.REST &&
-                        dist(o.x, o.y, ch.x, ch.y) < ch.rx
-                    );
-              const anchorX = restMate ? restMate.x : ch.x;
-              const minRestX = ch.x - ch.rx * 0.65;
-              const maxRestX = ch.x + ch.rx * 0.65;
-              let tx = clamp(anchorX + rng.range(-ch.rx * 0.45, ch.rx * 0.45), minRestX, maxRestX);
-              for (let k = 0; k < 5; k++) {
-                const crowd = this.ants.filter(
-                  (o) =>
-                    o.id !== ant.id &&
-                    o.state === ANT_STATE.REST &&
-                    Math.abs(o.x - tx) < 3.5 &&
-                    Math.abs(o.y - ch.y) < ch.ry + 2
-                ).length;
-                if (crowd < 2) break;
-                tx = clamp(ch.x + rng.range(-ch.rx * 0.62, ch.rx * 0.62), minRestX, maxRestX);
+              if (isDark) {
+                const floorHere = world.getChamberFloorYMM(ch, ant.x);
+                const alreadyInRestChamber =
+                  (ant.surfacePlane || 0) === 0 &&
+                  dist(ant.x, ant.y, ch.x, ch.y) <= ch.rx * 0.85 &&
+                  Math.abs(ant.y - (floorHere - WORKER_FOOT_MM)) <= 2.4 &&
+                  !hasSolidObjectFootSupport(ant, this._stepSolidObjects, WORKER_FOOT_MM);
+                const tooCloseToQueen =
+                  Boolean(queen) &&
+                  ant.ageSec >= BIO.NURSE_MAX_AGE_SEC &&
+                  dist(ant.x, ant.y, queen.x, queen.y) < 4.5 &&
+                  Math.abs((ant.z ?? 0) - (queen.z ?? 0)) < 1.8;
+                if (alreadyInRestChamber && !tooCloseToQueen && rng.chance(0.88)) {
+                  ant.targetX = ant.x;
+                  ant.targetY = ant.y;
+                  ant.waypointIds = null;
+                  ant.detourPoints = null;
+                  ant._restTargetZ = clamp(ant.z ?? 0, -3.2, 3.2);
+                  ant.stateTimer = rng.range(55, 115);
+                } else {
+                  const spot = this._pickChamberRestSpot(ant, ch, world, rng, queen);
+                  ant._restTargetZ = spot.z;
+                  this._setDestination(ant, spot.x, spot.y, world);
+                  const restDist = dist(ant.x, ant.y, ant.targetX, ant.targetY);
+                  ant.stateTimer = Math.max(rng.range(55, 115), restDist / 2.2 + 35);
+                }
+              } else {
+                // Social aggregation (thigmotaxis) near queen or fellow resting ants, avoiding stacking
+                const restMate =
+                  queen && dist(queen.x, queen.y, ch.x, ch.y) < ch.rx
+                    ? queen
+                    : this.ants.find(
+                        (o) =>
+                          o.id !== ant.id &&
+                          o.state === ANT_STATE.REST &&
+                          dist(o.x, o.y, ch.x, ch.y) < ch.rx
+                      );
+                const anchorX = restMate ? restMate.x : ch.x;
+                const minRestX = ch.x - ch.rx * 0.65;
+                const maxRestX = ch.x + ch.rx * 0.65;
+                let tx = clamp(anchorX + rng.range(-ch.rx * 0.45, ch.rx * 0.45), minRestX, maxRestX);
+                for (let k = 0; k < 5; k++) {
+                  const crowd = this.ants.filter(
+                    (o) =>
+                      o.id !== ant.id &&
+                      o.state === ANT_STATE.REST &&
+                      Math.abs(o.x - tx) < 3.5 &&
+                      Math.abs(o.y - ch.y) < ch.ry + 2
+                  ).length;
+                  if (crowd < 2) break;
+                  tx = clamp(ch.x + rng.range(-ch.rx * 0.62, ch.rx * 0.62), minRestX, maxRestX);
+                }
+                ant._restTargetZ = null;
+                this._setDestination(ant, tx, world.getChamberFloorYMM(ch, tx) - WORKER_FOOT_MM, world);
+                const restDist = dist(ant.x, ant.y, ant.targetX, ant.targetY);
+                ant.stateTimer = Math.max(rng.range(10, 22), restDist / 2.2 + 8);
               }
-              this._setDestination(ant, tx, world.getChamberFloorYMM(ch, tx) - WORKER_FOOT_MM, world);
             } else {
               const deepest = this._deepestNode(world);
               if (deepest && deepest.y > world.getNaturalSurfaceYMM(deepest.x) + 12) {
@@ -4932,9 +5041,9 @@ export class Colony {
                 ant.targetZ = bestZ;
                 this._setDestination(ant, tx, world.getSurfaceYMM(tx) - 0.8, world);
               }
+              const restDist = dist(ant.x, ant.y, ant.targetX, ant.targetY);
+              ant.stateTimer = Math.max(rng.range(10, 22), restDist / 2.2 + 8);
             }
-            const restDist = dist(ant.x, ant.y, ant.targetX, ant.targetY);
-            ant.stateTimer = Math.max(rng.range(10, 22), restDist / 2.2 + 8);
           }
         }
         break;
@@ -5510,7 +5619,107 @@ export class Colony {
         }
 
         // Keep tending around brood cluster (guided by brood pheromone) or queen retinue attendance ring
-        if (ant.stateTimer <= 0 || dist(ant.x, ant.y, ant.targetX, ant.targetY) < 2.2) {
+        const isDark = effLight < BIO.DIURNAL_NIGHT_LIGHT;
+        if (isDark) {
+          const nearQueenStation =
+            Boolean(queen) &&
+            dist(ant.x, ant.y, queen.x, queen.y) <= 7.5 &&
+            world.hasClearLine(ant.x, ant.y, queen.x, queen.y);
+          const nearBroodStation = this.brood.some(
+            (b) => b.carriedBy === null && dist(ant.x, ant.y, b.x, b.y) <= 5.0
+          );
+          const arrivedNoStation =
+            dist(ant.x, ant.y, ant.targetX, ant.targetY) < 2.2 && !nearQueenStation && !nearBroodStation;
+          if (ant.stateTimer <= 0 || arrivedNoStation) {
+            const retinueShort = Boolean(
+              queen && this._countQueenRetinue(queen, 10) < this._desiredRetinueSize(world)
+            );
+            const needRetinue =
+              Boolean(queen) &&
+              (retinueShort || this.brood.length === 0 || rng.chance(0.25));
+            if (
+              ant.stateTimer <= 0 &&
+              (ant.surfacePlane || 0) === 0 &&
+              ((needRetinue && nearQueenStation) || (!needRetinue && nearBroodStation)) &&
+              rng.chance(0.80)
+            ) {
+              ant.targetX = ant.x;
+              ant.targetY = ant.y;
+              ant.waypointIds = null;
+              ant.detourPoints = null;
+              ant.stateTimer = rng.range(35, 75);
+              if (!needRetinue && rng.chance(ant.ageSec >= BIO.NURSE_MAX_AGE_SEC ? 0.65 : 0.20)) {
+                ant.state = ANT_STATE.REST;
+              }
+            } else {
+              let broodTarget = null;
+              if (!needRetinue && this.brood.length > 0) {
+                let bestBroodCh = null;
+                let bestScent = -1;
+                for (const ch of world.chambers) {
+                  const s = world.getPheromone('brood', ch.x, ch.y);
+                  if (s > bestScent) {
+                    bestScent = s;
+                    bestBroodCh = ch;
+                  }
+                }
+                const uncarried = this.brood.filter((b) => b.carriedBy === null);
+                if (bestBroodCh && bestScent > 0.01) {
+                  broodTarget = uncarried.find((b) => dist(b.x, b.y, bestBroodCh.x, bestBroodCh.y) <= bestBroodCh.rx + 4) || uncarried[0] || null;
+                } else {
+                  broodTarget = uncarried[0] || null;
+                }
+              }
+              const holdOrGo = (tx, ty) => {
+                if (dist(ant.x, ant.y, tx, ty) < 2.2) {
+                  ant.targetX = ant.x;
+                  ant.targetY = ant.y;
+                  ant.waypointIds = null;
+                  ant.detourPoints = null;
+                } else {
+                  this._setDestination(ant, tx, ty, world);
+                }
+              };
+              if (broodTarget) {
+                holdOrGo(broodTarget.x + rng.range(-2.5, 2.5), broodTarget.y);
+              } else if (queen) {
+                const offsets = [-5.4, -4.4, 4.4, 5.4];
+                const off = offsets[ant.id % 4];
+                const qCh = world.chambers.find((c) => dist(queen.x, queen.y, c.x, c.y) <= c.rx + 2) || null;
+                if (qCh) {
+                  const tx = clamp(queen.x + off, qCh.x - qCh.rx * 0.65, qCh.x + qCh.rx * 0.65);
+                  holdOrGo(tx, world.getChamberFloorYMM(qCh, tx) - WORKER_FOOT_MM);
+                } else if (queen.y > world.getNaturalSurfaceYMM(queen.x) + 10) {
+                  // Inside narrow founding shaft: wait calmly just above/below the queen instead of pacing into side walls
+                  const sy = clamp(queen.y + (ant.id % 2 === 0 ? -3.4 : 3.4), world.getNaturalSurfaceYMM(queen.x) + 8, WORLD.HEIGHT_MM - 18);
+                  holdOrGo(queen.x, world.isSolidMM(queen.x, sy) ? queen.y : sy);
+                } else {
+                  let desiredX = queen.x + off;
+                  if (
+                    world.isOpenShaftMouthAt(world.entranceX) &&
+                    Math.abs(desiredX - world.entranceX) < 6.0
+                  ) {
+                    desiredX = queen.x - off;
+                  }
+                  const tx = this._keepClearOfWaterDishX(desiredX, world, 2.2);
+                  holdOrGo(tx, world.getSurfaceYMM(tx) - WORKER_FOOT_MM);
+                }
+                ant.targetZ = this._workerQueenTargetZ(ant, queen, ant.z ?? 0);
+              } else if (royal) {
+                const tx = clamp(
+                  royal.x + rng.range(-royal.rx * 0.55, royal.rx * 0.55),
+                  royal.x - royal.rx * 0.65,
+                  royal.x + royal.rx * 0.65
+                );
+                holdOrGo(tx, world.getChamberFloorYMM(royal, tx) - WORKER_FOOT_MM);
+              }
+              ant.stateTimer = Math.max(rng.range(35, 70), dist(ant.x, ant.y, ant.targetX, ant.targetY) / 3.2 + 16);
+              if (!needRetinue && rng.chance(ant.ageSec >= BIO.NURSE_MAX_AGE_SEC ? 0.65 : 0.20)) {
+                ant.state = ANT_STATE.REST;
+              }
+            }
+          }
+        } else if (ant.stateTimer <= 0 || dist(ant.x, ant.y, ant.targetX, ant.targetY) < 2.2) {
           const needRetinue = queen && (this._countQueenRetinue(queen, 10) < this._desiredRetinueSize(world) || this.brood.length === 0 || rng.chance(0.55));
           let broodTarget = null;
           if (!needRetinue && this.brood.length > 0) {
@@ -5588,16 +5797,15 @@ export class Colony {
           }
           const home = this._selectRestChamber(ant, world, rng) || royal;
           if (home) {
-            this._setDestination(
-              ant,
-              home.x + rng.range(-home.rx * 0.4, home.rx * 0.4),
-              world.getChamberFloorYMM(home, home.x) - WORKER_FOOT_MM,
-              world
-            );
+            const spot = this._pickChamberRestSpot(ant, home, world, rng, queen);
+            ant._restTargetZ = spot.z;
+            this._setDestination(ant, spot.x, spot.y, world);
+            ant.stateTimer = Math.max(rng.range(50, 100), dist(ant.x, ant.y, spot.x, spot.y) / 2.2 + 30);
+          } else {
+            ant.stateTimer = rng.range(50, 100);
           }
           ant._trailFollowDir = 0;
           ant.state = ANT_STATE.REST;
-          ant.stateTimer = rng.range(18, 40);
           break;
         }
 
@@ -6551,13 +6759,21 @@ export class Colony {
               royal ||
               destChamber;
             if (restCh) {
-              const rx = clamp(
-                restCh.x + rng.range(-restCh.rx * 0.45, restCh.rx * 0.45),
-                restCh.x - restCh.rx * 0.65,
-                restCh.x + restCh.rx * 0.65
-              );
-              this._setDestination(ant, rx, world.getChamberFloorYMM(restCh, rx) - WORKER_FOOT_MM, world);
-              ant.stateTimer = Math.max(rng.range(10, 22), dist(ant.x, ant.y, ant.targetX, ant.targetY) / 2.5 + 8);
+              if (effLight < BIO.DIURNAL_NIGHT_LIGHT) {
+                const spot = this._pickChamberRestSpot(ant, restCh, world, rng, queen);
+                ant._restTargetZ = spot.z;
+                this._setDestination(ant, spot.x, spot.y, world);
+                ant.stateTimer = Math.max(rng.range(50, 100), dist(ant.x, ant.y, spot.x, spot.y) / 2.2 + 30);
+              } else {
+                const rx = clamp(
+                  restCh.x + rng.range(-restCh.rx * 0.45, restCh.rx * 0.45),
+                  restCh.x - restCh.rx * 0.65,
+                  restCh.x + restCh.rx * 0.65
+                );
+                ant._restTargetZ = null;
+                this._setDestination(ant, rx, world.getChamberFloorYMM(restCh, rx) - WORKER_FOOT_MM, world);
+                ant.stateTimer = Math.max(rng.range(10, 22), dist(ant.x, ant.y, ant.targetX, ant.targetY) / 2.5 + 8);
+              }
             } else {
               ant.stateTimer = rng.range(8, 16);
             }
@@ -7106,7 +7322,14 @@ export class Colony {
       }
       const lightRescue = (this._lastLightExposeAgeSec ?? 9999) < 45;
       if (lightRescue && this.brood.length > 0) return ANT_STATE.NURSE;
-      return rng.chance(this.brood.length > 0 ? 0.72 : 0.55) ? ANT_STATE.NURSE : ANT_STATE.REST;
+      const nurseChance = isDay
+        ? this.brood.length > 0
+          ? 0.72
+          : 0.55
+        : this.brood.length > 0
+        ? 0.45
+        : 0.30;
+      return rng.chance(nurseChance) ? ANT_STATE.NURSE : ANT_STATE.REST;
     }
 
     // Asymmetric task switching into foraging on antennal encounter stimulus or colony hunger (Gordon 1989)
@@ -7125,7 +7348,9 @@ export class Colony {
     }
 
     if (!isDay) {
-      return rng.chance(this.brood.length > 0 ? 0.30 : 0.15) ? ANT_STATE.NURSE : ANT_STATE.REST;
+      const needsRetinueHelp =
+        queen && world && this._countQueenRetinue(queen, 16) < this._desiredRetinueSize(world);
+      return needsRetinueHelp && rng.chance(0.25) ? ANT_STATE.NURSE : ANT_STATE.REST;
     }
 
     if (!dryConserve && rng.chance((ant.forageAffinity ?? 0.6) * 0.72)) {
@@ -8754,13 +8979,20 @@ export class Colony {
     ant.surfaceHoldTimer = Math.max(0, (ant.surfaceHoldTimer || 0) - moveDt);
     ant.facingFlipCooldown = Math.max(0, (ant.facingFlipCooldown || 0) - moveDt);
 
+    const isDarkMove = this._getEffectiveLight(env) < BIO.DIURNAL_NIGHT_LIGHT;
+    const moverRestingNearbyDark =
+      isDarkMove &&
+      ant.state === ANT_STATE.REST &&
+      ant.y > world.getSurfaceYMM(ant.x) + 1.5 &&
+      Math.hypot((ant.targetX ?? ant.x) - ant.x, (ant.targetY ?? ant.y) - ant.y) < 12.0;
+
     const applyYieldCue = (cue) => {
       if (!cue || !cue.target) return;
       const tgt = cue.target;
       tgt._yieldTimer = Math.max(tgt._yieldTimer || 0, 0.55);
       if (cue.yieldDirZ !== 0) tgt._yieldDirZ = cue.yieldDirZ;
       if (cue.awayDirX) tgt._yieldAwayX = cue.awayDirX;
-      if (cue.relocateRest) {
+      if (cue.relocateRest && !moverRestingNearbyDark) {
         tgt._yieldBumpAccum = Math.min(3.0, (tgt._yieldBumpAccum || 0) + cue.bumpDt);
       }
     };
@@ -10760,8 +10992,12 @@ export class Colony {
       } else if (ant.state === ANT_STATE.REST) {
         ant._approachFoodZ = null;
         ant._approachDepositZ = null;
-        ant.targetZ = clamp(((ant.id * 17) % 13 - 6) * 0.5, -3.2, 3.2);
+        if (!isDarkMove) ant._restTargetZ = null;
+        ant.targetZ = Number.isFinite(ant._restTargetZ)
+          ? clamp(ant._restTargetZ, -3.2, 3.2)
+          : clamp(((ant.id * 17) % 13 - 6) * 0.5, -3.2, 3.2);
       } else {
+        ant._restTargetZ = null;
         if (ant.state !== ANT_STATE.HARVEST && ant.state !== ANT_STATE.NECROPHORESIS) ant._approachFoodZ = null;
         if (ant.state !== ANT_STATE.RETURN_FOOD) ant._approachDepositZ = null;
         if (rng.chance(0.02)) {
@@ -11541,6 +11777,37 @@ export class Colony {
 
     const isQueen = ant.caste === CASTE.QUEEN;
     const isUnderground = ant.y > world.getSurfaceYMM(ant.x) + 1.5;
+
+    if (
+      (this._lastEffectiveLight ?? 0.85) < BIO.DIURNAL_NIGHT_LIGHT &&
+      !isQueen &&
+      ant.state === ANT_STATE.REST &&
+      isUnderground &&
+      (ant.surfacePlane || 0) === 0
+    ) {
+      const curCh = world.chambers.find(
+        (c) =>
+          c.type !== 'granary' &&
+          dist(ant.x, ant.y, c.x, c.y) <= c.rx * 0.82 &&
+          dist(ant.targetX, ant.targetY, c.x, c.y) <= c.rx + 3
+      );
+      if (
+        curCh &&
+        Math.abs(ant.y - (world.getChamberFloorYMM(curCh, ant.x) - WORKER_FOOT_MM)) <= 2.4 &&
+        !hasSolidObjectFootSupport(ant, this._stepSolidObjects, WORKER_FOOT_MM)
+      ) {
+        ant.targetX = ant.x;
+        ant.targetY = ant.y;
+        ant.waypointIds = null;
+        ant.detourPoints = null;
+        ant.speed = 0;
+        ant._loopStage = 0;
+        ant._stuckCount = 0;
+        ant._restTargetZ = clamp(ant.z ?? 0, -3.2, 3.2);
+        ant.stateTimer = Math.max(ant.stateTimer || 0, rng.range(35, 75));
+        return;
+      }
+    }
 
     // Stage 1: center-line nudge & clearance-weighted A* replan
     if (ant._loopStage === 1) {

@@ -5084,3 +5084,200 @@ test('Smooth 20 Hz locomotion: no resting pile vibration, stable obstacle avoida
     }
   }
 });
+
+test('Nighttime resting stays calm with minimal retargeting and migrates older workers out of royal chamber', () => {
+  const darkEnv = { light: 0.08, phase: 'night', tempC: 22.0 };
+  const dt = 0.05;
+
+  // 1. Dark-mode stillness & calm retinue (royal + granary, 14 workers, queen, brood)
+  {
+    const { rng, world, colony } = makeStarter(15001);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+    const royal = world.carveChamber('royal', entX - 24, entY + 34, 13.5, 5.6, false);
+    const granary = world.carveChamber('granary', entX + 26, entY + 26, 13.5, 5.4, false);
+    world._carveTunnelSegment(entX, entY + 34, royal.x + 8, royal.y, 4.0, rng, false);
+    world._carveTunnelSegment(entX, entY + 26, granary.x - 8, granary.y, 4.0, rng, false);
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'shaft_j', x: entX, y: entY + 26, parentId: 'surface_entry' },
+      { id: 'shaft_b', x: entX, y: entY + 34, parentId: 'shaft_j' },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'shaft_b' },
+      { id: 'node_ch_2', x: granary.x, y: granary.y, parentId: 'shaft_j' },
+    ];
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+    world.moisture.fill(0.7);
+
+    const queen = colony.getQueen();
+    queen.x = royal.x + 1.5;
+    queen.y = world.getChamberFloorYMM(royal, queen.x) - 0.95;
+    queen.z = 2.45;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 999;
+
+    colony.brood = [];
+    for (let i = 0; i < 4; i++) {
+      colony.brood.push({
+        id: colony._nextBroodId++,
+        stage: i % 2 === 0 ? BROOD_STAGE.EGG : BROOD_STAGE.LARVA,
+        x: royal.x - 4 + i * 2.2,
+        y: world.getChamberFloorYMM(royal, royal.x - 4 + i * 2.2) - 0.55,
+        z: 1.0,
+        ageSec: 0,
+        nutrition: 0.85,
+        drySec: 0,
+        carriedBy: null,
+      });
+    }
+
+    const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    workers.forEach((w, i) => {
+      const rx = royal.x - 9.0 + (i % 7) * 3.0;
+      w.x = rx;
+      w.y = world.getChamberFloorYMM(royal, rx) - 0.8;
+      w.z = i < 7 ? -1.8 : 1.2;
+      w.angle = i % 2 === 0 ? 0 : Math.PI;
+      w.headAngle = w.angle;
+      w.gasterAngle = w.angle;
+      w.facingLeft = i % 2 !== 0;
+      w.ageSec = i < 2 ? 15 * DAY_SEC : (30 + i * 3) * DAY_SEC;
+      w.homeChamberId = royal.id;
+      w.energy = 0.85;
+      w.hydration = 0.85;
+      w.state = i === 0 ? ANT_STATE.NURSE : ANT_STATE.REST;
+      w.stateTimer = 2 + (i % 5);
+      w.targetX = w.x;
+      w.targetY = w.y;
+      w.waypointIds = null;
+      w.detourPoints = null;
+      w.turnProgress = -1;
+      w.pauseTimer = 0;
+    });
+
+    let nurseSetDestCalls = 0;
+    let measureActive = false;
+    const origSetDest = colony._setDestination.bind(colony);
+    colony._setDestination = function (ant, x, y, w, ...rest) {
+      if (measureActive && ant.state === ANT_STATE.NURSE) nurseSetDestCalls++;
+      return origSetDest(ant, x, y, w, ...rest);
+    };
+
+    const distMoved = new Map();
+    const prevPos = new Map();
+    let movingInRoyalSum = 0;
+    const totalSteps = 3600; // 180s
+    const settleSteps = 1200; // measure over last 120s
+
+    for (let t = 0; t < totalSteps; t++) {
+      measureActive = t >= settleSteps;
+      colony.step(world, dt, rng, darkEnv, 1_700_000_000_000 + t * 50);
+      if (measureActive) {
+        const live = colony.ants.filter((a) => a.state !== ANT_STATE.DEAD);
+        for (let i = 0; i < live.length; i++) {
+          for (let j = i + 1; j < live.length; j++) {
+            assert.equal(antsOverlap(live[i], live[j], 0), false, `overlap at t=${t} between #${live[i].id} and #${live[j].id}`);
+          }
+        }
+        for (const w of workers) {
+          if (w.state === ANT_STATE.DEAD) continue;
+          const p = prevPos.get(w.id);
+          if (p) distMoved.set(w.id, (distMoved.get(w.id) || 0) + Math.hypot(w.x - p.x, w.y - p.y));
+          if (Math.hypot(w.x - royal.x, w.y - royal.y) <= royal.rx + 2 && w.speed > 0.4) {
+            movingInRoyalSum++;
+          }
+        }
+      }
+      for (const w of workers) {
+        prevPos.set(w.id, { x: w.x, y: w.y });
+      }
+    }
+
+    const sampleTicks = totalSteps - settleSteps;
+    const avgMovingInRoyal = movingInRoyalSum / sampleTicks;
+    const avgDistMM = [...distMoved.values()].reduce((a, b) => a + b, 0) / workers.length;
+    const inGranary = workers.filter(
+      (w) => w.state === ANT_STATE.REST && Math.hypot(w.x - granary.x, w.y - granary.y) <= granary.rx + 2
+    ).length;
+
+    assert.equal(inGranary, 0, `expected 0 resting workers in granary, got ${inGranary}`);
+    assert.ok(avgMovingInRoyal < 2.0, `expected avg moving workers in royal < 2.0, got ${avgMovingInRoyal.toFixed(2)}`);
+    assert.ok(avgDistMM < 22, `expected avg distance walked per worker in 120s dark < 22 mm, got ${avgDistMM.toFixed(1)}`);
+    assert.ok(nurseSetDestCalls < 30, `expected NURSE _setDestination calls over 120s < 30, got ${nurseSetDestCalls}`);
+  }
+
+  // 2. Multi-chamber night distribution & migration of older workers out of royal chamber
+  {
+    const { rng, world, colony } = makeStarter(15002);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 60, 4.0, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 46, 13.5, 5.6, false);
+    const granary = world.carveChamber('granary', entX - 42, entY + 26, 13.5, 5.4, false);
+    const living = world.carveChamber('living', entX + 42, entY + 48, 13.5, 5.6, false);
+    const nursery = world.carveChamber('nursery', entX - 42, entY + 56, 13.5, 5.6, false);
+    world._carveTunnelSegment(entX, entY + 26, granary.x + 8, granary.y, 4.0, rng, false);
+    world._carveTunnelSegment(entX, entY + 48, living.x - 8, living.y, 4.0, rng, false);
+    world._carveTunnelSegment(entX, entY + 56, nursery.x + 8, nursery.y, 4.0, rng, false);
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 's1', x: entX, y: entY + 26, parentId: 'surface_entry' },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 's1' },
+      { id: 'node_ch_2', x: granary.x, y: granary.y, parentId: 's1' },
+      { id: 'node_ch_3', x: living.x, y: living.y, parentId: 'node_ch_1' },
+      { id: 'node_ch_4', x: nursery.x, y: nursery.y, parentId: 'node_ch_1' },
+    ];
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+    world.moisture.fill(0.7);
+
+    const queen = colony.getQueen();
+    queen.x = royal.x;
+    queen.y = world.getChamberFloorYMM(royal, royal.x) - 0.95;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 999;
+
+    const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    const olderWorkers = [];
+    workers.forEach((w, i) => {
+      const rx = royal.x - 9.0 + (i % 7) * 3.0;
+      w.x = rx;
+      w.y = world.getChamberFloorYMM(royal, rx) - 0.8;
+      w.ageSec = i < 3 ? 12 * DAY_SEC : (40 + i * 3) * DAY_SEC;
+      if (w.ageSec >= BIO.NURSE_MAX_AGE_SEC) olderWorkers.push(w);
+      w.homeChamberId = royal.id;
+      w.state = ANT_STATE.REST;
+      w.stateTimer = 0;
+      w.energy = 0.85;
+      w.hydration = 0.85;
+    });
+
+    const movedToLivingOrNursery = olderWorkers.filter((w) => {
+      const chosen = colony._selectRestChamber(w, world, rng);
+      assert.notEqual(chosen.type, 'granary', `worker #${w.id} should never pick granary for rest`);
+      return chosen.id === living.id || chosen.id === nursery.id;
+    }).length;
+    assert.ok(
+      movedToLivingOrNursery > olderWorkers.length * 0.5,
+      `expected majority of older workers to migrate out of royal to living/nursery, got ${movedToLivingOrNursery}/${olderWorkers.length}`
+    );
+
+    // Reset homeChamberId to royal and verify dark stepping sends older workers out of royal
+    for (const w of workers) {
+      w.homeChamberId = royal.id;
+      w.state = ANT_STATE.REST;
+      w.stateTimer = 0;
+    }
+    colony.step(world, dt, rng, darkEnv, 1_700_000_000_000);
+    const olderTargetedOutside = olderWorkers.filter(
+      (w) =>
+        Math.hypot(w.targetX - living.x, w.targetY - living.y) <= living.rx + 2 ||
+        Math.hypot(w.targetX - nursery.x, w.targetY - nursery.y) <= nursery.rx + 2
+    ).length;
+    assert.ok(
+      olderTargetedOutside > olderWorkers.length * 0.5,
+      `expected majority of older workers to target living/nursery during dark rest, got ${olderTargetedOutside}/${olderWorkers.length}`
+    );
+  }
+});
