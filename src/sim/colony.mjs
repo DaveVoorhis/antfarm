@@ -8,6 +8,9 @@ import {
   getAntBodyRadiusZ,
   getAntBodySpheres,
   getAntGasterSoilProbes,
+  isAntGasterSoilBlocked,
+  computeGasterSoilPushInfo,
+  syncAntFrameOnManifold,
   getFoodBounds,
   getCorpseBounds,
   getWaterDishBox,
@@ -46,6 +49,7 @@ import {
   steerForwardToward,
   legacyPoseToFrame,
   ensureAntFrame,
+  getAntFrameReadOnly,
   hasValidSyncedFrame,
   stampFrameSync,
 } from './frame3d.mjs';
@@ -1702,7 +1706,6 @@ export class Colony {
       // Movement & physics
       ant._prevStepDx = ant._stepStart ? ant.x - ant._stepStart.x : 0;
       if (
-        ant.caste !== CASTE.QUEEN &&
         (ant.turnProgress ?? -1) < 0 &&
         ant.y <= world.getSurfaceYMM(ant.x) + 1.5 &&
         Math.abs(ant._prevStepDx) > 0.45 &&
@@ -1758,7 +1761,7 @@ export class Colony {
       ant._approachingGlass = false;
       const prevSf = ant.surfacePlane || 0;
       this._updateSurfaceAttachment(ant, world, moveDt, postSolidObjects);
-      if ((ant.surfacePlane || 0) !== prevSf && ant.caste === CASTE.QUEEN) {
+      if ((ant.surfacePlane || 0) !== prevSf) {
         this._constrainBodyInOpenAir(ant, world, 0);
       }
       this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, false, postSolidObjects);
@@ -1878,6 +1881,7 @@ export class Colony {
       this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true, postSolidObjects);
       reattachedAnts.push(ant);
     }
+    const postMutatedAnts = new Set();
     if (reattachedAnts.length > 0) {
       resolvePhysicalCollisions(this, world, moveDt, {
         solidObjects: postSolidObjects,
@@ -1887,6 +1891,19 @@ export class Colony {
       });
       for (const ant of reattachedAnts) {
         this._constrainBodyInOpenAir(ant, world, 0);
+        const synced = syncAntFrameOnManifold(ant, world, postSolidObjects);
+        const gOpts = {
+          allowShift: true,
+          maxShiftMM: ant.caste === CASTE.QUEEN ? 1.5 : 1.0,
+          solidObjects: postSolidObjects,
+          checkOverlaps: true,
+          needsCollisionRecheck: false,
+        };
+        const enforced = this._enforceGasterClearOfSoil3D(ant, world, gOpts);
+        postMutatedAnts.add(ant);
+        if (synced || enforced || gOpts.needsCollisionRecheck) {
+          postMutatedAnts.add(ant);
+        }
       }
     }
     for (const ant of this.ants) {
@@ -1895,9 +1912,20 @@ export class Colony {
       if (
         world.isSolidMM(ant.x, ant.y) ||
         world.isSolidMM(pts.headX, pts.headY) ||
-        this._isGasterSolid(pts, world)
+        this._isGasterSolid(pts, world) ||
+        isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { useLiveFrame: true })
       ) {
         this._constrainBodyInOpenAir(ant, world, 0);
+        syncAntFrameOnManifold(ant, world, postSolidObjects);
+        const gOpts = {
+          allowShift: true,
+          maxShiftMM: ant.caste === CASTE.QUEEN ? 1.5 : 1.0,
+          solidObjects: postSolidObjects,
+          checkOverlaps: true,
+          needsCollisionRecheck: false,
+        };
+        this._enforceGasterClearOfSoil3D(ant, world, gOpts);
+        postMutatedAnts.add(ant);
       }
     }
     const stillFloating = [];
@@ -1928,6 +1956,16 @@ export class Colony {
       });
       for (const ant of stillFloating) {
         this._constrainBodyInOpenAir(ant, world, 0);
+        syncAntFrameOnManifold(ant, world, postSolidObjects);
+        const gOpts = {
+          allowShift: true,
+          maxShiftMM: ant.caste === CASTE.QUEEN ? 1.5 : 1.0,
+          solidObjects: postSolidObjects,
+          checkOverlaps: true,
+          needsCollisionRecheck: false,
+        };
+        this._enforceGasterClearOfSoil3D(ant, world, gOpts);
+        postMutatedAnts.add(ant);
       }
       let snappedFinal = false;
       for (const ant of this.ants) {
@@ -1936,9 +1974,20 @@ export class Colony {
         if (
           world.isSolidMM(ant.x, ant.y) ||
           world.isSolidMM(pts.headX, pts.headY) ||
-          this._isGasterSolid(pts, world)
+          this._isGasterSolid(pts, world) ||
+          isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { useLiveFrame: true })
         ) {
           this._constrainBodyInOpenAir(ant, world, 0);
+          syncAntFrameOnManifold(ant, world, postSolidObjects);
+          const gOpts = {
+            allowShift: true,
+            maxShiftMM: ant.caste === CASTE.QUEEN ? 1.5 : 1.0,
+            solidObjects: postSolidObjects,
+            checkOverlaps: true,
+            needsCollisionRecheck: false,
+          };
+          this._enforceGasterClearOfSoil3D(ant, world, gOpts);
+          postMutatedAnts.add(ant);
         }
         if ((ant.surfacePlane || 0) === 0 && !ant._approachingGlass) {
           const isQueen = ant.caste === CASTE.QUEEN;
@@ -1989,10 +2038,13 @@ export class Colony {
       }
       ant._preFrame = null;
     }
+    for (const ant of rebuiltAnts) {
+      postMutatedAnts.add(ant);
+    }
     let needsRebuiltCollisionPass = false;
-    if (rebuiltAnts.length > 0) {
+    if (postMutatedAnts.size > 0) {
       const rebuiltDishBox = getWaterDishBox(world);
-      outerRebuilt: for (const ant of rebuiltAnts) {
+      outerRebuilt: for (const ant of postMutatedAnts) {
         for (const other of this.ants) {
           if (other === ant || other.state === ANT_STATE.DEAD) continue;
           if (antsOverlap(ant, other, 0)) {
@@ -2015,7 +2067,7 @@ export class Colony {
     if (needsRebuiltCollisionPass) {
       resolvePhysicalCollisions(this, world, moveDt, {
         solidObjects: postSolidObjects,
-        iterations: 56,
+        iterations: 80,
         lockSurfacePlaneZ: true,
         allowTeleportRepair: false,
       });
@@ -2026,6 +2078,99 @@ export class Colony {
         } else {
           delete ant._frameSync;
           ensureAntFrame(ant);
+        }
+      }
+    }
+
+    // Final 3D gaster soil/rock clearance guard before legPhase reconciliation
+    for (let pass = 0; pass < 3; pass++) {
+      let needsGasterRecheck = false;
+      for (const ant of this.ants) {
+        if (ant.state === ANT_STATE.DEAD) continue;
+        if (isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { useLiveFrame: true })) {
+          const gOpts = {
+            allowShift: true,
+            maxShiftMM: ant.caste === CASTE.QUEEN ? 1.5 : 1.0,
+            solidObjects: postSolidObjects,
+            checkOverlaps: true,
+            needsCollisionRecheck: false,
+          };
+          this._enforceGasterClearOfSoil3D(ant, world, gOpts);
+          if (gOpts.needsCollisionRecheck) needsGasterRecheck = true;
+        }
+      }
+      if (!needsGasterRecheck) break;
+      resolvePhysicalCollisions(this, world, moveDt, {
+        solidObjects: postSolidObjects,
+        iterations: 80,
+        lockSurfacePlaneZ: true,
+        allowTeleportRepair: false,
+      });
+      for (const ant of this.ants) {
+        if (ant.state === ANT_STATE.DEAD) continue;
+        if (hasValidSyncedFrame(ant)) stampFrameSync(ant);
+      }
+    }
+
+    // Final unsupported-floating guard in case late collision/gaster passes nudged an ant off a shaft lip
+    let snappedPostFloat = false;
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD || (ant.surfacePlane || 0) !== 0 || ant._approachingGlass) continue;
+      const isQueen = ant.caste === CASTE.QUEEN;
+      const s = isQueen ? 4.45 : 2.75;
+      const clearance = isQueen ? QUEEN_FOOT_MM : WORKER_FOOT_MM;
+      if (world.hasSoilFootSupport(ant.x, ant.y, ant.angle, ant.facingLeft, clearance, s)) continue;
+      if (hasSolidObjectFootSupport(ant, postSolidObjects, clearance)) continue;
+      if (isQueen && ant.y > world.getSurfaceYMM(ant.x) + 1.5 && Math.abs(Math.sin(ant.angle)) < 0.35 && (ant.turnProgress ?? -1) < 0) {
+        const landFloorY = world.findFloorYMM(ant.x, ant.y, 2.8);
+        if (landFloorY !== null && landFloorY - ant.y <= 2.8 && this._isQueenHorizontalPoseClear(ant, world, ant.x, landFloorY - QUEEN_FOOT_MM, ant.facingLeft)) {
+          continue;
+        }
+      }
+      let recovered = false;
+      if (ant._stepStart) {
+        const st = ant._stepStart;
+        for (const frac of [0.5, 1.0]) {
+          const cx = ant.x + (st.x - ant.x) * frac;
+          const cy = ant.y + (st.y - ant.y) * frac;
+          if (world.isSolidMM(cx, cy)) continue;
+          if (!world.hasSoilFootSupport(cx, cy, ant.angle, ant.facingLeft, clearance, s)) continue;
+          if (!hasAllSpheresClearOfSoil(ant, world, cx, cy, ant.z ?? 0)) continue;
+          if (wouldAntOverlapAt(ant, cx, cy, ant.z ?? 0, postSolidObjects, this.ants, postDishBox)) continue;
+          ant.x = cx;
+          ant.y = cy;
+          if (hasValidSyncedFrame(ant)) stampFrameSync(ant);
+          recovered = true;
+          break;
+        }
+      }
+      if (!recovered) {
+        ant.surfacePlane = isQueen ? 1 : ((ant.z ?? 0) >= 0 ? -1 : 1);
+        ant.surfaceHoldTimer = Math.max(ant.surfaceHoldTimer || 0, 0.45);
+        ant.targetZ = ant.surfacePlane === 1 ? -4.4 : 4.4;
+        ant.z = ant.targetZ;
+        ant._needsGlassZLock = true;
+        this._updateAntFrame3D(ant, world, moveDt, ant._preFramePos, true, postSolidObjects);
+        snappedPostFloat = true;
+      }
+    }
+    if (snappedPostFloat) {
+      resolvePhysicalCollisions(this, world, moveDt, {
+        solidObjects: postSolidObjects,
+        iterations: 60,
+        lockSurfacePlaneZ: true,
+        allowTeleportRepair: false,
+      });
+      for (const ant of this.ants) {
+        if (ant.state === ANT_STATE.DEAD) continue;
+        if (hasValidSyncedFrame(ant)) stampFrameSync(ant);
+        if (isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { useLiveFrame: true })) {
+          this._enforceGasterClearOfSoil3D(ant, world, {
+            allowShift: true,
+            maxShiftMM: ant.caste === CASTE.QUEEN ? 1.5 : 1.0,
+            solidObjects: postSolidObjects,
+            checkOverlaps: true,
+          });
         }
       }
     }
@@ -3251,22 +3396,26 @@ export class Colony {
     return chosen;
   }
 
-  getAntSegmentPoints(ant, testAngle = ant.angle, testHeadAngle = ant.headAngle, testGasterAngle = ant.gasterAngle) {
+  getAntSegmentPoints(ant, testAngle = undefined, testHeadAngle = undefined, testGasterAngle = undefined) {
     const isQueen = ant.caste === CASTE.QUEEN;
     const s = isQueen ? 4.45 : 2.75;
-    const ha = testHeadAngle ?? testAngle;
-    const ga = testGasterAngle ?? testAngle;
+    const useLive = testAngle === undefined && testGasterAngle === undefined;
+    const ang = testAngle ?? ant.angle;
+    const ha = testHeadAngle ?? ant.headAngle ?? ang;
+    const ga = testGasterAngle ?? ant.gasterAngle ?? ang;
     const proj =
       ant.turnProgress >= 0 && ant.turnProgress <= 1
         ? Math.max(0.22, Math.abs(Math.cos(ant.turnProgress * Math.PI)))
         : 1;
-    const neckX = ant.x + Math.cos(testAngle) * (0.34 * s * proj);
-    const neckY = ant.y + Math.sin(testAngle) * (0.34 * s * proj);
+    const neckX = ant.x + Math.cos(ang) * (0.34 * s * proj);
+    const neckY = ant.y + Math.sin(ang) * (0.34 * s * proj);
     const headX = neckX + Math.cos(ha) * (0.36 * s * proj);
     const headY = neckY + Math.sin(ha) * (0.36 * s * proj);
-    const waistX = ant.x - Math.cos(testAngle) * (0.14 * s * proj);
-    const waistY = ant.y - Math.sin(testAngle) * (0.14 * s * proj);
-    const gasterProbes = getAntGasterSoilProbes(ant, testAngle, ga);
+    const waistX = ant.x - Math.cos(ang) * (0.14 * s * proj);
+    const waistY = ant.y - Math.sin(ang) * (0.14 * s * proj);
+    const gasterProbes = useLive
+      ? getAntGasterSoilProbes(ant, undefined, undefined, null, { useLiveFrame: true })
+      : getAntGasterSoilProbes(ant, ang, ga);
     const gasterX = gasterProbes[0].x;
     const gasterY = gasterProbes[0].y;
     return {
@@ -3281,6 +3430,208 @@ export class Colony {
       gasterY,
       gasterProbes,
     };
+  }
+
+  _enforceGasterClearOfSoil3D(ant, world, opts = {}) {
+    if (!world || !ant || ant.state === ANT_STATE.DEAD) return false;
+    if (!isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { useLiveFrame: true })) {
+      return false;
+    }
+
+    const isQueen = ant.caste === CASTE.QUEEN;
+    const isTurning = (ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1;
+    const sf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
+    const flip = ant.facingLeft ? -1 : 1;
+    const fr = getAntFrameReadOnly(ant);
+    const curPitch = Number.isFinite(ant.gasterPitch) ? clamp(ant.gasterPitch, -0.74, 0.74) : 0;
+    const curYaw = Number.isFinite(ant.gasterYaw) ? clamp(ant.gasterYaw, -0.70, 0.70) : 0;
+    const info = computeGasterSoilPushInfo(ant, world, undefined, undefined, null, {
+      frame: fr,
+      gasterPitch: curPitch,
+      gasterYaw: curYaw,
+    });
+    if (!info) return false;
+
+    const dishBox = getWaterDishBox(world);
+    const origDishHit = dishBox ? antOverlapsWaterDish(ant, dishBox, 0) : false;
+    const solidObjs = opts.solidObjects || null;
+    const prefPitchSign = info.avgNx * fr.nx + info.avgNy * fr.ny >= 0 ? 1 : -1;
+    const prefYawSign = info.avgNx * fr.rx + info.avgNy * fr.ry >= 0 ? 1 : -1;
+    const canPitch = Math.hypot(fr.nx, fr.ny) > 0.10;
+    const canYaw = Math.hypot(fr.rx, fr.ry) > 0.10;
+
+    const tryFlexAt = (tx, ty, basePitch, baseYaw, checkOv, checkDish = true) => {
+      const ok = (gp, gy) => {
+        if (
+          isAntGasterSoilBlocked(ant, world, undefined, undefined, { x: tx, y: ty }, {
+            frame: fr,
+            gasterPitch: gp,
+            gasterYaw: gy,
+          })
+        ) {
+          return false;
+        }
+        if (checkOv) {
+          const probe = { ...ant, gasterPitch: gp, gasterYaw: gy };
+          if (wouldAntOverlapAt(probe, tx, ty, ant.z ?? 0, solidObjs, this.ants, dishBox)) {
+            return false;
+          }
+        } else if (checkDish && dishBox && !origDishHit) {
+          const probe = {
+            ...ant,
+            x: tx,
+            y: ty,
+            gasterPitch: gp,
+            gasterYaw: gy,
+            gasterAngle: isTurning
+              ? ant.gasterAngle
+              : sf !== 0
+              ? wrapAngle(ant.angle - sf * gy)
+              : wrapAngle(ant.angle + gp * flip),
+            _frameSync: ant._frameSync ? { ...ant._frameSync, x: tx, y: ty } : undefined,
+          };
+          if (antOverlapsWaterDish(probe, dishBox, 0)) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      if (ok(basePitch, baseYaw)) return { gp: basePitch, gy: baseYaw };
+      for (const mag of [0.08, 0.16, 0.25, 0.36, 0.48, 0.60, 0.72]) {
+        if (canPitch) {
+          const candsP = [
+            clamp(basePitch + prefPitchSign * mag, -0.74, 0.74),
+            clamp(basePitch - prefPitchSign * mag, -0.74, 0.74),
+            clamp(prefPitchSign * mag, -0.74, 0.74),
+          ];
+          for (const cp of candsP) {
+            if (ok(cp, baseYaw)) return { gp: cp, gy: baseYaw };
+          }
+        }
+        if (canYaw) {
+          const candsY = [
+            clamp(baseYaw + prefYawSign * mag, -0.70, 0.70),
+            clamp(baseYaw - prefYawSign * mag, -0.70, 0.70),
+            clamp(prefYawSign * mag, -0.70, 0.70),
+          ];
+          for (const cy of candsY) {
+            if (ok(basePitch, cy)) return { gp: basePitch, gy: cy };
+          }
+        }
+      }
+      if (canPitch && canYaw) {
+        for (const pm of [0.18, 0.38, 0.58, 0.72]) {
+          const cp = clamp(prefPitchSign * pm, -0.74, 0.74);
+          for (const ym of [0.18, 0.38, 0.58, 0.72]) {
+            const cy = clamp(prefYawSign * ym, -0.70, 0.70);
+            if (ok(cp, cy)) return { gp: cp, gy: cy };
+          }
+        }
+      }
+      return null;
+    };
+
+    const applyPose = (tx, ty, gp, gy) => {
+      ant.x = tx;
+      ant.y = ty;
+      ant.gasterPitch = gp;
+      ant.gasterYaw = gy;
+      if (!isTurning) {
+        ant.gasterAngle =
+          sf !== 0 ? wrapAngle(ant.angle - sf * gy) : wrapAngle(ant.angle + gp * flip);
+      }
+      stampFrameSync(ant);
+    };
+
+    // Phase A: articulate waist in place
+    const flexA = tryFlexAt(ant.x, ant.y, curPitch, curYaw, Boolean(opts.checkOverlaps), true);
+    if (flexA) {
+      applyPose(ant.x, ant.y, flexA.gp, flexA.gy);
+      return true;
+    }
+
+    // Phase B: small SDF-normal shift + waist flex
+    if (opts.allowShift !== false) {
+      const baseMaxShift = opts.maxShiftMM ?? (isQueen ? 2.2 : 1.5);
+      const maxShift = isTurning && isQueen && sf !== 0 ? Math.max(baseMaxShift, 3.8) : baseMaxShift;
+      const nearSurfCapY = sf === 0 && Number.isFinite(opts.nearSurfCapY) ? opts.nearSurfCapY : null;
+      const dirs = [
+        [info.avgNx, info.avgNy],
+        [0, -1],
+        [info.avgNx, 0],
+        [0, info.avgNy],
+        [-info.avgNy, info.avgNx],
+        [info.avgNy, -info.avgNx],
+      ];
+      const dists =
+        maxShift > 2.0
+          ? [0.22, 0.45, 0.75, 1.10, 1.50, 2.00, 2.60, 3.20, 3.80]
+          : [0.22, 0.45, 0.75, 1.10, 1.50, 2.00];
+      for (const d of dists) {
+        if (d > maxShift + 1e-4) continue;
+        for (const [dx, dy] of dirs) {
+          const dLen = Math.hypot(dx, dy);
+          if (dLen < 1e-4) continue;
+          const nx = clamp(ant.x + (dx / dLen) * d, WORLD.WALL_MARGIN_MM, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM);
+          const ny = clamp(ant.y + (dy / dLen) * d, 2, WORLD.HEIGHT_MM - 4);
+          if (nearSurfCapY !== null && Math.abs(ny - nearSurfCapY) > 1.05) continue;
+          if (world.isSolidMM(nx, ny) || !world.hasClearLine(ant.x, ant.y, nx, ny)) continue;
+          const hPts = this.getAntSegmentPoints({ ...ant, x: nx, y: ny }, ant.angle, ant.headAngle, ant.gasterAngle);
+          if (world.isSolidMM(hPts.headX, hPts.headY)) continue;
+          const hSp = getAntBodySpheres({ ...ant, x: nx, y: ny, z: ant.z ?? 0 })[0];
+          if (world.isSolidMM(hSp.x, hSp.y)) continue;
+          const flexB = tryFlexAt(nx, ny, curPitch, curYaw, Boolean(opts.checkOverlaps), true);
+          if (flexB) {
+            applyPose(nx, ny, flexB.gp, flexB.gy);
+            return true;
+          }
+        }
+      }
+    }
+
+    // Phase C: fallback ignoring overlaps so rock piercing never persists; caller re-runs collision pass
+    if (opts.checkOverlaps || (dishBox && !origDishHit)) {
+      const flexC = tryFlexAt(ant.x, ant.y, curPitch, curYaw, false, false);
+      if (flexC) {
+        applyPose(ant.x, ant.y, flexC.gp, flexC.gy);
+        if (opts.checkOverlaps) opts.needsCollisionRecheck = true;
+        return true;
+      }
+      if (opts.allowShift !== false) {
+        const baseMaxShift = opts.maxShiftMM ?? (isQueen ? 2.2 : 1.5);
+        const maxShift = isTurning && isQueen && sf !== 0 ? Math.max(baseMaxShift, 3.8) : baseMaxShift;
+        const cDists =
+          maxShift > 2.0
+            ? [0.22, 0.45, 0.75, 1.10, 1.60, 2.20, 2.90, 3.80]
+            : [0.22, 0.45, 0.75, 1.10];
+        const cDirs =
+          isTurning && isQueen && sf !== 0
+            ? [[info.avgNx, info.avgNy], [0, -1]]
+            : [[info.avgNx, info.avgNy]];
+        for (const d of cDists) {
+          if (d > maxShift + 1e-4) continue;
+          for (const [cdx, cdy] of cDirs) {
+            const cLen = Math.hypot(cdx, cdy);
+            if (cLen < 1e-4) continue;
+            const nx = clamp(ant.x + (cdx / cLen) * d, WORLD.WALL_MARGIN_MM, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM);
+            const ny = clamp(ant.y + (cdy / cLen) * d, 2, WORLD.HEIGHT_MM - 4);
+            if (world.isSolidMM(nx, ny) || !world.hasClearLine(ant.x, ant.y, nx, ny)) continue;
+            const hPts = this.getAntSegmentPoints({ ...ant, x: nx, y: ny }, ant.angle, ant.headAngle, ant.gasterAngle);
+            if (world.isSolidMM(hPts.headX, hPts.headY)) continue;
+            const hSp = getAntBodySpheres({ ...ant, x: nx, y: ny, z: ant.z ?? 0 })[0];
+            if (world.isSolidMM(hSp.x, hSp.y)) continue;
+            const flexD = tryFlexAt(nx, ny, curPitch, curYaw, false, false);
+            if (flexD) {
+              applyPose(nx, ny, flexD.gp, flexD.gy);
+              if (opts.checkOverlaps) opts.needsCollisionRecheck = true;
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
   }
 
   _isGasterSolid(pts, world) {
@@ -7387,12 +7738,35 @@ export class Colony {
         const dHeading = dRoll - sf * dYaw;
         const midHeading = midRoll - sf * (candSign * Math.PI * 0.5);
         const clearMid = probeClearDist(Math.cos(midHeading), Math.sin(midHeading), 3.4, false);
-        return { candSign, dHeading, clearMid };
+        let gasterBlocked = 0;
+        if (world) {
+          const probeR = clamp(clearMid * 0.5, 0.55, isQueen ? 1.75 : 1.65);
+          for (const tp of [0.25, 0.5, 0.75, 0.85]) {
+            const probeAnt = {
+              ...ant,
+              turnProgress: tp,
+              turnFromAngle: fromA,
+              turnToAngle: toA,
+              turnFromFacingLeft: fromFacingLeft,
+              turnToFacingLeft: toFacingLeft,
+              turnDir: candSign,
+              turnSurfacePlane: sf,
+              surfacePlane: sf,
+              turnRadius: probeR,
+              gasterPitch: undefined,
+              gasterYaw: undefined,
+            };
+            if (isAntGasterSoilBlocked(probeAnt, world)) gasterBlocked++;
+          }
+        }
+        return { candSign, dHeading, clearMid, gasterBlocked };
       };
       const candPos = evalCand(1);
       const candNeg = evalCand(-1);
       let chosen;
-      if (
+      if (candPos.gasterBlocked !== candNeg.gasterBlocked) {
+        chosen = candPos.gasterBlocked < candNeg.gasterBlocked ? candPos : candNeg;
+      } else if (
         Math.abs(candPos.dHeading) + 0.35 < Math.abs(candNeg.dHeading) &&
         (candPos.clearMid >= 1.2 || candPos.clearMid >= candNeg.clearMid - 0.5)
       ) {
@@ -7488,6 +7862,16 @@ export class Colony {
         const dFwd2 = thetaNext > mid ? rFwd * (Math.sin(Math.max(thetaPrev, mid)) - Math.sin(thetaNext)) : 0;
         dx = Math.cos(fromA) * dFwd1 + Math.cos(toA) * dFwd2;
         dy = ant.turnOnSurface ? 0 : Math.sin(fromA) * dFwd1 + Math.sin(toA) * dFwd2;
+        if (!ant.turnOnSurface && isQueen && world && dy < 0) {
+          const floorHere = world.findFloorYMM(oldX, oldY, 2.5);
+          if (floorHere !== null) {
+            const minAllowedY = floorHere - QUEEN_FOOT_MM - 0.35;
+            if (oldY + dy < minAllowedY) {
+              dy = Math.max(dy, minAllowedY - oldY);
+              if (oldY >= minAllowedY && dy < 0) dy = 0;
+            }
+          }
+        }
         outerArc = (Math.max(rLat, rFwd) + halfW) * Math.max(0, dTheta);
         return { nextTp, dx, dy, dz, zLim, outerArc };
       }
@@ -7575,7 +7959,7 @@ export class Colony {
       Math.abs(oldX - dish.x) <= dishHalfW + 0.5 &&
       Math.abs(oldY - (world.getWaterDishRimYMM() - clearance)) < 1.2;
 
-    const tryMoveTurnXY = (stepDx, stepDy) => {
+    const tryMoveTurnXY = (stepDx, stepDy, nextTp = prevTp) => {
       const nx = clamp(oldX + stepDx, WORLD.WALL_MARGIN_MM, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM);
       let ny = clamp(oldY + stepDy, 4, WORLD.HEIGHT_MM - 4);
       if (ant.turnOnSurface && world) {
@@ -7592,8 +7976,21 @@ export class Colony {
       }
       if (world) {
         if (world.isSolidMM(nx, ny)) return false;
-        const pts = this.getAntSegmentPoints({ ...ant, x: nx, y: ny });
+        const turnTestAnt = {
+          ...ant,
+          x: nx,
+          y: ny,
+          turnProgress: nextTp,
+          gasterPitch: 0,
+          gasterYaw: undefined,
+          _frameSync: undefined,
+        };
+        const pts = this.getAntSegmentPoints(turnTestAnt);
         if (world.isSolidMM(pts.headX, pts.headY) || this._isGasterSolid(pts, world)) {
+          return false;
+        }
+        const turnHeadSp = getAntBodySpheres(turnTestAnt, { x: nx, y: ny, z: ant.z ?? 0 })[0];
+        if (world.isSolidMM(turnHeadSp.x, turnHeadSp.y)) {
           return false;
         }
       }
@@ -7604,8 +8001,8 @@ export class Colony {
 
     let chosen = computeTurnStep(fullStepTp, savedArcScale);
     ant.z = sf === 0 ? clamp(oldZ + chosen.dz, -chosen.zLim, chosen.zLim) : oldZ;
-    if (!tryMoveTurnXY(chosen.dx, chosen.dy)) {
-      tryMoveTurnXY(chosen.dx * 0.5, chosen.dy * 0.5);
+    if (!tryMoveTurnXY(chosen.dx, chosen.dy, chosen.nextTp)) {
+      tryMoveTurnXY(chosen.dx * 0.5, chosen.dy * 0.5, chosen.nextTp);
     }
 
     if (isTurnPoseBlocked(chosen.nextTp, ant.x, ant.y, ant.z ?? 0)) {
@@ -7615,8 +8012,8 @@ export class Colony {
       ant.z = oldZ;
       chosen = computeTurnStep(fullStepTp, ant.turnArcScale);
       ant.z = sf === 0 ? clamp(oldZ + chosen.dz, -chosen.zLim, chosen.zLim) : oldZ;
-      if (!tryMoveTurnXY(chosen.dx, chosen.dy)) {
-        tryMoveTurnXY(chosen.dx * 0.5, chosen.dy * 0.5);
+      if (!tryMoveTurnXY(chosen.dx, chosen.dy, chosen.nextTp)) {
+        tryMoveTurnXY(chosen.dx * 0.5, chosen.dy * 0.5, chosen.nextTp);
       }
       if (isTurnPoseBlocked(chosen.nextTp, ant.x, ant.y, ant.z ?? 0)) {
         ant.x = oldX;
@@ -8233,7 +8630,6 @@ export class Colony {
         }
       }
       if (isQueen && !onSurfStop && (ant.surfacePlane || 0) === 0) {
-        ant.targetZ = QUEEN_FORWARD_Z;
         const curZ = ant.z ?? 0;
         const blockedFront =
           this.ants.some(
@@ -8255,10 +8651,13 @@ export class Colony {
               this._getFoodZ(f) < QUEEN_FORWARD_Z + 1.8
           );
         if (!blockedFront) {
+          ant.targetZ = QUEEN_FORWARD_Z;
           const candZ = clamp(curZ + clamp(QUEEN_FORWARD_Z - curZ, -1.2 * moveDt, 1.2 * moveDt), -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT);
           if (Math.abs(candZ - curZ) > 1e-4 && !wouldAntOverlapAt(ant, ant.x, ant.y, candZ, solidObjects, this.ants, stopDishBox)) {
             ant.z = candZ;
           }
+        } else if ((ant.targetZ ?? curZ) > curZ) {
+          ant.targetZ = curZ;
         }
       }
       if ((ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE || isQueen) && !usingDetour && (!ant.waypointIds || ant.waypointIds.length === 0)) {
@@ -8639,9 +9038,11 @@ export class Colony {
               const nxt = sampleWaterDishProfile(dishProf, candS, climbDir);
               const headSmp = sampleWaterDishProfile(dishProf, candS + climbDir * (isQueen ? 1.15 : 0.70), climbDir);
               const gasterSmp = sampleWaterDishProfile(dishProf, candS - climbDir * (isQueen ? 1.35 : 0.80), climbDir);
-              if (k === 1 && !enteringDish && dishProj.dist > 0.02) {
-                candX = curX + (nxt.x - dishProj.x) + clamp(dishProj.x - curX, -0.25, 0.25);
-                candY = curY + (nxt.y - dishProj.y) + clamp(dishProj.y - curY, -0.25, 0.25);
+              if (!enteringDish && dishProj.dist > 0.02) {
+                const prevSmp = k === 1 ? dishProj : sampleWaterDishProfile(dishProf, curS, climbDir);
+                const pullMax = 0.25 / subSteps;
+                candX = curX + (nxt.x - prevSmp.x) + clamp(prevSmp.x - curX, -pullMax, pullMax);
+                candY = curY + (nxt.y - prevSmp.y) + clamp(prevSmp.y - curY, -pullMax, pullMax);
               } else {
                 candX = nxt.x;
                 candY = nxt.y;
@@ -9185,6 +9586,18 @@ export class Colony {
           world.isSolidMM(ant.x + ca * rayLen, ant.y + sa * rayLen)
         );
       };
+      const flankClear = (ant.surfacePlane || 0) !== 0 ? (isQueen ? 1.25 : 0.75) : (isQueen ? 0.90 : 0.55);
+      const isWideRayBlocked = (testA) => {
+        if (isRayBlocked(testA)) return true;
+        const ca = Math.cos(testA);
+        const sa = Math.sin(testA);
+        const fx = ant.x + ca * rayLen * 0.55;
+        const fy = ant.y + sa * rayLen * 0.55;
+        return (
+          world.isSolidMM(fx - sa * flankClear, fy + ca * flankClear) ||
+          world.isSolidMM(fx + sa * flankClear, fy - ca * flankClear)
+        );
+      };
       const prefSign =
         Math.abs(Math.cos(desired)) > 0.25 && steerTargetY <= ant.y + 0.35
           ? Math.cos(desired) >= 0
@@ -9198,18 +9611,28 @@ export class Colony {
         rayOffsets.push(m * prefSign, -m * prefSign);
       }
       const blockedAhead = isRayBlocked(desired);
-      if (blockedAhead) {
+      if (isWideRayBlocked(desired)) {
         let foundOpen = false;
         for (const off of rayOffsets) {
           const testA = desired + off;
-          if (!isRayBlocked(testA)) {
+          if (!isWideRayBlocked(testA)) {
             steer = testA;
             foundOpen = true;
             break;
           }
         }
-        if (!foundOpen) {
-          steer = ant.angle;
+        if (!foundOpen && blockedAhead) {
+          for (const off of rayOffsets) {
+            const testA = desired + off;
+            if (!isRayBlocked(testA)) {
+              steer = testA;
+              foundOpen = true;
+              break;
+            }
+          }
+          if (!foundOpen) {
+            steer = ant.angle;
+          }
         }
       }
 
@@ -9357,7 +9780,7 @@ export class Colony {
       }
 
       if (!world.isSolidMM(nx, ny)) {
-        const clamped = clampStepAgainstObstacles(
+        let clamped = clampStepAgainstObstacles(
           ant,
           ant.x,
           ant.y,
@@ -9370,6 +9793,56 @@ export class Colony {
           world,
           ugTargetFoodObj
         );
+        const movedXY = Math.hypot(clamped.x - ant.x, clamped.y - ant.y);
+        const glassBlockedXY = (ant.surfacePlane || 0) !== 0 && !isQueen && step > 0.12 && movedXY < step * 0.25;
+        ant._glassBlockSec = glassBlockedXY ? (ant._glassBlockSec || 0) + moveDt : 0;
+        if (glassBlockedXY && ant._glassBlockSec >= 0.35) {
+          let best = null;
+          let bestXY = movedXY;
+          const turnStep = Math.min(maxTurn, Math.max(0.32, 9.0 * moveDt));
+          const offs = turnStep >= 0.65 ? [0.55, -0.55, 0.85, -0.85] : [turnStep, -turnStep];
+          for (const off of offs) {
+            const nextAng = wrapAngle(ant.angle + clamp(off, -turnStep, turnStep));
+            const cx = ant.x + Math.cos(nextAng) * step;
+            const cy = ant.y + Math.sin(nextAng) * step;
+            if (world.isSolidMM(cx, cy)) continue;
+            const nextHead = wrapAngle(nextAng + clamp(angleDiff(nextAng, ant.headAngle ?? nextAng), -0.60, 0.60));
+            const nextGaster = wrapAngle(nextAng + clamp(angleDiff(nextAng, ant.gasterAngle ?? nextAng), -0.76, 0.76));
+            const probe = { ...ant, angle: nextAng, headAngle: nextHead, gasterAngle: nextGaster, _frameSync: undefined };
+            const candClamped = clampStepAgainstObstacles(
+              probe,
+              ant.x,
+              ant.y,
+              curUgZ,
+              cx,
+              cy,
+              curUgZ,
+              solidObjects,
+              this.ants,
+              world,
+              ugTargetFoodObj
+            );
+            const candXY = Math.hypot(candClamped.x - ant.x, candClamped.y - ant.y);
+            if (
+              candXY > bestXY + 0.08 &&
+              !isAntGasterSoilBlocked(probe, world, nextAng, nextGaster, {
+                x: candClamped.x,
+                y: candClamped.y,
+                z: candClamped.z,
+              })
+            ) {
+              bestXY = candXY;
+              best = { clamped: candClamped, ang: nextAng, head: nextHead, gaster: nextGaster };
+            }
+          }
+          if (best) {
+            clamped = best.clamped;
+            ant.angle = best.ang;
+            ant.headAngle = best.head;
+            ant.gasterAngle = best.gaster;
+            ant._glassBlockSec = 0;
+          }
+        }
         const moved = Math.hypot(clamped.x - ant.x, clamped.y - ant.y, clamped.z - curUgZ);
         ant.x = clamped.x;
         ant.y = clamped.y;
@@ -9722,6 +10195,89 @@ export class Colony {
     const inShaftMouth = Math.abs(ant.x - world.entranceX) <= 2.6 && ant.y > natSurfYHere + 0.5;
     const isUnderground = inShaftMouth || ant.y > Math.max(surfYHere, natSurfYHere) + 1.0;
 
+    // Turning ants use 3D frame articulation rather than 2D angle/gasterAngle mutation
+    if ((ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1) {
+      const nearSurfCapY =
+        moveDt > 0 && Boolean(ant._stepStart) && ant.y <= Math.max(surfYHere, natSurfYHere) + 2.0
+          ? ant._stepStart.y
+          : null;
+      const tPts = this.getAntSegmentPoints(ant);
+      if (world.isSolidMM(tPts.headX, tPts.headY)) {
+        const headFlexOffsets = [0.18, -0.18, 0.35, -0.35, 0.52, -0.52, 0.60, -0.60];
+        let clearedHead = false;
+        for (const off of headFlexOffsets) {
+          const testHa = wrapAngle(ant.angle + off);
+          const p = this.getAntSegmentPoints(ant, ant.angle, testHa, ant.gasterAngle);
+          if (!world.isSolidMM(p.headX, p.headY)) {
+            ant.headAngle = testHa;
+            const sf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
+            const flip = ant.facingLeft ? -1 : 1;
+            if (sf !== 0) {
+              ant.headYaw = clamp(-sf * off, -0.58, 0.58);
+              ant.headPitch = 0;
+            } else {
+              ant.headPitch = clamp(off * flip, -0.62, 0.62);
+              ant.headYaw = 0;
+            }
+            stampFrameSync(ant);
+            clearedHead = true;
+            break;
+          }
+        }
+        if (!clearedHead) {
+          for (const back of [0.25, 0.5, 0.9, 1.4, 2.0]) {
+            const bx = clamp(ant.x - Math.cos(ant.angle) * back, 3, WORLD.WIDTH_MM - 3);
+            const by = clamp(ant.y - Math.sin(ant.angle) * back, 2, WORLD.HEIGHT_MM - 4);
+            if (world.isSolidMM(bx, by) || !world.hasClearLine(ant.x, ant.y, bx, by)) continue;
+            const p = this.getAntSegmentPoints({ ...ant, x: bx, y: by });
+            if (!world.isSolidMM(p.headX, p.headY)) {
+              ant.x = bx;
+              ant.y = by;
+              break;
+            }
+          }
+        }
+      }
+      const turnHeadSp = getAntBodySpheres(ant)[0];
+      if (world.isSolidMM(turnHeadSp.x, turnHeadSp.y)) {
+        const hSd = getWorldSDF(world).sample(turnHeadSp.x, turnHeadSp.y, 0, 0, {
+          includeGlass: false,
+          includeDish: false,
+        });
+        let hNx = hSd.nx;
+        let hNy = hSd.ny;
+        const hLen = Math.hypot(hNx, hNy);
+        if (hLen > 1e-4) {
+          hNx /= hLen;
+          hNy /= hLen;
+        } else {
+          const fx = ant.x - turnHeadSp.x;
+          const fy = ant.y - turnHeadSp.y;
+          const fLen = Math.hypot(fx, fy) || 1;
+          hNx = fx / fLen;
+          hNy = fy / fLen;
+        }
+        for (const d of [0.25, 0.5, 0.9, 1.4, 2.0]) {
+          const bx = clamp(ant.x + hNx * d, 3, WORLD.WIDTH_MM - 3);
+          const by = clamp(ant.y + hNy * d, 2, WORLD.HEIGHT_MM - 4);
+          if (world.isSolidMM(bx, by) || !world.hasClearLine(ant.x, ant.y, bx, by)) continue;
+          const testSp = getAntBodySpheres({ ...ant, x: bx, y: by }, { x: bx, y: by, z: ant.z ?? 0 })[0];
+          if (!world.isSolidMM(testSp.x, testSp.y)) {
+            ant.x = bx;
+            ant.y = by;
+            if (hasValidSyncedFrame(ant)) stampFrameSync(ant);
+            break;
+          }
+        }
+      }
+      this._enforceGasterClearOfSoil3D(ant, world, {
+        allowShift: true,
+        maxShiftMM: isQueen ? 2.0 : 1.2,
+        nearSurfCapY,
+      });
+      return;
+    }
+
     // 2. Radial center wall repulsion when inside tunnels/chambers (kept below foot height)
     if (isUnderground) {
       const r = isQueen ? 0.80 : 0.65;
@@ -9804,13 +10360,48 @@ export class Colony {
       world.isSolidMM(pts.waistX, pts.waistY);
 
     if (bodyBlocked) {
+      const nearDish =
+        world.waterDish &&
+        Math.abs(ant.x - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + 6.0 &&
+        ant.y <= Math.max(surfYHere, natSurfYHere) + 3.0;
+      const dishBox = nearDish ? getWaterDishBox(world) : null;
+      const origDishHit = dishBox ? antOverlapsWaterDish(ant, dishBox, 0) : false;
+      const isDishClearForPose = (tx, ty, testA, testHa, testGa) => {
+        if (!dishBox || origDishHit) return true;
+        return !antOverlapsWaterDish(
+          {
+            ...ant,
+            x: tx,
+            y: ty,
+            angle: testA,
+            headAngle: testHa,
+            gasterAngle: testGa,
+            gasterPitch: undefined,
+            gasterYaw: undefined,
+            headPitch: undefined,
+            headYaw: undefined,
+            _frameSync: undefined,
+          },
+          dishBox,
+          0
+        );
+      };
+
       // On the surface, step cleanly UP over steep spoil-mound edges instead of bouncing horizontally backward.
       // Try small lifts paired with natural head/gaster flexing before larger vertical lifts.
       if (!isUnderground) {
         const prevY = ant.y;
         const minAllowedY = ant._stepStart ? Math.max(2, ant._stepStart.y - 1.05) : 2;
         const headFlexOffsets = [0.18, -0.18, 0.35, -0.35, 0.52, -0.52, 0.60, -0.60];
-        const gasterFlexOffsets = [0.20, -0.20, 0.38, -0.38, 0.56, -0.56, 0.76, -0.76];
+        const curGaDiffSurf = angleDiff(ant.angle, ant.gasterAngle);
+        const surfGasterSign =
+          nearDish && Math.abs(curGaDiffSurf) > 0.12 ? Math.sign(curGaDiffSurf) : 1;
+        const gasterFlexOffsets = [
+          0.20 * surfGasterSign, -0.20 * surfGasterSign,
+          0.38 * surfGasterSign, -0.38 * surfGasterSign,
+          0.56 * surfGasterSign, -0.56 * surfGasterSign,
+          0.76 * surfGasterSign, -0.76 * surfGasterSign,
+        ];
         let clearedByLift = false;
 
         for (const lift of [0, 0.25, 0.5, 0.8]) {
@@ -9832,18 +10423,22 @@ export class Colony {
             }
           }
           p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
-          if (this._isGasterSolid(p, world)) {
+          if (this._isGasterSolid(p, world) || !isDishClearForPose(ant.x, ly, ant.angle, bestHa, bestGa)) {
             for (const off of gasterFlexOffsets) {
               const testGa = wrapAngle(ant.angle + off);
               const tp = this.getAntSegmentPoints(ant, ant.angle, bestHa, testGa);
-              if (!this._isGasterSolid(tp, world)) {
+              if (!this._isGasterSolid(tp, world) && isDishClearForPose(ant.x, ly, ant.angle, bestHa, testGa)) {
                 bestGa = testGa;
                 break;
               }
             }
           }
           p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
-          if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
+          if (
+            !world.isSolidMM(p.headX, p.headY) &&
+            !this._isGasterSolid(p, world) &&
+            isDishClearForPose(ant.x, ly, ant.angle, bestHa, bestGa)
+          ) {
             ant.headAngle = bestHa;
             ant.gasterAngle = bestGa;
             clearedByLift = true;
@@ -9878,18 +10473,22 @@ export class Colony {
                 }
               }
               p = this.getAntSegmentPoints(ant, testA, bestHa, bestGa);
-              if (this._isGasterSolid(p, world)) {
+              if (this._isGasterSolid(p, world) || !isDishClearForPose(ant.x, ly, testA, bestHa, bestGa)) {
                 for (const off of gasterFlexOffsets) {
                   const testGa = wrapAngle(testA + off);
                   const tp = this.getAntSegmentPoints(ant, testA, bestHa, testGa);
-                  if (!this._isGasterSolid(tp, world)) {
+                  if (!this._isGasterSolid(tp, world) && isDishClearForPose(ant.x, ly, testA, bestHa, testGa)) {
                     bestGa = testGa;
                     break;
                   }
                 }
               }
               p = this.getAntSegmentPoints(ant, testA, bestHa, bestGa);
-              if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
+              if (
+                !world.isSolidMM(p.headX, p.headY) &&
+                !this._isGasterSolid(p, world) &&
+                isDishClearForPose(ant.x, ly, testA, bestHa, bestGa)
+              ) {
                 ant.angle = testA;
                 ant.headAngle = bestHa;
                 ant.gasterAngle = bestGa;
@@ -9923,18 +10522,22 @@ export class Colony {
                 }
               }
               p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
-              if (this._isGasterSolid(p, world)) {
+              if (this._isGasterSolid(p, world) || !isDishClearForPose(ant.x, ly, ant.angle, bestHa, bestGa)) {
                 for (const off of gasterFlexOffsets) {
                   const testGa = wrapAngle(ant.angle + off);
                   const tp = this.getAntSegmentPoints(ant, ant.angle, bestHa, testGa);
-                  if (!this._isGasterSolid(tp, world)) {
+                  if (!this._isGasterSolid(tp, world) && isDishClearForPose(ant.x, ly, ant.angle, bestHa, testGa)) {
                     bestGa = testGa;
                     break;
                   }
                 }
               }
               p = this.getAntSegmentPoints(ant, ant.angle, bestHa, bestGa);
-              if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
+              if (
+                !world.isSolidMM(p.headX, p.headY) &&
+                !this._isGasterSolid(p, world) &&
+                isDishClearForPose(ant.x, ly, ant.angle, bestHa, bestGa)
+              ) {
                 ant.headAngle = bestHa;
                 ant.gasterAngle = bestGa;
                 clearedByLift = true;
@@ -9954,7 +10557,11 @@ export class Colony {
             if (world.isSolidMM(ant.x, ly)) continue;
             ant.y = ly;
             const p = this.getAntSegmentPoints(ant);
-            if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
+            if (
+              !world.isSolidMM(p.headX, p.headY) &&
+              !this._isGasterSolid(p, world) &&
+              isDishClearForPose(ant.x, ly, ant.angle, ant.headAngle, ant.gasterAngle)
+            ) {
               clearedByLift = true;
               break;
             }
@@ -10025,29 +10632,103 @@ export class Colony {
         }
       }
 
-      // Same gentle waist flex + forward nudge if gaster touches wall behind.
+      // Same gentle waist flex + SDF-normal shift + forward nudge if gaster touches wall behind.
       // Workers flex their petiole before translating forward (matching head flex above) so climbing out
       // of a shallow starter pit never teleports them vertically upward.
       pts = this.getAntSegmentPoints(ant);
       if (this._isGasterSolid(pts, world)) {
-        const gasterOffsets = [0.20, -0.20, 0.38, -0.38, 0.56, -0.56, 0.76, -0.76];
+        const gInfo = computeGasterSoilPushInfo(ant, world, ant.angle, ant.gasterAngle);
+        const nearDish =
+          world.waterDish &&
+          Math.abs(ant.x - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + 6.0 &&
+          ant.y <= Math.max(surfYHere, natSurfYHere) + 3.0;
+        const dishBox = nearDish ? getWaterDishBox(world) : null;
+        const curGaDiff = angleDiff(ant.angle, ant.gasterAngle);
+        const gPrefSign =
+          nearDish && Math.abs(curGaDiff) > 0.12
+            ? Math.sign(curGaDiff)
+            : gInfo && gInfo.avgNx * Math.sin(ant.angle) - gInfo.avgNy * Math.cos(ant.angle) >= 0
+            ? 1
+            : -1;
+        const gasterOffsets = [];
+        for (const m of [0.12, 0.24, 0.36, 0.48, 0.60, 0.74]) {
+          gasterOffsets.push(m * gPrefSign, -m * gPrefSign);
+        }
+        const nearSurfGuard =
+          moveDt > 0 && Boolean(ant._stepStart) && ant.y <= Math.max(surfYHere, natSurfYHere) + 2.0;
+        const isDishOk = (testGa) =>
+          !dishBox ||
+          !antOverlapsWaterDish(
+            { ...ant, gasterAngle: testGa, _frameSync: null },
+            dishBox,
+            0.0
+          );
         let clearedByGasterFlex = false;
         if (!isQueen) {
+          let soilOnlyGa = null;
           for (const off of gasterOffsets) {
             const testGa = wrapAngle(ant.angle + off);
             const p = this.getAntSegmentPoints(ant, ant.angle, ant.headAngle, testGa);
             if (!this._isGasterSolid(p, world)) {
-              ant.gasterAngle = testGa;
-              clearedByGasterFlex = true;
-              break;
+              if (isDishOk(testGa)) {
+                ant.gasterAngle = testGa;
+                clearedByGasterFlex = true;
+                break;
+              }
+              if (soilOnlyGa === null) soilOnlyGa = testGa;
             }
+          }
+          if (!clearedByGasterFlex && soilOnlyGa !== null && !nearDish) {
+            ant.gasterAngle = soilOnlyGa;
+            clearedByGasterFlex = true;
+          }
+        }
+        if (!clearedByGasterFlex && gInfo) {
+          const sdfDirs = [
+            [gInfo.avgNx, gInfo.avgNy],
+            [0, -1],
+            [gInfo.avgNx, 0],
+            [0, gInfo.avgNy],
+          ];
+          const sdfDists = isQueen ? [0.3, 0.6, 1.0, 1.5, 2.0] : [0.25, 0.5, 0.85, 1.25];
+          const prevX = ant.x;
+          const prevY = ant.y;
+          outerSdf: for (const d of sdfDists) {
+            for (const [dx, dy] of sdfDirs) {
+              const dLen = Math.hypot(dx, dy);
+              if (dLen < 1e-4) continue;
+              const sx = clamp(prevX + (dx / dLen) * d, 3, WORLD.WIDTH_MM - 3);
+              const sy = clamp(prevY + (dy / dLen) * d, 2, WORLD.HEIGHT_MM - 4);
+              if (nearSurfGuard && Math.abs(sy - ant._stepStart.y) > 1.05) continue;
+              if (world.isSolidMM(sx, sy) || !world.hasClearLine(prevX, prevY, sx, sy)) continue;
+              ant.x = sx;
+              ant.y = sy;
+              const p0 = this.getAntSegmentPoints(ant);
+              if (!world.isSolidMM(p0.headX, p0.headY) && !this._isGasterSolid(p0, world)) {
+                clearedByGasterFlex = true;
+                break outerSdf;
+              }
+              if (!world.isSolidMM(p0.headX, p0.headY)) {
+                for (const off of gasterOffsets) {
+                  const testGa = wrapAngle(ant.angle + off);
+                  const pf = this.getAntSegmentPoints(ant, ant.angle, ant.headAngle, testGa);
+                  if (!this._isGasterSolid(pf, world)) {
+                    ant.gasterAngle = testGa;
+                    clearedByGasterFlex = true;
+                    break outerSdf;
+                  }
+                }
+              }
+            }
+          }
+          if (!clearedByGasterFlex) {
+            ant.x = prevX;
+            ant.y = prevY;
           }
         }
         if (!clearedByGasterFlex) {
           let clearedByForward = false;
           const fwdDists = isQueen ? [0.5, 0.9, 1.4, 2.0, 2.8, 3.6] : [0.5, 0.9, 1.4, 2.0];
-          const nearSurfGuard =
-            moveDt > 0 && Boolean(ant._stepStart) && ant.y <= Math.max(surfYHere, natSurfYHere) + 2.0;
           for (const fwd of fwdDists) {
             const fx = clamp(ant.x + Math.cos(ant.angle) * fwd, 3, WORLD.WIDTH_MM - 3);
             const fy = clamp(ant.y + Math.sin(ant.angle) * fwd, 2, WORLD.HEIGHT_MM - 4);
@@ -10088,6 +10769,16 @@ export class Colony {
       // Only adjust thorax axis within +-0.48*PI (never reversing 180°!) if still clipped sideways
       pts = this.getAntSegmentPoints(ant);
       if (world.isSolidMM(pts.headX, pts.headY) || this._isGasterSolid(pts, world)) {
+        const tryGasterFlex = (ang, ha) => {
+          const p0 = this.getAntSegmentPoints(ant, ang, ha, ant.gasterAngle);
+          if (!this._isGasterSolid(p0, world)) return ant.gasterAngle;
+          for (const off of [0.16, -0.16, 0.34, -0.34, 0.54, -0.54, 0.72, -0.72]) {
+            const testGa = wrapAngle(ang + off);
+            const pf = this.getAntSegmentPoints(ant, ang, ha, testGa);
+            if (!this._isGasterSolid(pf, world)) return testGa;
+          }
+          return null;
+        };
         let clearedByOffset = false;
         if (isUnderground) {
           const prevX = ant.x;
@@ -10097,9 +10788,13 @@ export class Colony {
             if (world.isSolidMM(prevX, ly)) continue;
             ant.y = ly;
             const p = this.getAntSegmentPoints(ant);
-            if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
-              clearedByOffset = true;
-              break;
+            if (!world.isSolidMM(p.headX, p.headY)) {
+              const goodGa = tryGasterFlex(ant.angle, ant.headAngle);
+              if (goodGa !== null) {
+                ant.gasterAngle = goodGa;
+                clearedByOffset = true;
+                break;
+              }
             }
           }
           if (!clearedByOffset) {
@@ -10111,9 +10806,13 @@ export class Colony {
               if (isQueen && !world.hasClearLine(prevX, prevY, lx, prevY)) continue;
               ant.x = lx;
               const p = this.getAntSegmentPoints(ant);
-              if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
-                clearedByOffset = true;
-                break;
+              if (!world.isSolidMM(p.headX, p.headY)) {
+                const goodGa = tryGasterFlex(ant.angle, ant.headAngle);
+                if (goodGa !== null) {
+                  ant.gasterAngle = goodGa;
+                  clearedByOffset = true;
+                  break;
+                }
               }
             }
             if (!clearedByOffset && isQueen) {
@@ -10125,9 +10824,13 @@ export class Colony {
                   ant.x = lx;
                   ant.y = ly;
                   const p = this.getAntSegmentPoints(ant);
-                  if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
-                    clearedByOffset = true;
-                    break;
+                  if (!world.isSolidMM(p.headX, p.headY)) {
+                    const goodGa = tryGasterFlex(ant.angle, ant.headAngle);
+                    if (goodGa !== null) {
+                      ant.gasterAngle = goodGa;
+                      clearedByOffset = true;
+                      break;
+                    }
                   }
                 }
                 if (clearedByOffset) break;
@@ -10153,20 +10856,23 @@ export class Colony {
           for (const off of axisOffsets) {
             const testA = wrapAngle(ant.angle + off);
             const p = this.getAntSegmentPoints(ant, testA, testA, testA);
-            if (!world.isSolidMM(p.headX, p.headY) && !this._isGasterSolid(p, world)) {
-              // Smooth partial alignment or immediate clearance if needed
-              const blend = wrapAngle(ant.angle + angleDiff(ant.angle, testA) * 0.45);
-              const pb = this.getAntSegmentPoints(ant, blend, blend, blend);
-              if (!world.isSolidMM(pb.headX, pb.headY) && !this._isGasterSolid(pb, world)) {
-                ant.angle = blend;
-                ant.headAngle = blend;
-                ant.gasterAngle = blend;
-              } else {
-                ant.angle = testA;
-                ant.headAngle = testA;
-                ant.gasterAngle = testA;
+            if (!world.isSolidMM(p.headX, p.headY)) {
+              const goodGa = tryGasterFlex(testA, testA);
+              if (goodGa !== null) {
+                // Smooth partial alignment or immediate clearance if needed
+                const blend = wrapAngle(ant.angle + angleDiff(ant.angle, testA) * 0.45);
+                const pb = this.getAntSegmentPoints(ant, blend, blend, blend);
+                if (!world.isSolidMM(pb.headX, pb.headY) && !this._isGasterSolid(pb, world)) {
+                  ant.angle = blend;
+                  ant.headAngle = blend;
+                  ant.gasterAngle = blend;
+                } else {
+                  ant.angle = testA;
+                  ant.headAngle = testA;
+                  ant.gasterAngle = goodGa;
+                }
+                break;
               }
-              break;
             }
           }
         }
@@ -10228,6 +10934,10 @@ export class Colony {
       ant.headPitch = 0;
       ant.gasterPitch = 0;
       stampFrameSync(ant);
+      this._enforceGasterClearOfSoil3D(ant, world, {
+        allowShift: !isPostCollision,
+        maxShiftMM: isQueen ? 1.4 : 1.0,
+      });
       return;
     }
 
@@ -10379,13 +11089,24 @@ export class Colony {
         const curvGaster = (gS.nx - fr.nx) * fr.fx + (gS.ny - fr.ny) * fr.fy + (gS.nz - fr.nz) * fr.fz;
         const soilW = Math.max(0, 1 - absNz);
         ant.headPitch = clamp(baseHeadP * soilW + curvHead * 0.65, -0.58, 0.58);
-        ant.gasterPitch = clamp(baseGasterP * soilW + curvGaster * 0.65, -0.70, 0.70);
+        const candGasterP = clamp(baseGasterP * soilW + curvGaster * 0.65, -0.70, 0.70);
+        ant.gasterPitch = !isAntGasterSoilBlocked(ant, world, undefined, undefined, null, {
+          frame: fr,
+          gasterPitch: candGasterP,
+          gasterYaw: 0,
+        })
+          ? candGasterP
+          : baseGasterP;
       } else {
         ant.headPitch = baseHeadP;
         ant.gasterPitch = baseGasterP;
       }
     }
     stampFrameSync(ant);
+    this._enforceGasterClearOfSoil3D(ant, world, {
+      allowShift: !isPostCollision,
+      maxShiftMM: isQueen ? 1.6 : 1.2,
+    });
   }
 
   _updateSurfaceAttachment(ant, world, moveDt, solidObjects = null, allowRevert = true) {
@@ -10478,6 +11199,28 @@ export class Colony {
     };
 
     if (!hasSoil) {
+      if ((ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1 && (ant.turnSurfacePlane || 0) === 0) {
+        const turnKeepMargin = isQueen ? clearance + 2.4 : clearance + 1.25;
+        if (getWorldSDF(world).sampleSoil2D(ant.x, ant.y) <= turnKeepMargin) {
+          ant.surfacePlane = 0;
+          ant._needsGlassZLock = false;
+          if (isQueen) {
+            const floorY = world.findFloorYMM(ant.x, ant.y, 3.2);
+            if (floorY !== null && floorY - clearance > ant.y) {
+              const ty = Math.min(floorY - clearance, ant.y + 0.45);
+              if (
+                !world.isSolidMM(ant.x, ty) &&
+                world.hasClearLine(ant.x, ant.y, ant.x, ty) &&
+                hasAllSpheresClearOfSoil(ant, world, ant.x, ty, curZ) &&
+                !wouldAntOverlapAt(ant, ant.x, ty, curZ, solidObjects, this.ants, dishBox)
+              ) {
+                ant.y = ty;
+              }
+            }
+          }
+          return;
+        }
+      }
       if (ant.surfacePlane === 1 || ant.surfacePlane === -1) {
         ant.surfaceHoldTimer = Math.max(ant.surfaceHoldTimer || 0, 0.45);
         ant.targetZ = ant.surfacePlane === 1 ? -4.4 : 4.4;
@@ -10714,9 +11457,25 @@ export class Colony {
               if (world.isSolidMM(cx, cy) || !world.hasClearLine(ant.x, ant.y, cx, cy)) continue;
               if (!hasAllSpheresClearOfSoil({ ...ant, surfacePlane: nextPlane }, world, cx, cy, prefZ)) continue;
               if (isStartToTargetClear(cx, cy, prefZ, nextPlane)) {
+                if ((ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1) {
+                  const turnProbe = {
+                    ...ant,
+                    x: cx,
+                    y: cy,
+                    z: prefZ,
+                    surfacePlane: nextPlane,
+                    turnSurfacePlane: nextPlane,
+                    gasterPitch: undefined,
+                    gasterYaw: undefined,
+                  };
+                  if (isAntGasterSoilBlocked(turnProbe, world)) continue;
+                }
                 ant.x = cx;
                 ant.y = cy;
                 ant.surfacePlane = nextPlane;
+                if ((ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1) {
+                  ant.turnSurfacePlane = nextPlane;
+                }
                 ant.surfaceHoldTimer = Math.max(ant.surfaceHoldTimer || 0, 0.45);
                 ant.targetZ = prefZ;
                 ant.z = prefZ;
@@ -10793,6 +11552,45 @@ export class Colony {
             }
           }
         }
+      }
+      if ((ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1) {
+        const turnProbe = {
+          ...ant,
+          surfacePlane: nextPlane,
+          turnSurfacePlane: nextPlane,
+          gasterPitch: undefined,
+          gasterYaw: undefined,
+        };
+        if (isAntGasterSoilBlocked(turnProbe, world)) {
+          let shiftedClear = false;
+          const flipDir = -(ant.turnDir || 1);
+          const flipProbe = { ...turnProbe, turnDir: flipDir };
+          if (!isAntGasterSoilBlocked(flipProbe, world)) {
+            ant.turnDir = flipDir;
+            shiftedClear = true;
+          }
+          if (!shiftedClear) {
+            for (const up of [0.8, 1.6, 2.4, 3.2, 3.8]) {
+              const ty = clamp(ant.y - up, 2, WORLD.HEIGHT_MM - 4);
+              if (world.isSolidMM(ant.x, ty) || !world.hasClearLine(ant.x, ant.y, ant.x, ty)) continue;
+              const upProbe = { ...turnProbe, y: ty, z: nextPlane === 1 ? -4.4 : 4.4 };
+              if (
+                !isAntGasterSoilBlocked(upProbe, world) &&
+                !wouldAntOverlapAt(upProbe, ant.x, ty, upProbe.z, solidObjects, this.ants, dishBox)
+              ) {
+                ant.y = ty;
+                shiftedClear = true;
+                break;
+              }
+            }
+          }
+          if (!shiftedClear && getWorldSDF(world).sampleSoil2D(ant.x, ant.y) <= 3.5) {
+            ant.surfacePlane = 0;
+            ant._needsGlassZLock = false;
+            return;
+          }
+        }
+        ant.turnSurfacePlane = nextPlane;
       }
       ant.surfacePlane = nextPlane;
       ant.surfaceHoldTimer = Math.max(ant.surfaceHoldTimer || 0, 0.45);
@@ -11576,13 +12374,16 @@ export class Colony {
       if (!this._stepEntityGravity(world, 0.5)) break;
     }
     resolveFoodCollisions(this, world, { maxRollSteps: 24 });
-    if (queen && queen.state !== ANT_STATE.DEAD) {
-      const wasNearTarget = dist(queen.x, queen.y, queen.targetX, queen.targetY) < 2.0;
-      this._constrainBodyInOpenAir(queen, world, 0);
-      if (wasNearTarget) {
-        queen.targetX = queen.x;
-        queen.targetY = queen.y;
+    for (const ant of this.ants) {
+      if (ant.state === ANT_STATE.DEAD) continue;
+      const wasNearTarget = dist(ant.x, ant.y, ant.targetX, ant.targetY) < 2.0;
+      this._constrainBodyInOpenAir(ant, world, 0);
+      if (wasNearTarget && ant.caste === CASTE.QUEEN) {
+        ant.targetX = ant.x;
+        ant.targetY = ant.y;
       }
+    }
+    if (queen && queen.state !== ANT_STATE.DEAD) {
       const royal = world.chambers.find((c) => c.type === 'royal') || world.chambers[0] || null;
       if (royal && (queen.turnProgress ?? -1) < 0 && dist(queen.x, queen.y, royal.x, royal.y) <= royal.rx + 8) {
         const qFloorY = world.findFloorYMM(queen.x, queen.y, 16.0);
@@ -11625,6 +12426,12 @@ export class Colony {
     });
     for (const ant of this.ants) {
       if (ant.state === ANT_STATE.DEAD) continue;
+      this._enforceGasterClearOfSoil3D(ant, world, {
+        allowShift: true,
+        maxShiftMM: ant.caste === CASTE.QUEEN ? 1.8 : 1.2,
+        solidObjects: loadSolidObjects,
+        checkOverlaps: true,
+      });
       stampFrameSync(ant);
     }
   }

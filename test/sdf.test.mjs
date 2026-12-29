@@ -1566,3 +1566,423 @@ test('Multi-chamber crowded colony 200-tick sweep maintains 0 overlaps, 0 no-leg
     }
   }
 });
+
+function sampleRenderedGasterMeshPoints(engine, ant) {
+  const p = engine._packAnt(ant);
+  const isQueen = ant.caste === CASTE.QUEEN;
+  const s = isQueen ? 4.45 : 2.75;
+  const b = quatToThreeBasis(p.q);
+  const localToSim = (lx, ly, lz) => ({
+    x: ant.x + s * (lx * b.fx + ly * b.nx + lz * b.rx),
+    y: ant.y + s * (lx * b.fy + ly * b.ny + lz * b.ry),
+    z: (ant.z ?? 0) + s * (lx * b.fz + ly * b.nz + lz * b.rz),
+  });
+  const cropFull = Math.min(1, (ant.cropCarbs || 0) + (ant.cropProtein || 0));
+  const physo = 1.0 + cropFull * 0.26;
+  const gRx = (isQueen ? 0.54 : 0.39) * physo;
+  const gRy = (isQueen ? 0.36 : 0.25) * physo;
+  const gRz = (isQueen ? 0.39 : 0.27) * physo;
+  const gb = Number.isFinite(p.gb) ? p.gb : 0;
+  const gy = Number.isFinite(p.gy) ? p.gy : 0;
+  const rotYZ = (vx, vy, vz, ay, az) => {
+    const cz = Math.cos(az);
+    const sz = Math.sin(az);
+    const x1 = vx * cz - vy * sz;
+    const y1 = vx * sz + vy * cz;
+    const z1 = vz;
+    const cy = Math.cos(ay);
+    const sy = Math.sin(ay);
+    return [x1 * cy + z1 * sy, y1, -x1 * sy + z1 * cy];
+  };
+  const rings = [
+    { x: 0.56, y: 0.055, ry: 0.94, rz: 0.95, fb: 0.15, name: 'T1_f' },
+    { x: 0.26, y: 0.055, ry: 1.02, rz: 1.02, fb: 0.16, name: 'T1_m' },
+    { x: -0.06, y: 0.04, ry: 1.01, rz: 1.01, fb: 0.16, name: 'T1_r' },
+    { x: -0.42, y: -0.01, ry: 0.88, rz: 0.88, fb: 0.13, name: 'T2' },
+    { x: -0.66, y: -0.048, ry: 0.71, rz: 0.71, fb: 0, name: 'T3' },
+    { x: -0.84, y: -0.078, ry: 0.49, rz: 0.49, fb: 0, name: 'T4' },
+    { x: -1.04, y: -0.12, ry: 0.04, rz: 0.04, fb: 0, name: 'tip' },
+  ];
+  const pts = [];
+  for (const rg of rings) {
+    for (let k = 0; k < 8; k++) {
+      const th = (k / 8) * Math.PI * 2;
+      let sy = Math.sin(th);
+      if (rg.fb > 0 && sy < 0) sy *= 1 - rg.fb * Math.abs(sy);
+      let px = rg.x * gRx;
+      let py = (rg.y + sy * rg.ry) * gRy;
+      let pz = Math.cos(th) * rg.rz * gRz;
+      [px, py, pz] = rotYZ(px, py, pz, 0, isQueen ? -0.15 : -0.11);
+      px += isQueen ? -0.39 : -0.34;
+      py += isQueen ? 0.08 : 0.02;
+      [px, py, pz] = rotYZ(px, py, pz, gy * 0.55, -gb * 0.55);
+      px += -0.12;
+      [px, py, pz] = rotYZ(px, py, pz, gy * 0.45, -gb * 0.45);
+      px += -0.14;
+      py += 0.06 + (isQueen ? 0.1265 : 0);
+      pts.push({ ...localToSim(px, py, pz), ring: rg.name, thDeg: Math.round((th * 180) / Math.PI) });
+    }
+  }
+  return pts;
+}
+
+function addRockEllipsoid(world, cx, cy, rx, ry) {
+  for (let gy = world.mmToCellY(cy - ry - 1); gy <= world.mmToCellY(cy + ry + 1); gy++) {
+    for (let gx = world.mmToCellX(cx - rx - 1); gx <= world.mmToCellX(cx + rx + 1); gx++) {
+      const dx = (gx / WORLD.CELLS_PER_MM - cx) / rx;
+      const dy = (gy / WORLD.CELLS_PER_MM - cy) / ry;
+      if (dx * dx + dy * dy <= 1) {
+        world._setCell(gx, gy, SOIL.STONE, 100, false);
+      }
+    }
+  }
+}
+
+function assertNoGasterMeshPiercing(engine, ant, label) {
+  const world = engine.world;
+  const pts = sampleRenderedGasterMeshPoints(engine, ant);
+  for (const pt of pts) {
+    const soil = world.getSoilMM(pt.x, pt.y);
+    if (soil !== SOIL.AIR) {
+      assert.fail(
+        `${label} ant#${ant.id}(${ant.caste === CASTE.QUEEN ? 'Q' : 'W'}): rendered gaster ${pt.ring}@${pt.thDeg}deg at (${pt.x.toFixed(2)},${pt.y.toFixed(2)}) pierced soil=${soil} (ant=${ant.x.toFixed(2)},${ant.y.toFixed(2)},${(ant.z ?? 0).toFixed(2)} sf=${ant.surfacePlane} tp=${(ant.turnProgress ?? -1).toFixed(2)} ang=${ant.angle.toFixed(2)} ga=${(ant.gasterAngle ?? ant.angle).toFixed(2)} gb=${(ant.gasterPitch ?? 0).toFixed(2)} gy=${(ant.gasterYaw ?? 0).toFixed(2)})`
+      );
+    }
+  }
+}
+
+test('Rendered 3D gaster mesh stays clear of protruding rocks across soil, SDF fillet, and glass planes', () => {
+  const fixedDate = new Date('2025-06-15T12:00:00Z');
+  const engine = new SimulationEngine({ seed: 9101 });
+  engine.initNewColony(9101);
+  const { world, colony, rng } = engine;
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 52, 4.4, rng, false);
+  world._carveTunnelSegment(entX, entY + 28, entX + 44, entY + 28, 4.4, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 52, 15, 6.4, false);
+  addRockEllipsoid(world, entX + 14, entY + 32.0, 3.8, 2.8);
+  addRockEllipsoid(world, entX + 26, entY + 24.0, 3.8, 2.8);
+  addRockEllipsoid(world, entX + 4.5, entY + 15.0, 3.0, 3.0);
+  addRockEllipsoid(world, entX - 4.5, entY + 40.0, 3.0, 2.8);
+  addRockEllipsoid(world, entX + 9.0, entY + 55.5, 4.0, 2.8);
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'j1', x: entX, y: entY + 28, parentId: 'surface_entry' },
+    { id: 'e1', x: entX + 42, y: entY + 28, parentId: 'j1' },
+    { id: 'r1', x: royal.x, y: royal.y, parentId: 'j1' },
+  ];
+  colony.digTips = [];
+
+  const queen = colony.getQueen();
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER).slice(0, 5);
+  colony.ants = [queen, ...workers];
+
+  queen.x = entX - 6;
+  queen.y = world.getChamberFloorYMM(royal, queen.x) - 0.95;
+  queen.z = 2.0;
+  queen.angle = 0;
+  queen.headAngle = 0;
+  queen.gasterAngle = 0;
+  queen.facingLeft = false;
+  queen.surfacePlane = 0;
+  queen.cropCarbs = 0.6;
+  queen.cropProtein = 0.5;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 120;
+  delete queen._frameSync;
+  colony._setDestination(queen, entX + 8, world.getChamberFloorYMM(royal, entX + 8) - 0.95, world);
+
+  const setupW = (wk, x, y, z, sf, ang, tx, ty) => {
+    wk.x = x;
+    wk.y = y;
+    wk.z = z;
+    wk.surfacePlane = sf;
+    wk.angle = ang;
+    wk.headAngle = ang;
+    wk.gasterAngle = ang;
+    wk.facingLeft = Math.cos(ang) < 0;
+    wk.cropCarbs = 0.55;
+    wk.cropProtein = 0.45;
+    wk.state = ANT_STATE.PATROL;
+    wk.stateTimer = 120;
+    wk.greetCooldown = 999;
+    wk.turnProgress = -1;
+    delete wk._frameSync;
+    colony._setDestination(wk, tx, ty, world);
+  };
+  setupW(workers[0], entX + 5, entY + 31.0, 0.0, 0, 0, entX + 40, entY + 31.0);
+  setupW(workers[1], entX + 38, entY + 31.0, -3.7, 0, Math.PI, entX + 4, entY + 31.0);
+  setupW(workers[2], entX + 5, entY + 28.0, 4.4, -1, 0, entX + 40, entY + 28.0);
+  setupW(workers[3], entX + 2.0, entY + 24.0, 0.0, 0, -Math.PI * 0.5, entX, entY + 5);
+  setupW(workers[4], entX - 1.5, entY + 8.0, -4.4, 1, Math.PI * 0.5, entX, entY + 48);
+
+  colony.sanitizeLoadedState(world);
+  for (let tick = 0; tick < 260; tick++) {
+    engine.step(0.05, fixedDate);
+    const live = colony.ants.filter((a) => a.state !== ANT_STATE.DEAD);
+    for (let i = 0; i < live.length; i++) {
+      const a = live[i];
+      if (a.y > world.getSurfaceYMM(a.x) + 1.5) {
+        assertNoGasterMeshPiercing(engine, a, `rock-traverse t=${tick}`);
+      }
+      for (let j = i + 1; j < live.length; j++) {
+        assert.equal(antsOverlap(a, live[j], 0), false, `t=${tick}: overlap ${a.id} vs ${live[j].id}`);
+      }
+    }
+  }
+});
+
+test('Rendered 3D gaster mesh stays clear during 180-degree soil and glass U-turns next to rocks', () => {
+  const fixedDate = new Date('2025-06-15T12:00:00Z');
+  const engine = new SimulationEngine({ seed: 9102 });
+  engine.initNewColony(9102);
+  const { world, colony, rng } = engine;
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 52, 4.4, rng, false);
+  world._carveTunnelSegment(entX, entY + 28, entX + 44, entY + 28, 4.4, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 52, 15, 6.4, false);
+  // Clear any random natural stone inside the royal chamber cavity before adding our explicit test rock
+  for (let gy = world.mmToCellY(royal.y - royal.ry); gy <= world.mmToCellY(royal.y + royal.ry); gy++) {
+    for (let gx = world.mmToCellX(royal.x - royal.rx); gx <= world.mmToCellX(royal.x + royal.rx); gx++) {
+      const dx = (gx / WORLD.CELLS_PER_MM - royal.x) / royal.rx;
+      const dy = (gy / WORLD.CELLS_PER_MM - royal.y) / royal.ry;
+      if (dx * dx + dy * dy <= 0.92 && world.soilType[gy * WORLD.GRID_W + gx] === SOIL.STONE) {
+        world._setCell(gx, gy, SOIL.AIR, 0, false);
+      }
+    }
+  }
+  addRockEllipsoid(world, entX + 12, entY + 32.0, 2.0, 3.0);
+  addRockEllipsoid(world, entX + 22, entY + 24.0, 2.2, 2.8);
+  addRockEllipsoid(world, entX + 32, entY + 31.8, 3.5, 2.8);
+  addRockEllipsoid(world, entX + 8.5, entY + 55.2, 3.5, 2.6);
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'j1', x: entX, y: entY + 28, parentId: 'surface_entry' },
+    { id: 'r1', x: royal.x, y: royal.y, parentId: 'j1' },
+  ];
+  colony.digTips = [];
+
+  const queen = colony.getQueen();
+  const [wSoil, wGlass] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  colony.ants = [queen, wSoil, wGlass];
+
+  queen.x = entX + 2.5;
+  queen.y = world.getChamberFloorYMM(royal, queen.x) - 0.95;
+  queen.z = 1.5;
+  queen.angle = 0;
+  queen.headAngle = 0;
+  queen.gasterAngle = 0;
+  queen.facingLeft = false;
+  queen.surfacePlane = 0;
+  queen.cropCarbs = 0.6;
+  queen.cropProtein = 0.5;
+  queen.state = ANT_STATE.REST;
+  queen.stateTimer = 120;
+  queen.turnProgress = -1;
+  delete queen._frameSync;
+  colony._setDestination(queen, entX - 10, world.getChamberFloorYMM(royal, entX - 10) - 0.95, world);
+
+  wSoil.x = entX + 16.5;
+  wSoil.y = entY + 29.0;
+  wSoil.z = 0.5;
+  wSoil.angle = 0;
+  wSoil.headAngle = 0;
+  wSoil.gasterAngle = 0;
+  wSoil.facingLeft = false;
+  wSoil.surfacePlane = 0;
+  wSoil.cropCarbs = 0.6;
+  wSoil.cropProtein = 0.5;
+  wSoil.state = ANT_STATE.PATROL;
+  wSoil.stateTimer = 120;
+  wSoil.greetCooldown = 999;
+  wSoil.turnProgress = -1;
+  delete wSoil._frameSync;
+  colony._setDestination(wSoil, entX + 4, entY + 29.0, world);
+
+  wGlass.x = entX + 20.0;
+  wGlass.y = entY + 28.0;
+  wGlass.z = 4.4;
+  wGlass.angle = 0;
+  wGlass.headAngle = 0;
+  wGlass.gasterAngle = 0;
+  wGlass.facingLeft = false;
+  wGlass.surfacePlane = -1;
+  wGlass.surfaceHoldTimer = 1.5;
+  wGlass.cropCarbs = 0.6;
+  wGlass.cropProtein = 0.5;
+  wGlass.state = ANT_STATE.PATROL;
+  wGlass.stateTimer = 120;
+  wGlass.greetCooldown = 999;
+  wGlass.turnProgress = -1;
+  delete wGlass._frameSync;
+  colony._setDestination(wGlass, entX + 4, entY + 28.0, world);
+
+  colony.sanitizeLoadedState(world);
+  let sawTurn = false;
+  for (let tick = 0; tick < 160; tick++) {
+    engine.step(0.05, fixedDate);
+    for (const a of colony.ants) {
+      if ((a.turnProgress ?? -1) >= 0) sawTurn = true;
+      if (a.y > world.getSurfaceYMM(a.x) + 1.5) {
+        assertNoGasterMeshPiercing(engine, a, `rock-uturn t=${tick}`);
+      }
+    }
+  }
+  assert.ok(sawTurn, 'expected at least one 180-degree pivot turn next to protruding rocks');
+});
+
+test('Worker climbing over 90-degree entrance-lip discontinuity keeps gaster mesh clear of soil', () => {
+  const fixedDate = new Date('2025-06-15T12:00:00Z');
+  const engine = new SimulationEngine({ seed: 9103 });
+  engine.initNewColony(9103);
+  const { world, colony, rng } = engine;
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.4, rng, false);
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'mid', x: entX, y: entY + 18, parentId: 'surface_entry' },
+  ];
+  colony.digTips = [];
+  const w = colony.ants.find((a) => a.caste === CASTE.WORKER);
+  colony.ants = [w];
+  w.x = entX + 2.4;
+  w.y = entY + 16.0;
+  w.z = -3.9;
+  w.surfacePlane = 0;
+  w.angle = -Math.PI * 0.5;
+  w.headAngle = -Math.PI * 0.5;
+  w.gasterAngle = -Math.PI * 0.5;
+  w.facingLeft = false;
+  w.cropCarbs = 0.6;
+  w.cropProtein = 0.5;
+  w.state = ANT_STATE.CARRY_SPOIL;
+  w.carrying = CARRY.SOIL;
+  w.stateTimer = 120;
+  w.turnProgress = -1;
+  delete w._frameSync;
+  colony._setDestination(w, entX + 20, world.getSurfaceYMM(entX + 20) - 0.8, world);
+
+  colony.sanitizeLoadedState(world);
+  let reachedSurface = false;
+  for (let tick = 0; tick < 240; tick++) {
+    engine.step(0.05, fixedDate);
+    assertNoGasterMeshPiercing(engine, w, `entrance-lip t=${tick}`);
+    if (w.x > entX + 8 && w.y <= world.getSurfaceYMM(w.x) + 1.0) {
+      reachedSurface = true;
+    }
+  }
+  assert.ok(reachedSurface, `expected worker to crest entrance lip onto surface, ended at (${w.x.toFixed(1)},${w.y.toFixed(1)})`);
+});
+
+test('Crowded rock-intruded tunnel preserves 0 gaster piercings, 0 overlaps, 0 frozen legs, and sanitizeLoadedState recovery', () => {
+  const fixedDate = new Date('2025-06-15T12:00:00Z');
+  const engine = new SimulationEngine({ seed: 9104 });
+  engine.initNewColony(9104);
+  const { world, colony, rng } = engine;
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 42, 4.4, rng, false);
+  world._carveTunnelSegment(entX - 18, entY + 30, entX + 28, entY + 30, 4.4, rng, false);
+  addRockEllipsoid(world, entX + 10, entY + 33.8, 3.2, 2.5);
+  addRockEllipsoid(world, entX - 8, entY + 26.2, 3.0, 2.4);
+  addRockEllipsoid(world, entX + 4.4, entY + 18.0, 2.6, 2.6);
+  world.recomputeSurfaceProfile();
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'j1', x: entX, y: entY + 30, parentId: 'surface_entry' },
+    { id: 'l1', x: entX - 16, y: entY + 30, parentId: 'j1' },
+    { id: 'r1', x: entX + 24, y: entY + 30, parentId: 'j1' },
+  ];
+  colony.digTips = [];
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER).slice(0, 6);
+  colony.ants = workers;
+  workers.forEach((w, idx) => {
+    delete w._frameSync;
+    const goRight = idx % 2 === 0;
+    w.x = goRight ? entX - 14 + idx * 2.5 : entX + 20 - idx * 2.0;
+    w.y = entY + 29.5 + (idx % 3 - 1) * 0.6;
+    w.z = idx % 3 === 0 ? -3.8 : idx % 3 === 1 ? 0.0 : 3.8;
+    w.surfacePlane = 0;
+    w.angle = goRight ? 0 : Math.PI;
+    w.headAngle = w.angle;
+    w.gasterAngle = w.angle;
+    w.facingLeft = !goRight;
+    w.cropCarbs = 0.5;
+    w.cropProtein = 0.4;
+    w.state = ANT_STATE.PATROL;
+    w.stateTimer = 120;
+    w.greetCooldown = 999;
+    w.turnProgress = -1;
+    colony._setDestination(w, goRight ? entX + 24 : entX - 16, entY + 30, world);
+  });
+
+  // Deliberately aim worker 0's gaster into the rock to verify sanitizeLoadedState recovers it
+  workers[0].x = entX + 7.5;
+  workers[0].y = entY + 32.0;
+  workers[0].z = 0;
+  workers[0].angle = 0;
+  workers[0].gasterAngle = -0.6;
+
+  colony.sanitizeLoadedState(world);
+  for (const w of workers) {
+    assertNoGasterMeshPiercing(engine, w, 'post-sanitize');
+  }
+
+  let prev = new Map(workers.map((w) => [w.id, engine._packAnt(w)]));
+  const glassLatStreak = new Map();
+  for (let tick = 0; tick < 180; tick++) {
+    engine.step(0.05, fixedDate);
+    for (let i = 0; i < workers.length; i++) {
+      const a = workers[i];
+      if (a.state === ANT_STATE.DEAD) continue;
+      if (a.y > world.getSurfaceYMM(a.x) + 1.5) {
+        assertNoGasterMeshPiercing(engine, a, `crowded t=${tick}`);
+      }
+      for (let j = i + 1; j < workers.length; j++) {
+        assert.equal(antsOverlap(a, workers[j], 0), false, `t=${tick}: overlap ${a.id} vs ${workers[j].id}`);
+      }
+      const p = engine._packAnt(a);
+      const pr = prev.get(a.id);
+      if (pr) {
+        const dx = p.x - pr.x;
+        const dy = p.y - pr.y;
+        const dz = (p.z ?? 0) - (pr.z ?? 0);
+        const d3 = Math.hypot(dx, dy, dz);
+        const dlp = Math.abs(p.lp - pr.lp);
+        const b = quatToThreeBasis(p.q);
+        const lat = dx * b.rx + dy * b.ry + dz * b.rz;
+        if (d3 > 0.04 && (p.tp ?? -1) < 0) {
+          assert.ok(
+            p.sp > 0.16 && dlp >= 0.005,
+            `t=${tick} ant #${a.id}: moved d3=${d3.toFixed(3)} without leg motion (sp=${p.sp}, dlp=${dlp.toFixed(4)})`
+          );
+        }
+        const isGlassLat =
+          (p.tp ?? -1) < 0 &&
+          Math.abs(b.nz) > 0.85 &&
+          Math.abs(dz) < 0.25 &&
+          d3 > 0.08 &&
+          Math.abs(lat) > 0.85 * d3;
+        const prevSt = glassLatStreak.get(a.id) || { streak: 0, cum: 0, sign: 0 };
+        const st = isGlassLat
+          ? Math.sign(lat) === prevSt.sign
+            ? { streak: prevSt.streak + 1, cum: prevSt.cum + Math.abs(lat), sign: prevSt.sign }
+            : { streak: 1, cum: Math.abs(lat), sign: Math.sign(lat) }
+          : { streak: 0, cum: 0, sign: 0 };
+        glassLatStreak.set(a.id, st);
+        assert.ok(
+          st.streak < 4 && st.cum < 0.85,
+          `t=${tick} ant #${a.id}: sustained glass lateral glide streak=${st.streak} cum=${st.cum.toFixed(3)}`
+        );
+      }
+      prev.set(a.id, p);
+    }
+  }
+});

@@ -81,8 +81,7 @@ export function getSoilMicroTextures(maxAnisotropy = 4) {
       const w2 = samplePeriodicWorley(u, v, 96, 521);
       const speckle = hash2(x, y, 991) - 0.5;
 
-      const h = clamp01(w1.height * 0.62 + w2.height * 0.30 + speckle * 0.08);
-      height[row + x] = h;
+      height[row + x] = clamp01(w1.height * 0.62 + w2.height * 0.30 + speckle * 0.08);
 
       // Keep albedo centered tightly around 0.5 in LINEAR space (byte 128)
       const creviceDark = 0.72 + w1.edge * 0.28;
@@ -405,20 +404,24 @@ export class SoilDetritusLayer {
             cCount++;
           }
         } else if (bCount < this.maxCobbles && t === SOIL_STONE && gy > surfaceGy[gx] + 2) {
-          const adjAir =
-            soilType[idx - 1] === SOIL_AIR ||
-            soilType[idx + 1] === SOIL_AIR ||
-            soilType[idx - w] === SOIL_AIR ||
-            soilType[idx + w] === SOIL_AIR;
-          if (adjAir && hash2(gx, gy, 8821) > 0.64) {
+          const airL = soilType[idx - 1] === SOIL_AIR;
+          const airR = soilType[idx + 1] === SOIL_AIR;
+          const airU = soilType[idx - w] === SOIL_AIR;
+          const airD = soilType[idx + w] === SOIL_AIR;
+          if ((airL || airR || airU || airD) && hash2(gx, gy, 8821) > 0.64) {
             const r1 = hash2(gx, gy, 8831);
             const r2 = hash2(gx, gy, 8849);
-            const wx = (gx + 0.5) * 0.5 - HALF_W;
-            const wy = HALF_H - (gy + 0.5) * 0.5;
+            const airX = (airR ? 1 : 0) - (airL ? 1 : 0);
+            const airY = (airD ? 1 : 0) - (airU ? 1 : 0);
+            const nLen = Math.hypot(airX, airY) || 1;
+            const nx = airX / nLen;
+            const ny = airY / nLen;
+            const wx = (gx + 0.5) * 0.5 - HALF_W - nx * 0.36;
+            const wy = HALF_H - (gy + 0.5) * 0.5 + ny * 0.36;
             const wz = -4.2 + r1 * 7.8;
-            const sx = 0.72 + r1 * 0.85;
-            const sy = 0.52 + r2 * 0.58;
-            const sz = 0.65 + r1 * 0.65;
+            const sx = 0.44 + r1 * 0.28;
+            const sy = 0.40 + r2 * 0.26;
+            const sz = 0.46 + r1 * 0.28;
             dummy.position.set(wx, wy, wz);
             dummy.rotation.set(r1 * Math.PI, r2 * Math.PI, (r1 + r2) * Math.PI);
             dummy.scale.set(sx, sy, sz);

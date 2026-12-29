@@ -91,7 +91,7 @@ export function getAntGasterGeometry(ant) {
       waistDist: 0.14 * s,
       centerOff: 0.46 * s,
       dorsalMM: 0.22,
-      tipDist: (0.46 + 0.26 * physo) * s,
+      tipDist: (0.46 + 0.406 * physo) * s,
       rxMM: 0.39 * physo * s,
       ryMM: 0.25 * physo * s,
       rzMM: 0.27 * physo * s,
@@ -109,7 +109,7 @@ export function getAntGasterGeometry(ant) {
     waistDist: 0.14 * s,
     centerOff: 0.51 * s,
     dorsalMM: 1.15,
-    tipDist: (0.51 + 0.51 * physo) * s,
+    tipDist: (0.51 + 0.562 * physo) * s,
     rxMM: 0.54 * physo * s,
     ryMM: 0.36 * physo * s,
     rzMM: 0.39 * physo * s,
@@ -125,81 +125,331 @@ export function getAntBodyRadiusZ(ant) {
   return getAntGasterGeometry(ant).mainR;
 }
 
+const GASTER_PROBE_RINGS = Object.freeze([
+  { x: 0.56, y: 0.055, ry: 0.94, rz: 0.95, fb: 0.15, diag: true },
+  { x: 0.26, y: 0.055, ry: 1.02, rz: 1.02, fb: 0.16, diag: true },
+  { x: -0.06, y: 0.04, ry: 1.01, rz: 1.01, fb: 0.16, diag: true },
+  { x: -0.42, y: -0.01, ry: 0.88, rz: 0.88, fb: 0.13, diag: true },
+  { x: -0.66, y: -0.048, ry: 0.71, rz: 0.71, fb: 0, diag: true },
+  { x: -0.84, y: -0.078, ry: 0.49, rz: 0.49, fb: 0, diag: true },
+]);
+
+function rotYZMatrix(ay, az) {
+  const cy = Math.cos(ay);
+  const sy = Math.sin(ay);
+  const cz = Math.cos(az);
+  const sz = Math.sin(az);
+  return [
+    cy * cz, -cy * sz, sy,
+    sz, cz, 0,
+    -sy * cz, sy * sz, cy,
+  ];
+}
+
+function mulMat3(a, b) {
+  return [
+    a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
+    a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
+    a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+    a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
+    a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
+    a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+    a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
+    a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
+    a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+  ];
+}
+
+function computeDefaultTurnGasterYaw(ant, isQueen, s) {
+  const tp = clamp(ant.turnProgress, 0, 1);
+  const u = turnEase(tp);
+  const turnSign = ant.turnDir === 1 ? 1 : -1;
+  const fromFl =
+    typeof ant.turnFromFacingLeft === 'boolean'
+      ? ant.turnFromFacingLeft
+      : Boolean(ant.facingLeft);
+  const yawStart = fromFl ? turnSign * Math.PI : 0;
+  const yawEnd = fromFl ? 0 : turnSign * Math.PI;
+  const turnYawDir = Math.sign(yawEnd - yawStart);
+  const turnR = Math.max(
+    0.55,
+    ant.turnRadius ?? (isQueen ? 2.2 : 2.0) * clamp(ant.turnArcScale ?? 1.0, 0.35, 1.0)
+  );
+  const envGaster = Math.pow(Math.sin(clamp((u - 0.08) / 0.92, 0, 1) * Math.PI), 0.6);
+  const gasterLag = Math.min(0.68, Math.atan2((isQueen ? 0.64 : 0.60) * s, turnR)) * envGaster;
+  return -turnYawDir * gasterLag;
+}
+
 export function getAntGasterSoilProbes(
   ant,
-  testAngle = ant.angle,
-  testGasterAngle = ant.gasterAngle,
-  overridePos = null
+  testAngle = undefined,
+  testGasterAngle = undefined,
+  overridePos = null,
+  opts = null
 ) {
   const g = getAntGasterGeometry(ant);
+  const isQueen = g.isQueen;
+  const s = g.s;
+  const physo = g.physo;
   const bx = overridePos ? overridePos.x : ant.x;
   const by = overridePos ? overridePos.y : ant.y;
   const ang = wrapAngle(testAngle ?? ant.angle ?? 0);
-  const ga = wrapAngle(testGasterAngle ?? ang);
-  const proj =
-    ant.turnProgress >= 0 && ant.turnProgress <= 1
-      ? Math.max(0.22, Math.abs(Math.cos(ant.turnProgress * Math.PI)))
-      : 1;
-  const waistX = bx - Math.cos(ang) * (g.waistDist * proj);
-  const waistY = by - Math.sin(ang) * (g.waistDist * proj);
-  const cosG = Math.cos(ga);
-  const sinG = Math.sin(ga);
+  const ga = wrapAngle(testGasterAngle ?? ant.gasterAngle ?? ang);
+  const sf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
+  const flip = ant.facingLeft ? -1 : 1;
+  const isTurning = (ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1;
 
-  if (!g.isQueen) {
-    return [
-      {
-        x: waistX - cosG * (g.tipDist * proj),
-        y: waistY - sinG * (g.tipDist * proj),
-      },
-    ];
+  let fr;
+  let gPitch;
+  let gYaw;
+  if (opts?.frame) {
+    fr = opts.frame;
+    gPitch = clamp(opts.gasterPitch ?? ant.gasterPitch ?? 0, -0.78, 0.78);
+    gYaw = clamp(opts.gasterYaw ?? ant.gasterYaw ?? 0, -0.70, 0.70);
+  } else if (
+    opts?.useLiveFrame ||
+    (testAngle === undefined && testGasterAngle === undefined && hasValidSyncedFrame(ant))
+  ) {
+    fr = hasValidSyncedFrame(ant)
+      ? orthonormalizeFrame(ant.nx, ant.ny, ant.nz, ant.fx, ant.fy, ant.fz)
+      : legacyPoseToFrame(ant);
+    if (isTurning) {
+      const defYaw = computeDefaultTurnGasterYaw(ant, isQueen, s);
+      gPitch = clamp(opts?.gasterPitch ?? ant.gasterPitch ?? 0, -0.78, 0.78);
+      gYaw = clamp(opts?.gasterYaw ?? ant.gasterYaw ?? defYaw, -0.70, 0.70);
+    } else {
+      const defPitch = sf !== 0 ? 0 : clamp(angleDiff(ang, ga) * flip, -0.78, 0.78);
+      const defYaw = sf !== 0 ? clamp(-sf * angleDiff(ang, ga), -0.70, 0.70) : 0;
+      gPitch = clamp(opts?.gasterPitch ?? ant.gasterPitch ?? defPitch, -0.78, 0.78);
+      gYaw = clamp(opts?.gasterYaw ?? ant.gasterYaw ?? defYaw, -0.70, 0.70);
+    }
+  } else if (isTurning) {
+    fr = legacyPoseToFrame(ant);
+    const defYaw = computeDefaultTurnGasterYaw(ant, isQueen, s);
+    gPitch = clamp(opts?.gasterPitch ?? ant.gasterPitch ?? 0, -0.78, 0.78);
+    gYaw = clamp(opts?.gasterYaw ?? ant.gasterYaw ?? defYaw, -0.70, 0.70);
+  } else if (sf !== 0) {
+    fr = orthonormalizeFrame(0, 0, sf, Math.cos(ang), Math.sin(ang), 0);
+    gPitch = 0;
+    gYaw = clamp(-sf * angleDiff(ang, ga), -0.70, 0.70);
+  } else if (
+    hasValidSyncedFrame(ant) &&
+    Math.abs(ant.nz || 0) > 0.08 &&
+    Math.abs(angleDiff(ang, ant.angle || 0)) < 1e-4
+  ) {
+    fr = orthonormalizeFrame(ant.nx, ant.ny, ant.nz, ant.fx, ant.fy, ant.fz);
+    gPitch = clamp(angleDiff(ang, ga) * flip, -0.78, 0.78);
+    gYaw = Number.isFinite(ant.gasterYaw) ? clamp(ant.gasterYaw, -0.70, 0.70) : 0;
+  } else {
+    fr = orthonormalizeFrame(Math.sin(ang) * flip, -Math.cos(ang) * flip, 0, Math.cos(ang), Math.sin(ang), 0);
+    gPitch = clamp(angleDiff(ang, ga) * flip, -0.78, 0.78);
+    gYaw = 0;
   }
 
-  const rx = g.rxMM * proj;
-  const ry = g.ryMM * proj;
-  if ((ant.surfacePlane || 0) !== 0) {
-    const gcX = waistX - cosG * (g.centerOff * proj);
-    const gcY = waistY - sinG * (g.centerOff * proj);
-    const perpX = -sinG;
-    const perpY = cosG;
-    const flankR = g.mainR * 0.85 * proj;
-    return [
-      { x: gcX - cosG * (rx * 0.96), y: gcY - sinG * (rx * 0.96) },
-      { x: gcX + perpX * flankR, y: gcY + perpY * flankR },
-      { x: gcX - perpX * flankR, y: gcY - perpY * flankR },
-      { x: gcX - cosG * (rx * 0.62) + perpX * (flankR * 0.72), y: gcY - sinG * (rx * 0.62) + perpY * (flankR * 0.72) },
-      { x: gcX - cosG * (rx * 0.62) - perpX * (flankR * 0.72), y: gcY - sinG * (rx * 0.62) - perpY * (flankR * 0.72) },
-    ];
-  }
+  // Exact Three.js gaster hierarchy from public/js/ant-3d.js
+  const thoraxY = isQueen ? 0.1265 : 0;
+  const hX = isQueen ? -0.39 : -0.34;
+  const hY = isQueen ? 0.08 : 0.02;
+  const hRotZ = isQueen ? -0.15 : -0.11;
+  const gRx = (isQueen ? 0.54 : 0.39) * physo;
+  const gRy = (isQueen ? 0.36 : 0.25) * physo;
+  const gRz = (isQueen ? 0.39 : 0.27) * physo;
 
-  const upSign = ant.facingLeft ? -1 : 1;
-  const upX = sinG * upSign;
-  const upY = -cosG * upSign;
-  const dOff = g.dorsalMM * proj;
-  const gcX = waistX - cosG * (g.centerOff * proj) + upX * dOff;
-  const gcY = waistY - sinG * (g.centerOff * proj) + upY * dOff;
-  return [
-    { x: gcX - cosG * (rx * 0.96), y: gcY - sinG * (rx * 0.96) },
-    { x: gcX - cosG * (rx * 0.80) - upX * (ry * 0.58), y: gcY - sinG * (rx * 0.80) - upY * (ry * 0.58) },
-    { x: gcX - cosG * (rx * 0.66) - upX * (ry * 0.72), y: gcY - sinG * (rx * 0.66) - upY * (ry * 0.72) },
-    { x: gcX - cosG * (rx * 0.65) + upX * (ry * 0.62), y: gcY - sinG * (rx * 0.65) + upY * (ry * 0.62) },
-    { x: gcX + upX * (ry * 0.85), y: gcY + upY * (ry * 0.85) },
-    { x: gcX - cosG * (rx * 0.34) - upX * (ry * 0.92), y: gcY - sinG * (rx * 0.34) - upY * (ry * 0.92) },
+  const rH = rotYZMatrix(0, hRotZ);
+  const rP = rotYZMatrix(gYaw * 0.55, -gPitch * 0.55);
+  const rW = rotYZMatrix(gYaw * 0.45, -gPitch * 0.45);
+  const m = mulMat3(mulMat3(rW, rP), rH);
+
+  // Origin O = R_w * (R_p * (hX, hY, 0) + (-0.12, 0, 0)) + (-0.14, 0.06 + thoraxY, 0)
+  const rpHx = rP[0] * hX + rP[1] * hY - 0.12;
+  const rpHy = rP[3] * hX + rP[4] * hY;
+  const rpHz = rP[6] * hX + rP[7] * hY;
+  const oX = rW[0] * rpHx + rW[1] * rpHy + rW[2] * rpHz - 0.14;
+  const oY = rW[3] * rpHx + rW[4] * rpHy + rW[5] * rpHz + 0.06 + thoraxY;
+  const oZ = rW[6] * rpHx + rW[7] * rpHy + rW[8] * rpHz;
+
+  const fx = fr.fx;
+  const fy = fr.fy;
+  const nx = fr.nx;
+  const ny = fr.ny;
+  const rx = fr.rx;
+  const ry = fr.ry;
+
+  const emit = (vx, vy, vz) => {
+    const lx = m[0] * vx + m[1] * vy + m[2] * vz + oX;
+    const ly = m[3] * vx + m[4] * vy + m[5] * vz + oY;
+    const lz = m[6] * vx + m[7] * vy + m[8] * vz + oZ;
+    return {
+      x: bx + s * (lx * fx + ly * nx + lz * rx),
+      y: by + s * (lx * fy + ly * ny + lz * ry),
+    };
+  };
+
+  const pad = 0.05 / s;
+  const nXY = Math.hypot(nx, ny);
+  const rXY = Math.hypot(rx, ry);
+  const hasZProj = rXY > 0.05 || Math.abs(gYaw) > 1e-4;
+  const diagC = 0.70710678;
+  const tipX = -1.04 * gRx;
+  const tipY = -0.12 * gRy;
+  const tipRy = 0.04 * gRy;
+  const tipRz = 0.04 * gRz;
+  const probes = [
+    // Index 0 MUST remain the posterior gaster tip for callers (e.g. egg placement)
+    emit(tipX - pad, tipY, 0),
+    emit(0, 0.04 * gRy, 0),
   ];
+  if (pad > 0) {
+    probes.push(emit(tipX, tipY, 0));
+  }
+  probes.push(emit(tipX, tipY + tipRy, 0));
+  probes.push(emit(tipX, tipY - tipRy, 0));
+  if (hasZProj) {
+    probes.push(emit(tipX, tipY, tipRz));
+    probes.push(emit(tipX, tipY, -tipRz));
+    probes.push(emit(tipX, tipY + tipRy * diagC, tipRz * diagC));
+    probes.push(emit(tipX, tipY + tipRy * diagC, -tipRz * diagC));
+    probes.push(emit(tipX, tipY - tipRy * diagC, tipRz * diagC));
+    probes.push(emit(tipX, tipY - tipRy * diagC, -tipRz * diagC));
+  }
+  if (pad > 0) {
+    if (nXY > 0.05) {
+      probes.push(emit(tipX, tipY + tipRy + pad, 0));
+      probes.push(emit(tipX, tipY - tipRy - pad, 0));
+    }
+    if (rXY > 0.05) {
+      probes.push(emit(tipX, tipY, tipRz + pad));
+      probes.push(emit(tipX, tipY, -(tipRz + pad)));
+    }
+  }
+
+  for (let i = 0; i < GASTER_PROBE_RINGS.length; i++) {
+    const rg = GASTER_PROBE_RINGS[i];
+    const px = rg.x * gRx;
+    const pyMid = rg.y * gRy;
+    const pyTop0 = (rg.y + rg.ry) * gRy;
+    const pyBot0 = (rg.y - rg.ry * (1 - rg.fb)) * gRy;
+    const pzMax0 = rg.rz * gRz;
+    const pyD0 = rg.y * gRy + rg.ry * diagC * gRy;
+    const pyDB0 = rg.y * gRy - rg.ry * diagC * (1 - rg.fb * diagC) * gRy;
+    const pzD0 = rg.rz * diagC * gRz;
+
+    if (hasZProj) {
+      // Emit all 8 exact unpadded rendered mesh vertices matching public/js/ant-3d.js
+      probes.push(emit(px, pyMid, pzMax0));
+      probes.push(emit(px, pyD0, pzD0));
+      probes.push(emit(px, pyTop0, 0));
+      probes.push(emit(px, pyD0, -pzD0));
+      probes.push(emit(px, pyMid, -pzMax0));
+      probes.push(emit(px, pyDB0, -pzD0));
+      probes.push(emit(px, pyBot0, 0));
+      probes.push(emit(px, pyDB0, pzD0));
+    } else {
+      probes.push(emit(px, pyTop0, 0));
+      probes.push(emit(px, pyD0, 0));
+      probes.push(emit(px, pyMid, 0));
+      probes.push(emit(px, pyDB0, 0));
+      probes.push(emit(px, pyBot0, 0));
+    }
+
+    // Outer padded envelope points to absorb packed quantization
+    if (pad > 0) {
+      if (nXY > 0.05) {
+        probes.push(emit(px, pyTop0 + pad, 0));
+        probes.push(emit(px, pyBot0 - pad, 0));
+      }
+      if (rXY > 0.05) {
+        probes.push(emit(px, pyMid, pzMax0 + pad));
+        probes.push(emit(px, pyMid, -(pzMax0 + pad)));
+      }
+      if (rg.diag && nXY > 0.15 && rXY > 0.15) {
+        const pyD = pyD0 + pad * diagC;
+        const pyDB = pyDB0 - pad * diagC;
+        const pzD = pzD0 + pad * diagC;
+        probes.push(emit(px, pyD, pzD));
+        probes.push(emit(px, pyD, -pzD));
+        probes.push(emit(px, pyDB, pzD));
+        probes.push(emit(px, pyDB, -pzD));
+      } else if (rg.diag && rXY > 0.05 && nXY <= 0.15) {
+        const pzD = pzD0 + pad * diagC;
+        probes.push(emit(px, pyD0, pzD));
+        probes.push(emit(px, pyD0, -pzD));
+        probes.push(emit(px, pyDB0, pzD));
+        probes.push(emit(px, pyDB0, -pzD));
+      }
+    }
+  }
+  return probes;
 }
 
 export function isAntGasterSoilBlocked(
   ant,
   world,
-  testAngle = ant.angle,
-  testGasterAngle = ant.gasterAngle,
-  overridePos = null
+  testAngle = undefined,
+  testGasterAngle = undefined,
+  overridePos = null,
+  opts = null
 ) {
   if (!world) return false;
-  const probes = getAntGasterSoilProbes(ant, testAngle, testGasterAngle, overridePos);
-  for (const p of probes) {
-    if (world.isSolidMM(p.x, p.y)) return true;
+  const probes = getAntGasterSoilProbes(ant, testAngle, testGasterAngle, overridePos, opts);
+  for (let i = 0; i < probes.length; i++) {
+    if (world.isSolidMM(probes[i].x, probes[i].y)) return true;
   }
   return false;
+}
+
+export function computeGasterSoilPushInfo(
+  ant,
+  world,
+  testAngle = undefined,
+  testGasterAngle = undefined,
+  overridePos = null,
+  opts = null
+) {
+  if (!world) return null;
+  const probes = getAntGasterSoilProbes(ant, testAngle, testGasterAngle, overridePos, opts);
+  const bx = overridePos ? overridePos.x : ant.x;
+  const by = overridePos ? overridePos.y : ant.y;
+  let hitCount = 0;
+  let sumNx = 0;
+  let sumNy = 0;
+  let maxDepth = 0;
+  let sdf = null;
+
+  for (let i = 0; i < probes.length; i++) {
+    const p = probes[i];
+    if (!world.isSolidMM(p.x, p.y)) continue;
+    hitCount++;
+    if (!sdf) sdf = getWorldSDF(world);
+    const sd = sdf.sample(p.x, p.y, 0, 0, { includeGlass: false, includeDish: false });
+    const depth = Math.max(0, -sd.soilDist);
+    if (depth > maxDepth) maxDepth = depth;
+    const gLen = Math.hypot(sd.nx, sd.ny);
+    if (gLen > 1e-4) {
+      sumNx += sd.nx / gLen;
+      sumNy += sd.ny / gLen;
+    } else {
+      const fx = bx - p.x;
+      const fy = by - p.y;
+      const fLen = Math.hypot(fx, fy);
+      if (fLen > 1e-4) {
+        sumNx += fx / fLen;
+        sumNy += fy / fLen;
+      }
+    }
+  }
+  if (hitCount === 0) return null;
+  const nLen = Math.hypot(sumNx, sumNy);
+  let avgNx;
+  let avgNy;
+  if (nLen > 1e-4) {
+    avgNx = sumNx / nLen;
+    avgNy = sumNy / nLen;
+  } else {
+    avgNx = 0;
+    avgNy = -1;
+  }
+  return { hitCount, avgNx, avgNy, maxDepth };
 }
 
 function isAntZLocked(ant, lockSurfacePlaneZ) {
@@ -394,6 +644,60 @@ export function syncAntFrameOnManifold(ant, world, solidObjects = null) {
     const soilW = Math.max(0, 1 - Math.abs(ant.nz));
     ant.headPitch = clamp(angleDiff(ang, ha) * flip, -0.58, 0.58) * soilW;
     ant.gasterPitch = clamp(angleDiff(ang, ga) * flip, -0.72, 0.72) * soilW;
+  }
+  if (world && isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { frame: fr, gasterPitch: ant.gasterPitch, gasterYaw: ant.gasterYaw })) {
+    const flip = ant.facingLeft ? -1 : 1;
+    if (curSf === 0) {
+      const unattPitch = clamp(angleDiff(ang, ga) * flip, -0.72, 0.72);
+      if (!isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { frame: fr, gasterPitch: unattPitch, gasterYaw: 0 })) {
+        ant.gasterPitch = unattPitch;
+      }
+    }
+    if (isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { frame: fr, gasterPitch: ant.gasterPitch, gasterYaw: ant.gasterYaw })) {
+      const info = computeGasterSoilPushInfo(ant, world, undefined, undefined, null, { frame: fr, gasterPitch: ant.gasterPitch, gasterYaw: ant.gasterYaw });
+      const prefPitchSign = info && (info.avgNx * fr.nx + info.avgNy * fr.ny) >= 0 ? 1 : -1;
+      const prefYawSign = info && (info.avgNx * fr.rx + info.avgNy * fr.ry) >= 0 ? 1 : -1;
+      const canPitch = Math.hypot(fr.nx, fr.ny) > 0.10;
+      const canYaw = Math.hypot(fr.rx, fr.ry) > 0.10;
+      const baseP = ant.gasterPitch;
+      const baseY = ant.gasterYaw;
+      let solved = false;
+      for (const mag of [0.08, 0.16, 0.25, 0.36, 0.48, 0.60, 0.72]) {
+        if (canPitch) {
+          for (const cp of [clamp(baseP + prefPitchSign * mag, -0.74, 0.74), clamp(baseP - prefPitchSign * mag, -0.74, 0.74), clamp(prefPitchSign * mag, -0.74, 0.74)]) {
+            if (!isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { frame: fr, gasterPitch: cp, gasterYaw: baseY })) {
+              ant.gasterPitch = cp;
+              solved = true;
+              break;
+            }
+          }
+          if (solved) break;
+        }
+        if (canYaw) {
+          for (const cy of [clamp(baseY + prefYawSign * mag, -0.70, 0.70), clamp(baseY - prefYawSign * mag, -0.70, 0.70), clamp(prefYawSign * mag, -0.70, 0.70)]) {
+            if (!isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { frame: fr, gasterPitch: baseP, gasterYaw: cy })) {
+              ant.gasterYaw = cy;
+              solved = true;
+              break;
+            }
+          }
+          if (solved) break;
+        }
+      }
+      if (!solved && canPitch && canYaw) {
+        outerFlex: for (const pm of [0.18, 0.38, 0.58, 0.72]) {
+          const cp = clamp(prefPitchSign * pm, -0.74, 0.74);
+          for (const ym of [0.18, 0.38, 0.58, 0.72]) {
+            const cy = clamp(prefYawSign * ym, -0.70, 0.70);
+            if (!isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { frame: fr, gasterPitch: cp, gasterYaw: cy })) {
+              ant.gasterPitch = cp;
+              ant.gasterYaw = cy;
+              break outerFlex;
+            }
+          }
+        }
+      }
+    }
   }
   stampFrameSync(ant);
 
@@ -2562,14 +2866,13 @@ function isAntOnSurface(ant, world) {
   return !inMouth && ant.y <= surfY + 2.2;
 }
 
-function hasSegmentPointsClearOfSoil(ant, world, x, y) {
+function hasSegmentPointsClearOfSoil(ant, world, x, y, z = ant.z ?? 0) {
   if (!world) return true;
   if (world.isSolidMM(x, y)) return false;
   const isQueen = ant.caste === CASTE.QUEEN;
   const s = isQueen ? 4.45 : 2.75;
   const angle = wrapAngle(ant.angle || 0);
   const ha = wrapAngle(ant.headAngle ?? angle);
-  const ga = wrapAngle(ant.gasterAngle ?? angle);
   const proj =
     ant.turnProgress >= 0 && ant.turnProgress <= 1
       ? Math.max(0.22, Math.abs(Math.cos(ant.turnProgress * Math.PI)))
@@ -2578,18 +2881,14 @@ function hasSegmentPointsClearOfSoil(ant, world, x, y) {
   const neckY = y + Math.sin(angle) * (0.34 * s * proj);
   const headX = neckX + Math.cos(ha) * (0.36 * s * proj);
   const headY = neckY + Math.sin(ha) * (0.36 * s * proj);
-  if (world.isSolidMM(headX, headY) || isAntGasterSoilBlocked(ant, world, angle, ga, { x, y })) {
-    return false;
-  }
-  const waistX = x - Math.cos(angle) * (0.14 * s * proj);
-  const waistY = y - Math.sin(angle) * (0.14 * s * proj);
-  const gasterX = waistX - Math.cos(ga) * ((isQueen ? 0.51 : 0.46) * s * proj);
-  const gasterY = waistY - Math.sin(ga) * ((isQueen ? 0.51 : 0.46) * s * proj);
-  return !world.isSolidMM(gasterX, gasterY);
+  if (world.isSolidMM(headX, headY)) return false;
+  return !isAntGasterSoilBlocked(ant, world, undefined, undefined, { x, y, z }, {
+    useLiveFrame: hasValidSyncedFrame(ant),
+  });
 }
 
 export function hasAllSpheresClearOfSoil(ant, world, x, y, z) {
-  if (!hasSegmentPointsClearOfSoil(ant, world, x, y)) return false;
+  if (!hasSegmentPointsClearOfSoil(ant, world, x, y, z)) return false;
   const spheres = getAntBodySpheres(ant, { x, y, z });
   for (const sp of spheres) {
     if (world.isSolidMM(sp.x, sp.y)) return false;
@@ -2618,6 +2917,7 @@ function moveAntXYIfClear(ant, world, dx, dy, keepSoilSupport = false) {
   const accept = () => {
     if (
       ant._needsGlassZLock &&
+      (ant.surfacePlane || 0) === 0 &&
       world.hasSoilFootSupport(ant.x, ant.y, ant.angle, ant.facingLeft, clearance, s)
     ) {
       ant._needsGlassZLock = false;
@@ -2639,6 +2939,31 @@ function moveAntXYIfClear(ant, world, dx, dy, keepSoilSupport = false) {
       ant.x = nx;
       ant.y = ny;
       return accept();
+    }
+    if (!hasAllSpheresClearOfSoil(ant, world, ant.x, ant.y, ant.z ?? 0)) {
+      const gClear = !isAntGasterSoilBlocked(
+        ant,
+        world,
+        undefined,
+        undefined,
+        { x: nx, y: ny },
+        { useLiveFrame: hasValidSyncedFrame(ant) }
+      );
+      if (gClear) {
+        let curHits = 0;
+        for (const sp of getAntBodySpheres(ant, { x: ant.x, y: ant.y, z: ant.z ?? 0 })) {
+          if (world.isSolidMM(sp.x, sp.y)) curHits++;
+        }
+        let nextHits = 0;
+        for (const sp of getAntBodySpheres(ant, { x: nx, y: ny, z: ant.z ?? 0 })) {
+          if (world.isSolidMM(sp.x, sp.y)) nextHits++;
+        }
+        if (nextHits <= curHits) {
+          ant.x = nx;
+          ant.y = ny;
+          return accept();
+        }
+      }
     }
   }
   if (Math.abs(dx) > 1e-4 && !world.isSolidMM(nx, ant.y) && hasAllSpheresClearOfSoil(ant, world, nx, ant.y, ant.z ?? 0) && supportOk(nx, ant.y)) {
@@ -2918,8 +3243,8 @@ function findClearZSlotForAnt(
     }
   }
 
+  const onSurfSelf = world ? isAntOnSurface(ant, world) : false;
   if (!locked && !allowTeleportRepair) {
-    const onSurfSelf = world ? isAntOnSurface(ant, world) : false;
     const { minZ, maxZ } = getAntZBounds(ant, lockSurfacePlaneZ, false);
     const rawMaxSpan = Math.max(maxZ - savedZ.z, savedZ.z - minZ);
     const maxSpan = !onSurfSelf && !isQueen ? Math.min(rawMaxSpan, 2.2) : rawMaxSpan;
@@ -2964,10 +3289,11 @@ function findClearZSlotForAnt(
       }
       for (const other of nearAnts) {
         const bp = baseAntPen.get(other.id) || 0;
+        const dzOther = savedZ.z - other.z;
         const crossesOtherZ =
           checkPath &&
-          Math.abs(savedZ.z - other.z) > 0.15 &&
-          (savedZ.z - other.z) * (z - other.z) <= 0;
+          ((Math.abs(dzOther) > 0.15 && dzOther * (z - other.z) <= 0) ||
+            (Math.abs(dzOther) > 0.005 && dzOther * (z - other.z) <= 0 && Math.abs(z - savedZ.z) > 0.45));
         for (let si = 0; si < testSpheres.length; si++) {
           const sp = testSpheres[si];
           const bsp = baseSpheres ? baseSpheres[si] : null;
@@ -2985,6 +3311,9 @@ function findClearZSlotForAnt(
               Math.abs(bsp.z - osp.z) > 0.08 &&
               (bsp.z - osp.z) * (sp.z - osp.z) <= 0;
             if ((crossesOtherZ || crossesSpZ) && xyOverlap) {
+              return 'blocked';
+            }
+            if (checkPath && !isQueen && !onSurfSelf && bp > 0.15 && xyOverlap && Math.abs(z - savedZ.z) > 1.15) {
               return 'blocked';
             }
             if (checkPath) {
@@ -3018,6 +3347,10 @@ function findClearZSlotForAnt(
       if (dx !== 0 && ant._stepStart) {
         const backFromStart = (nx - ant._stepStart.x) * (-fwd);
         if (backFromStart > 0.38) continue;
+        if (onSurfSelf && (ant.turnProgress ?? -1) < 0) {
+          const prevDx = ant._prevStepDx || 0;
+          if (Math.abs(prevDx) > 0.35 && (nx - ant._stepStart.x) * Math.sign(prevDx) < -0.42) continue;
+        }
       }
       let ny = savedY;
       if (dx !== 0 && world) {
@@ -3130,6 +3463,10 @@ function findClearZSlotForAnt(
     if (dx !== 0 && ant._stepStart) {
       const backFromStart = (nx - ant._stepStart.x) * (-fwd);
       if (backFromStart > 0.38) continue;
+      if (onSurfSelf && (ant.turnProgress ?? -1) < 0) {
+        const prevDx = ant._prevStepDx || 0;
+        if (Math.abs(prevDx) > 0.35 && (nx - ant._stepStart.x) * Math.sign(prevDx) < -0.42) continue;
+      }
     }
     let ny = savedY;
     if (dx !== 0 && world) {
@@ -3402,8 +3739,39 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
       ? (a._stepStart.z ?? a.z ?? 0)
       : (a.z ?? 0)
   );
+  const initialDeepOverlap = new Set();
+  if (!allowTeleportRepair && world) {
+    const initSpheres = ants.map((a) => getAntBodySpheres(a));
+    for (let i = 0; i < ants.length; i++) {
+      if (isAntOnSurface(ants[i], world)) continue;
+      for (let j = i + 1; j < ants.length; j++) {
+        if (Math.abs(ants[i].x - ants[j].x) > 12 || Math.abs(ants[i].y - ants[j].y) > 10) continue;
+        let maxP = 0;
+        for (const sa of initSpheres[i]) {
+          for (const sb of initSpheres[j]) {
+            const h = sphereSphereOverlap(sa, sb, 0);
+            if (h && h.pen > maxP) maxP = h.pen;
+          }
+        }
+        if (maxP > 0.70) {
+          initialDeepOverlap.add(i);
+          initialDeepOverlap.add(j);
+        }
+      }
+    }
+  }
   const safeShiftAntZ = (selfIdx, otherIdx, ant, wantDz, getSpheresFn) => {
-    if (allowTeleportRepair || Math.abs(wantDz) < 0.04 || (world && isAntOnSurface(ant, world))) {
+    if (allowTeleportRepair || (world && isAntOnSurface(ant, world))) {
+      return shiftAntZ(ant, wantDz, lockSurfacePlaneZ, false);
+    }
+    const curZ = ant.z ?? 0;
+    const startZ = startZByIdx[selfIdx];
+    const deepOverlap = initialDeepOverlap.has(selfIdx) || initialDeepOverlap.has(otherIdx);
+    if (!deepOverlap) {
+      wantDz = clamp(curZ + wantDz, startZ - 1.12, startZ + 1.12) - curZ;
+      if (Math.abs(wantDz) < 1e-4) return 0;
+    }
+    if (Math.abs(wantDz) < 0.04) {
       return shiftAntZ(ant, wantDz, lockSurfacePlaneZ, false);
     }
     const curSpheres = getSpheresFn(selfIdx);
@@ -3414,15 +3782,25 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         const o = ants[k];
         if (Math.abs(o.x - ant.x) > 12.5 || Math.abs(o.y - ant.y) > 10.5) continue;
         const oCur = getSpheresFn(k);
+        const startPairCenterDz = startZ - startZByIdx[k];
+        const crossesCenter =
+          !deepOverlap &&
+          Math.abs(startPairCenterDz) > 0.15 &&
+          startPairCenterDz * ((curZ + dz) - (o.z ?? 0)) <= 0;
         for (let si = 0; si < curSpheres.length; si++) {
           const sp = curSpheres[si];
           for (let oi = 0; oi < oCur.length; oi++) {
             const osp = oCur[oi];
-            if (Math.abs(osp.z - (o.z ?? 0)) <= 0.45) continue;
+            if (deepOverlap && Math.abs(osp.z - (o.z ?? 0)) <= 0.45) continue;
             const dx = sp.x - osp.x;
             const dy = sp.y - osp.y;
             const rSum = sp.r + osp.r + 0.02;
-            if (dx * dx + dy * dy >= rSum * rSum) continue;
+            const d2 = dx * dx + dy * dy;
+            if (crossesCenter) {
+              const rCenter = sp.r + osp.r + 0.35;
+              if (d2 < rCenter * rCenter) return true;
+            }
+            if (d2 >= rSum * rSum) continue;
             const curPairDz = sp.z - osp.z;
             const nextPairDz = curPairDz + dz;
             if (Math.abs(curPairDz) > 0.08 && curPairDz * nextPairDz <= 0) {
@@ -3855,7 +4233,8 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           samePaneLocked ||
           (iter >= 14 && (lockedA || lockedB)) ||
           (iter >= 20 && iter < 36) ||
-          (iter >= 44 && iter < 54);
+          (iter >= 44 && iter < 54) ||
+          (iter >= 60 && iter < 72);
 
         // Z-first resolution with 100% wall-clamped remainder transfer to partner
         const xy2 = deepest.dx * deepest.dx + deepest.dy * deepest.dy;
@@ -3938,14 +4317,12 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
               if (lockedA && !lockedB && wbZ === 0) wbZ = 1;
               else if (lockedB && !lockedA && waZ === 0) waZ = 1;
             }
-            if (iter >= 36) {
-              if (a.caste === CASTE.QUEEN && getAntWeight(a) === 0 && b.caste !== CASTE.QUEEN) {
-                waZ = 0;
-                wbZ = 1;
-              } else if (b.caste === CASTE.QUEEN && getAntWeight(b) === 0 && a.caste !== CASTE.QUEEN) {
-                waZ = 1;
-                wbZ = 0;
-              }
+            if (a.caste === CASTE.QUEEN && getAntWeight(a) === 0 && b.caste !== CASTE.QUEEN && (!lockedB || iter >= 36)) {
+              waZ = 0;
+              wbZ = 1;
+            } else if (b.caste === CASTE.QUEEN && getAntWeight(b) === 0 && a.caste !== CASTE.QUEEN && (!lockedA || iter >= 36)) {
+              waZ = 1;
+              wbZ = 0;
             }
             const zOmega = iter >= 54 ? 0.65 : iter >= 2 && iter < 36 && !lockedA && !lockedB ? 1.2 : 1.0;
             const zCap = allowTeleportRepair ? Infinity : iter >= 54 ? 0.10 : iter >= 36 ? 0.25 : iter >= 16 ? 0.80 : 0.55;
@@ -4027,9 +4404,25 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           allowTeleportRepair &&
           (bothSurface || (samePaneLocked && iter >= 14) || ((lockedA || lockedB) && iter >= 24));
         if (rem && iter >= 8 && (iter <= 14 || iter % 2 === 0) && (!skipZForXY || bothSurface || !lockedA || !lockedB || (samePaneLocked && iter >= 14))) {
-          const slotOrder = wa >= wb ? [a, b] : [b, a];
+          const slotOrder =
+            a.caste === CASTE.QUEEN && b.caste !== CASTE.QUEEN
+              ? [b, a]
+              : b.caste === CASTE.QUEEN && a.caste !== CASTE.QUEEN
+              ? [a, b]
+              : wa >= wb
+              ? [a, b]
+              : [b, a];
           for (const cand of slotOrder) {
             if (iter < 24 && cand.caste === CASTE.QUEEN && getAntWeight(cand) === 0) continue;
+            const otherCand = cand === a ? b : a;
+            if (
+              iter < 16 &&
+              cand.caste === CASTE.QUEEN &&
+              otherCand.caste !== CASTE.QUEEN &&
+              !isAntZLocked(otherCand, lockSurfacePlaneZ)
+            ) {
+              continue;
+            }
             const prevCx = cand.x;
             const prevCy = cand.y;
             if (findClearZSlotForAnt(cand, world, ants, solidObjects, dishBox, lockSurfacePlaneZ, allowSlotFlip, bothSurface, allowTeleportRepair)) {
@@ -4068,7 +4461,15 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         if (rem) {
           const hit = rem.hit;
           const xyScale = !bothSurface && iter >= 16 ? 1.25 : 1.0;
-          const pen = (hit.pen + 0.02) * xyScale;
+          let pen = (hit.pen + 0.02) * xyScale;
+          if (bothSurface && iter >= 20 && Math.abs(hit.dz) > 0.5 && hit.pen < 0.25) {
+            const minD = rem.sa.r + rem.sb.r + 0.02;
+            const yz2 = hit.dy * hit.dy + hit.dz * hit.dz;
+            if (yz2 < minD * minD) {
+              const xNeed = Math.sqrt(minD * minD - yz2) - Math.abs(hit.dx) + 0.02;
+              if (xNeed > pen) pen = Math.min(0.40, xNeed);
+            }
+          }
           let sepNx = hit.nx;
           let sepNy = bothSurface ? 0 : hit.ny;
           const centerDx = a.x - b.x;
@@ -4104,19 +4505,30 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             }
           }
 
+          const prevClampEnd = Math.min(72, Math.max(0, iterations - 4));
           let waX = wa;
           let wbX = wb;
-          if (bothSurface && iter < 42 && a.caste !== CASTE.QUEEN && b.caste !== CASTE.QUEEN) {
+          if (bothSurface) {
             const activeA = (a.turnProgress ?? -1) < 0;
             const activeB = (b.turnProgress ?? -1) < 0;
-            const oppA = activeA && Math.cos(a.angle || 0) * sepNx < -0.3;
-            const oppB = activeB && Math.cos(b.angle || 0) * (-sepNx) < -0.3;
-            if (oppA && !oppB && wb > 0) {
-              waX = 0.15;
-              wbX = 0.85;
-            } else if (oppB && !oppA && wa > 0) {
-              waX = 0.85;
-              wbX = 0.15;
+            const revA = activeA && Math.abs(a._prevStepDx || 0) > 0.35 && sepNx * (a._prevStepDx || 0) < 0;
+            const revB = activeB && Math.abs(b._prevStepDx || 0) > 0.35 && (-sepNx) * (b._prevStepDx || 0) < 0;
+            if (revA && !revB && iter < prevClampEnd && (b.caste !== CASTE.QUEEN || iter >= 24)) {
+              waX = 0;
+              wbX = 1;
+            } else if (revB && !revA && iter < prevClampEnd && (a.caste !== CASTE.QUEEN || iter >= 24)) {
+              waX = 1;
+              wbX = 0;
+            } else if (iter < 42 && a.caste !== CASTE.QUEEN && b.caste !== CASTE.QUEEN) {
+              const oppA = activeA && Math.cos(a.angle || 0) * sepNx < -0.3;
+              const oppB = activeB && Math.cos(b.angle || 0) * (-sepNx) < -0.3;
+              if (oppA && !oppB && wb > 0) {
+                waX = 0.15;
+                wbX = 0.85;
+              } else if (oppB && !oppA && wa > 0) {
+                waX = 0.85;
+                wbX = 0.15;
+              }
             }
           }
           let dxa = sepNx * pen * waX;
@@ -4129,7 +4541,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           const clampBack = (ant, dx) => {
             if (!ant._stepStart) return dx;
             const prevDx = ant._prevStepDx || 0;
-            if (Math.abs(prevDx) > 0.35 && dx * prevDx < 0 && (ant.caste !== CASTE.QUEEN || iter < 48)) {
+            if ((ant.turnProgress ?? -1) < 0 && Math.abs(prevDx) > 0.35 && dx * prevDx < 0 && iter < prevClampEnd) {
               const allowedX = ant._stepStart.x - Math.sign(prevDx) * 0.42;
               if (prevDx > 0) return Math.max(dx, Math.min(0, allowedX - ant.x));
               return Math.min(dx, Math.max(0, allowedX - ant.x));
@@ -4147,7 +4559,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             if (fwd > 0) return Math.max(dx, Math.min(0, allowedX - ant.x));
             return Math.min(dx, Math.max(0, allowedX - ant.x));
           };
-          if ((onSurfA || onSurfB) && iter < 54) {
+          if ((onSurfA || onSurfB) && iter < prevClampEnd) {
             const origDxa = dxa;
             const origDxb = dxb;
             if (onSurfA) dxa = clampBack(a, dxa);
@@ -4202,7 +4614,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           const remBx = dxb - (b.x - prevBx);
           const remBy = dyb - (b.y - prevBy);
           if (Math.hypot(remAx, remAy) > 1e-4 && (wb > 0 || iter >= 28)) {
-            const pushBx = onSurfB && iter < 42 ? clampBack(b, -remAx) : -remAx;
+            const pushBx = onSurfB && iter < prevClampEnd ? clampBack(b, -remAx) : -remAx;
             let pushBy = bothSurface ? 0 : (world && iter < 26 ? clampNearSurfY(b, -remAy) : -remAy);
             if (groundedQueenB && !bothSurface && pushBy < 0) pushBy = 0;
             if (Math.hypot(pushBx, pushBy) > 1e-4 && moveAntXYIfClear(b, world, pushBx, pushBy, keepSoilB)) {
@@ -4210,7 +4622,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
             }
           }
           if (Math.hypot(remBx, remBy) > 1e-4 && (wa > 0 || iter >= 28)) {
-            const pushAx = onSurfA && iter < 42 ? clampBack(a, -remBx) : -remBx;
+            const pushAx = onSurfA && iter < prevClampEnd ? clampBack(a, -remBx) : -remBx;
             let pushAy = bothSurface ? 0 : (world && iter < 26 ? clampNearSurfY(a, -remBy) : -remBy);
             if (groundedQueenA && !bothSurface && pushAy < 0) pushAy = 0;
             if (Math.hypot(pushAx, pushAy) > 1e-4 && moveAntXYIfClear(a, world, pushAx, pushAy, keepSoilA)) {
@@ -4219,13 +4631,50 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           }
           spheresByIdx[i] = null;
           spheresByIdx[j] = null;
+          if (!bothSurface && (samePaneLocked ? iter >= 16 : iter >= 36)) {
+            const remPinch = findDeepest();
+            if (remPinch) {
+              const baseStep = Math.min(0.45, Math.max(0.18, remPinch.hit.pen + 0.08));
+              const escOrder =
+                a.caste === CASTE.QUEEN && b.caste !== CASTE.QUEEN
+                  ? [[b, j, keepSoilB], [a, i, keepSoilA]]
+                  : [[a, i, keepSoilA], [b, j, keepSoilB]];
+              outerEsc: for (const step of [baseStep, Math.min(0.85, baseStep * 2.0)]) {
+                const escDirs = [
+                  [0, -step], [0, step], [-step, 0], [step, 0],
+                  [-step * 0.75, -step * 0.75], [step * 0.75, -step * 0.75],
+                  [-step * 0.75, step * 0.75], [step * 0.75, step * 0.75],
+                ];
+                for (const [cand, cIdx, keepSoilC] of escOrder) {
+                  const groundedQueenC = cand.caste === CASTE.QUEEN && !cand._needsGlassZLock;
+                  const savedCx = cand.x;
+                  const savedCy = cand.y;
+                  for (const [ex, ey] of escDirs) {
+                    if (groundedQueenC && ey < 0) continue;
+                    if (!moveAntXYIfClear(cand, world, ex, ey, keepSoilC)) continue;
+                    spheresByIdx[cIdx] = null;
+                    const after = findDeepest();
+                    if (!after || after.hit.pen < remPinch.hit.pen - 0.02) {
+                      movedXY.add(cand);
+                      break outerEsc;
+                    }
+                    cand.x = savedCx;
+                    cand.y = savedCy;
+                    spheresByIdx[cIdx] = null;
+                  }
+                }
+              }
+            }
+          }
           const actualDxA = Math.abs(a.x - prevAx);
           const actualDxB = Math.abs(b.x - prevBx);
-          if (bothSurface && iter >= 18 && iter < 26 && (actualDxA < 1e-4 || actualDxB < 1e-4)) {
+          if (bothSurface && iter >= 18 && iter < 68 && (actualDxA < 1e-4 || actualDxB < 1e-4)) {
             const climbCap = Math.max(0.82, 4.5 * moveDt);
             const climbOrder = actualDxA < 1e-4 ? [a, b] : [b, a];
             for (const cand of climbOrder) {
               if (!cand._needsGlassZLock || cand.caste === CASTE.QUEEN) continue;
+              const other = cand === a ? b : a;
+              if (other.y < cand.y - 0.15) continue;
               let dy = -Math.min(pen, 0.25);
               if (cand._stepStart) {
                 const minY = cand._stepStart.y - climbCap;
@@ -4281,9 +4730,10 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
   }
 
   for (const ant of ants) {
-    if (ant.caste === CASTE.QUEEN || (ant.surfacePlane || 0) !== 0 || isAntZLocked(ant, lockSurfacePlaneZ)) {
+    if ((ant.surfacePlane || 0) !== 0 || isAntZLocked(ant, lockSurfacePlaneZ)) {
       continue;
     }
+    const isQueen = ant.caste === CASTE.QUEEN;
     const isStationary =
       (ant.speed || 0) < 0.25 ||
       ant.state === ANT_STATE.REST ||
@@ -4291,10 +4741,13 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
       (ant.pauseTimer || 0) > 0;
     if (!isStationary) continue;
     const initZ = initZById.get(ant.id);
-    if (initZ !== undefined && Math.abs((ant.z ?? 0) - initZ) > 0.08) {
-      if (Number.isFinite(ant.targetZ) && (ant.targetZ - ant.z) * (ant.z - initZ) < 0) {
+    const zThresh = isQueen ? 0.015 : 0.08;
+    if (initZ !== undefined && Math.abs((ant.z ?? 0) - initZ) > zThresh) {
+      if (!Number.isFinite(ant.targetZ) || (ant.targetZ - ant.z) * (ant.z - initZ) < 0) {
         ant.targetZ = ant.z;
-        ant._avoidZLockTimer = Math.max(ant._avoidZLockTimer || 0, 0.65);
+        if (!isQueen) {
+          ant._avoidZLockTimer = Math.max(ant._avoidZLockTimer || 0, 0.65);
+        }
       }
     }
   }

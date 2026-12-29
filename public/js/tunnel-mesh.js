@@ -17,7 +17,7 @@ const CHUNK_H = 30;
 // 7-ring silky organic cavity depth profile (front tucked +5.44 -> back flared -5.64)
 const Z_SLICES = [5.44, 4.1, 2.2, 0.0, -2.2, -4.1, -5.64];
 const Z_DEPTH_AO = [0.96, 0.91, 0.85, 0.78, 0.70, 0.62, 0.54];
-const Z_CONCAVITY = [-0.08, 0.02, 0.11, 0.14, 0.10, 0.01, -0.06];
+const Z_CONCAVITY = [-0.08, -0.05, -0.02, 0.0, -0.02, -0.05, -0.06];
 const GAUSS_W = [1, 4, 6, 4, 1];
 
 function clampByte(v) {
@@ -221,7 +221,7 @@ export class TunnelWallMesh {
 
       // Subtle mandibular concavity + softer deterministic 3D mineral lumpiness tapered cleanly at front slab
       const innerWeight = sIdx === 0 ? 0.0 : sIdx === sliceCount - 1 ? 0.35 : 1.0;
-      const lump = (smoothNoise3(wx0 * 0.65, wy0 * 0.65, wz * 0.55) - 0.5) * 0.30 * innerWeight;
+      const lump = (smoothNoise3(wx0 * 0.65, wy0 * 0.65, wz * 0.55) - 0.5) * 0.16 * innerWeight;
       const offset = Z_CONCAVITY[sIdx] + lump;
       const wx = wx0 + nxW * offset;
       const wy = wy0 + nyW * offset;
