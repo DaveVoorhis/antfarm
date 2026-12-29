@@ -1629,7 +1629,15 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
       const isGreet = pa === 2 || ant.st === 'TROPHALLAXIS';
       const isAllogroom = pa === 6;
       const isGroomed = pa === 7;
-      const isResting = !isMoving && pa === 0 && !isDigging && !isGreet && !isAllogroom && !isGroomed;
+      const isFeelerProbe =
+        !isDead &&
+        ant.fe === 1 &&
+        !isDigging &&
+        !isGrooming &&
+        !isGreet &&
+        !isAllogroom &&
+        !isGroomed;
+      const isResting = !isMoving && pa === 0 && !isDigging && !isGreet && !isAllogroom && !isGroomed && !isFeelerProbe;
 
       for (let i = 0; i < antennae.length; i++) {
         const a = antennae[i];
@@ -1663,6 +1671,13 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
           pA.set(0.14 * antScale, 0.08 * antScale, a.side * 0.065 * antScale);
           pB.set((0.40 + w2 * 0.04) * antScale, (0.34 + w1 * 0.08) * antScale, a.side * 0.22 * antScale);
           pC.set((reachX + flick) * antScale, (0.16 + w1 * 0.12 - flick) * antScale, a.side * 0.30 * antScale);
+        } else if (isFeelerProbe) {
+          const w1 = Math.sin(timeSec * 13.5 + seed);
+          const w2 = Math.cos(timeSec * 9.8 + seed * 1.5);
+          const sweep = Math.sin(timeSec * 6.2 + seed * 0.8) * 0.06;
+          pA.set(0.14 * antScale, 0.08 * antScale, a.side * 0.065 * antScale);
+          pB.set((0.39 + w2 * 0.03) * antScale, (0.32 + w1 * 0.06) * antScale, a.side * 0.22 * antScale);
+          pC.set((0.70 + w2 * 0.04) * antScale, (0.16 + w1 * 0.09) * antScale, a.side * (0.31 + sweep) * antScale);
         } else if (isScan) {
           const w1 = Math.sin(timeSec * 12.0 + seed);
           const w2 = Math.sin(timeSec * 7.3 + seed * 1.6);

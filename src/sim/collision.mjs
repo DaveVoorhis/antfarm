@@ -8,6 +8,11 @@ import {
   legacyPoseToFrame,
   stampFrameSync,
 } from './frame3d.mjs';
+import {
+  getAntSensoryProfile,
+  perceiveNearbyAnts,
+  getDirectionalLaneSign,
+} from './sensing.mjs';
 
 const WORKER_FOOT_MM = 0.80;
 const QUEEN_FOOT_MM = 0.95;
@@ -638,12 +643,23 @@ export function syncAntFrameOnManifold(ant, world, solidObjects = null) {
     ant.headPitch = 0;
     ant.gasterPitch = 0;
   } else {
-    ant.headYaw = 0;
+    const wantHY =
+      Math.abs(ant.nz || 0) < 0.25 && Number.isFinite(ant._senseHeadYaw)
+        ? clamp(ant._senseHeadYaw, -0.32, 0.32)
+        : 0;
+    ant.headYaw = wantHY;
     ant.gasterYaw = 0;
     const flip = ant.facingLeft ? -1 : 1;
     const soilW = Math.max(0, 1 - Math.abs(ant.nz));
     ant.headPitch = clamp(angleDiff(ang, ha) * flip, -0.58, 0.58) * soilW;
     ant.gasterPitch = clamp(angleDiff(ang, ga) * flip, -0.72, 0.72) * soilW;
+    if (wantHY !== 0 && world) {
+      stampFrameSync(ant);
+      const hSp = getAntBodySpheres(ant)[0];
+      if (world.isSolidMM(hSp.x, hSp.y)) {
+        ant.headYaw = 0;
+      }
+    }
   }
   if (world && isAntGasterSoilBlocked(ant, world, undefined, undefined, null, { frame: fr, gasterPitch: ant.gasterPitch, gasterYaw: ant.gasterYaw })) {
     const flip = ant.facingLeft ? -1 : 1;
@@ -2276,13 +2292,26 @@ function getActiveTargetRef(ant, colony) {
 }
 
 /**
- * Lookahead Z-lane avoidance steering around honey, food piles, brood, corpses, and other ants.
- * Returns { avoidZ, urgency } or null if path ahead is clear.
+ * Lookahead Z-lane avoidance steering around honey, food piles, brood, corpses, and perceived ants.
+ * Returns { avoidZ, urgency, holdOnly, blockedForward, feelerActive, closestAnt, allZBlocked }
+ * or null if path ahead is clear.
  */
-export function computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, ants, world, targetObjRef = null) {
+export function computeObstacleAvoidanceZ(
+  ant,
+  dirX,
+  dirY,
+  solidObjects,
+  ants,
+  world,
+  targetObjRef = null,
+  opts = null
+) {
   if ((ant.surfacePlane || 0) !== 0) return null;
+  const profile =
+    opts?.profile ||
+    getAntSensoryProfile(ant, world, opts?.env || null, opts?.lightMode || 'auto');
   const isQueen = ant.caste === CASTE.QUEEN;
-  const zLim = isQueen ? QUEEN_Z_LIMIT : 3.8;
+  const zLim = isQueen ? QUEEN_Z_LIMIT : profile.onSurface ? 4.15 : 3.8;
   const curZ = ant.z ?? 0;
   const antRadZ = getAntBodyRadiusZ(ant);
   const antRadXY = antRadZ;
@@ -2313,68 +2342,129 @@ export function computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, ants, w
       zMax: obj.z + (obj.rz + antRadZ + 0.30),
       weight: obj.kind === 'honey' ? 3.0 : obj.ref === targetObjRef ? 1.8 : 1.4,
       fwd: Math.max(0, fwd),
+      rawFwd: fwd,
       climbable: Boolean(obj.climbable),
+      isAnt: false,
       oz: obj.z,
       prefSign: 0,
       oncoming: false,
+      oLen: 0,
     });
   }
 
   const antCarriesRefuse =
     ant.carrying === CARRY.SOIL || ant.carrying === CARRY.CORPSE || ant.carrying === CARRY.CHAFF;
+  const perceived = perceiveNearbyAnts(ant, nx, ny, ants, world, profile);
+  const sightDenom = Math.max(8, profile.sightRangeMM);
+  let feelerActive = false;
+  let closestAnt = null;
+  let closestRank = Infinity;
+  const feelerBlockers = [];
 
-  for (const other of ants || []) {
-    if (other.id === ant.id || other.state === ANT_STATE.DEAD) continue;
-    if (ant.partnerId === other.id && ant.state === ANT_STATE.TROPHALLAXIS) continue;
-    const dx = other.x - ant.x;
-    const dy = other.y - ant.y;
-    const fwd = dx * nx + dy * ny;
-    const otherLen = other.caste === CASTE.QUEEN ? 6.0 : 2.0;
-    if (fwd < -(otherLen + 0.8) || fwd > lookAhead + otherLen) continue;
-    const lat = Math.abs(dx * px + dy * py);
-    const oRad = getAntBodyRadiusZ(other);
-    if (lat > antRadXY + oRad + 0.45) continue;
-    const oz = (other.z ?? 0) + (other.surfacePlane || 0) * (other.caste === CASTE.QUEEN ? 1.15 : 0.24);
-    const oDirX = Math.cos(other.angle || 0);
-    const oDirY = Math.sin(other.angle || 0);
-    const oncoming = nx * oDirX + ny * oDirY < -0.25;
-    const slowOrQueen = (other.speed || 0) < 0.5 || other.caste === CASTE.QUEEN;
-    if (!oncoming && !slowOrQueen && fwd > 3.0) continue;
+  for (const p of perceived) {
+    if (Math.abs(p.lat) > antRadXY + p.oRad + 0.55) continue;
+    const relevant =
+      p.oncoming ||
+      p.crossing ||
+      p.stationary ||
+      p.turning ||
+      p.oIsQueen ||
+      p.sameDirSlower ||
+      (p.byFeelers && p.fwd > -(p.oLen + 0.5));
+    if (!relevant) continue;
+
+    if (p.byFeelers && p.fwd > -0.5 && p.fwd < profile.feelerRangeMM) {
+      feelerActive = true;
+    }
+
+    const other = p.other;
     const otherCarriesRefuse =
       other.carrying === CARRY.SOIL || other.carrying === CARRY.CORPSE || other.carrying === CARRY.CHAFF;
     let prefSign;
     if (antCarriesRefuse && !otherCarriesRefuse) prefSign = -1;
     else if (!antCarriesRefuse && otherCarriesRefuse) prefSign = 1;
     else prefSign = ant.id > other.id ? 1 : -1;
-    const weight = other.caste === CASTE.QUEEN ? 2.8 : oncoming ? 2.4 : 1.8;
+
+    const baseW = p.oIsQueen
+      ? 3.0
+      : p.oncoming
+      ? 2.5
+      : p.stationary
+      ? 2.1
+      : p.sameDirSlower
+      ? 1.8
+      : 1.5;
+    const prox = clamp(1.25 - Math.max(0, p.fwd) / sightDenom, 0.55, 1.25);
+    const zPad = antRadZ + p.oRad + 0.32;
+    const usePred = p.ttc < 0.9 && p.fwd > 0;
+    const zMinEnv = (usePred ? Math.min(p.oBodyZ, p.predOz) : p.oBodyZ) - zPad;
+    const zMaxEnv = (usePred ? Math.max(p.oBodyZ, p.predOz) : p.oBodyZ) + zPad;
+
+    if (p.fwd > -0.6) {
+      const overlapsCurZ = curZ > zMinEnv - 0.35 && curZ < zMaxEnv + 0.35;
+      const d3 = Math.hypot(p.dx, p.dy, p.dz);
+      const rank =
+        (p.byFeelers && overlapsCurZ ? 0 : p.byFeelers ? 20 : overlapsCurZ ? 40 : 80) + d3;
+      if (rank < closestRank) {
+        closestRank = rank;
+        closestAnt = p;
+      }
+      if (
+        p.byFeelers &&
+        p.fwd > -0.4 &&
+        p.fwd < 4.8 &&
+        p.stationary &&
+        Math.abs(p.dz) <= zPad + 0.6
+      ) {
+        feelerBlockers.push(p);
+      }
+    }
+
     allBlockers.push({
-      zMin: oz - (antRadZ + oRad + 0.32),
-      zMax: oz + (antRadZ + oRad + 0.32),
-      weight,
-      fwd: Math.max(0, fwd),
+      zMin: zMinEnv,
+      zMax: zMaxEnv,
+      weight: baseW * prox,
+      fwd: Math.max(0, p.fwd),
+      rawFwd: p.fwd,
       climbable: false,
-      oz,
+      isAnt: true,
+      oz: p.oBodyZ,
       prefSign,
-      oncoming,
+      oncoming: p.oncoming,
+      oLen: p.oLen,
     });
   }
 
   if (allBlockers.length === 0) return null;
 
   const coveringCur = allBlockers.filter((bl) => curZ > bl.zMin + 0.10 && curZ < bl.zMax - 0.10);
+  const blockedForward = coveringCur.some(
+    (bl) => bl.rawFwd > -Math.max(0.5, (bl.oLen || 0) * 0.45) && bl.rawFwd < profile.feelerRangeMM
+  );
+
   if (coveringCur.length === 0) {
     const tgtZ = ant.targetZ;
+    let driftsIntoBlocker = false;
     if (Number.isFinite(tgtZ) && Math.abs(tgtZ - curZ) > 0.08) {
       const zLo = Math.min(curZ, tgtZ);
       const zHi = Math.max(curZ, tgtZ);
-      const driftsIntoBlocker = allBlockers.some(
+      driftsIntoBlocker = allBlockers.some(
         (bl) =>
           (tgtZ > bl.zMin && tgtZ < bl.zMax) ||
           (bl.fwd < 5.0 && bl.oz > zLo && bl.oz < zHi)
       );
-      if (driftsIntoBlocker) {
-        return { avoidZ: curZ, urgency: 0.85, holdOnly: true };
-      }
+    }
+    if (driftsIntoBlocker || feelerActive) {
+      return {
+        avoidZ: curZ,
+        urgency: 0.85,
+        holdOnly: true,
+        blockedForward: false,
+        feelerActive,
+        closestAnt,
+        feelerBlockers,
+        allZBlocked: false,
+      };
     }
     return null;
   }
@@ -2403,6 +2493,7 @@ export function computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, ants, w
     }
   }
 
+  const laneSign = getDirectionalLaneSign(ant, nx, ny);
   const curPenalty = evalPenalty(curZ);
   const lockActive = (ant._avoidZLockTimer || 0) > 0;
   let bestZ = curZ;
@@ -2414,25 +2505,24 @@ export function computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, ants, w
     const zLo = Math.min(curZ, z);
     const zHi = Math.max(curZ, z);
     for (const bl of allBlockers) {
-      if (!bl.climbable && bl.fwd < 2.5 && bl.oz > zLo && bl.oz < zHi) {
-        crossPen += 1.5;
+      const crossLim = Math.max(3.8, (bl.oLen || 0) * 0.95);
+      if (!bl.climbable && bl.fwd < crossLim && bl.oz > zLo && bl.oz < zHi) {
+        crossPen += 28;
       }
     }
     const moveCost = Math.abs(z - curZ);
     let hystPen = 0;
     if (lockActive) {
       if (Number.isFinite(ant._avoidLockedZ)) {
-        hystPen += Math.abs(z - ant._avoidLockedZ) * 0.65;
+        hystPen += Math.abs(z - ant._avoidLockedZ) * 0.70;
       }
       if ((ant._avoidDir || 0) !== 0 && (z - curZ) * ant._avoidDir < -0.15) {
-        hystPen += 2.2;
+        hystPen += 2.6;
       }
     }
-    const tieBreak = closestOncoming
-      ? -0.18 * closestOncoming.prefSign * Math.sign(z - closestOncoming.oz)
-      : ant.id % 2 === 0
-      ? -z * 0.08
-      : z * 0.08;
+    const refZ = closestOncoming ? closestOncoming.oz : curZ;
+    const tieBreak =
+      -0.24 * laneSign * Math.sign(z - refZ) - 0.12 * laneSign * (z / Math.max(1, zLim));
     const score = pen + crossPen + moveCost + hystPen + tieBreak;
     if (score < bestScore) {
       bestScore = score;
@@ -2442,20 +2532,34 @@ export function computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, ants, w
 
   const bestPen = evalPenalty(bestZ);
   if (coveringCur.every((bl) => bl.climbable) && bestPen >= curPenalty - 1.5) {
-    return { avoidZ: curZ, urgency: 0.7, holdOnly: true };
+    return {
+      avoidZ: curZ,
+      urgency: 0.7,
+      holdOnly: true,
+      blockedForward: false,
+      feelerActive,
+      closestAnt,
+      feelerBlockers,
+      allZBlocked: false,
+    };
   }
 
   if (Math.abs(bestZ - curZ) > 0.12) {
     ant._avoidDir = Math.sign(bestZ - curZ);
   }
   ant._avoidLockedZ = bestZ;
-  ant._avoidZLockTimer = 0.75;
+  ant._avoidZLockTimer = 0.85;
 
   const maxWeight = Math.max(...allBlockers.map((b) => b.weight));
   return {
     avoidZ: bestZ,
     urgency: clamp(maxWeight / 2.2, 0.7, 1.5),
     holdOnly: false,
+    blockedForward,
+    feelerActive,
+    closestAnt,
+    feelerBlockers,
+    allZBlocked: blockedForward && bestPen >= 10,
   };
 }
 
@@ -2674,9 +2778,33 @@ export function clampStepAgainstObstacles(
         }
       }
       if (allowZ && Math.abs(nextZ - lastGoodZ) > 1e-4) {
-        const candZ = lastGoodZ + clamp(nextZ - lastGoodZ, -0.10, 0.10);
-        if (!hitsAnyObstacle(lastGoodX, lastGoodY, candZ)) {
-          return { x: lastGoodX, y: lastGoodY, z: candZ, blocked: true };
+        const diagX = lastGoodX + (tx - lastGoodX) * 0.35;
+        const diagY = lastGoodY + (ty - lastGoodY) * 0.35;
+        if (!hitsAnyObstacle(diagX, diagY, tz)) {
+          return { x: diagX, y: diagY, z: tz, blocked: true };
+        }
+        const zSpan = Math.min(Math.abs(nextZ - lastGoodZ), 0.34);
+        const zSign = Math.sign(nextZ - lastGoodZ);
+        const zSteps = Math.max(1, Math.ceil(zSpan / 0.085));
+        let bestZ = lastGoodZ;
+        for (let zi = 1; zi <= zSteps; zi++) {
+          const candZ = lastGoodZ + zSign * (zSpan * (zi / zSteps));
+          if (hitsAnyObstacle(lastGoodX, lastGoodY, candZ)) break;
+          bestZ = candZ;
+        }
+        if (Math.abs(bestZ - lastGoodZ) > 1e-4) {
+          return { x: lastGoodX, y: lastGoodY, z: bestZ, blocked: true };
+        }
+        if ((ant.surfacePlane || 0) === 0 && (ant.speed || 0) < 0.8 && Math.abs(dx) > 1e-4) {
+          const backX = clamp(
+            lastGoodX - Math.sign(dx) * 0.14,
+            WORLD.WALL_MARGIN_MM,
+            WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM
+          );
+          const backZ = lastGoodZ + zSign * Math.min(Math.abs(nextZ - lastGoodZ), 0.18);
+          if (!hitsAnyObstacle(backX, lastGoodY, backZ)) {
+            return { x: backX, y: lastGoodY, z: backZ, blocked: true };
+          }
         }
       }
       return { x: lastGoodX, y: lastGoodY, z: lastGoodZ, blocked: true };

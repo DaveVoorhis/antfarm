@@ -53,6 +53,13 @@ import {
   hasValidSyncedFrame,
   stampFrameSync,
 } from './frame3d.mjs';
+import {
+  getAntSensoryProfile,
+  perceiveNearbyAnts,
+  computeGlassPlaneAvoidance,
+  chooseBestGlassPane,
+  computeSensoryYieldCue,
+} from './sensing.mjs';
 
 const WORKER_FOOT_MM = 0.80;
 const QUEEN_FOOT_MM = 0.95;
@@ -3039,7 +3046,7 @@ export class Colony {
     ant.allogroomCooldown = rng.range(18, 36);
     ant.targetZ = safeZ.zA;
     ant.speed = 0;
-    this._aimHeadToward(ant, chosen.x, chosen.y, world, 0.52);
+    this._aimHeadToward(ant, chosen.x, chosen.y, world, 0.42);
 
     chosen.pauseKind = 7;
     chosen.pauseTimer = dur;
@@ -3068,6 +3075,8 @@ export class Colony {
     ) {
       return false;
     }
+    const atSurfaceMouth = (a) =>
+      a.y <= world.getNaturalSurfaceYMM(a.x) + 2.5 && world.isOpenShaftMouthAt(a.x);
     const az = ant.z ?? 0;
 
     // 1. Tactile alarm propagation on passing contact (no pause, does not interrupt flight)
@@ -3086,7 +3095,12 @@ export class Colony {
       return false;
     }
 
-    if ((ant.greetCooldown || 0) > 0 || Math.abs(Math.sin(ant.angle)) >= 0.72) {
+    if (
+      (ant.surfacePlane || 0) !== 0 ||
+      atSurfaceMouth(ant) ||
+      (ant.greetCooldown || 0) > 0 ||
+      Math.abs(Math.sin(ant.angle)) >= 0.72
+    ) {
       return false;
     }
 
@@ -3144,6 +3158,7 @@ export class Colony {
         continue;
       }
       if ((other.greetCooldown || 0) > 0 || other.turnProgress >= 0 || (other.pauseTimer || 0) > 0) continue;
+      if ((other.surfacePlane || 0) !== 0 || atSurfaceMouth(other)) continue;
       if (Math.abs(Math.sin(other.angle)) >= 0.72) continue;
       if (Math.abs(az - (other.z ?? 0)) > 3.6) continue;
       if (dist(ant.x, ant.y, other.x, other.y) > BIO.ANTENNATION_DIST_MM) continue;
@@ -4328,7 +4343,7 @@ export class Colony {
           } else {
             const ch = this._selectRestChamber(ant, world, rng) || royal;
             if (ch) {
-              // Social aggregation (thigmotaxis) near queen or fellow resting ants
+              // Social aggregation (thigmotaxis) near queen or fellow resting ants, avoiding stacking
               const restMate =
                 queen && dist(queen.x, queen.y, ch.x, ch.y) < ch.rx
                   ? queen
@@ -4339,18 +4354,65 @@ export class Colony {
                         dist(o.x, o.y, ch.x, ch.y) < ch.rx
                     );
               const anchorX = restMate ? restMate.x : ch.x;
-              const tx = clamp(
-                anchorX + rng.range(-ch.rx * 0.45, ch.rx * 0.45),
-                ch.x - ch.rx * 0.65,
-                ch.x + ch.rx * 0.65
-              );
+              const minRestX = ch.x - ch.rx * 0.65;
+              const maxRestX = ch.x + ch.rx * 0.65;
+              let tx = clamp(anchorX + rng.range(-ch.rx * 0.45, ch.rx * 0.45), minRestX, maxRestX);
+              for (let k = 0; k < 5; k++) {
+                const crowd = this.ants.filter(
+                  (o) =>
+                    o.id !== ant.id &&
+                    o.state === ANT_STATE.REST &&
+                    Math.abs(o.x - tx) < 3.5 &&
+                    Math.abs(o.y - ch.y) < ch.ry + 2
+                ).length;
+                if (crowd < 2) break;
+                tx = clamp(ch.x + rng.range(-ch.rx * 0.62, ch.rx * 0.62), minRestX, maxRestX);
+              }
               this._setDestination(ant, tx, world.getChamberFloorYMM(ch, tx) - WORKER_FOOT_MM, world);
             } else {
               const deepest = this._deepestNode(world);
               if (deepest && deepest.y > world.getNaturalSurfaceYMM(deepest.x) + 12) {
                 this._setDestination(ant, deepest.x + rng.range(-1.5, 1.5), deepest.y - 0.8, world);
               } else if (queen) {
-                const tx = clamp(queen.x + rng.range(-10, 10), WORLD.WALL_MARGIN_MM + 6, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 6);
+                let tx = clamp(queen.x + rng.range(-10, 10), WORLD.WALL_MARGIN_MM + 6, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 6);
+                if (this.digTips.length > 0 && Math.abs(tx - world.entranceX) < 5.5) {
+                  const side = tx >= world.entranceX ? 1 : -1;
+                  tx = clamp(world.entranceX + side * rng.range(6.0, 10.5), WORLD.WALL_MARGIN_MM + 6, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 6);
+                }
+                for (let k = 0; k < 5; k++) {
+                  const crowd = this.ants.filter(
+                    (o) =>
+                      o.id !== ant.id &&
+                      o.state === ANT_STATE.REST &&
+                      Math.abs(o.x - tx) < 3.5 &&
+                      Math.abs(o.y - (world.getSurfaceYMM(tx) - 0.8)) < 3.0
+                  ).length;
+                  const nearQueen = Math.abs(tx - queen.x) < 4.0;
+                  const nearMouth = this.digTips.length > 0 && Math.abs(tx - world.entranceX) < 5.5;
+                  if (crowd < 1 && !nearQueen && !nearMouth) break;
+                  tx = clamp(queen.x + rng.range(-16, 16), WORLD.WALL_MARGIN_MM + 6, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 6);
+                  if (this.digTips.length > 0 && Math.abs(tx - world.entranceX) < 5.5) {
+                    const side = tx >= world.entranceX ? 1 : -1;
+                    tx = clamp(world.entranceX + side * rng.range(6.0, 14.0), WORLD.WALL_MARGIN_MM + 6, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 6);
+                  }
+                }
+                let bestZ = ant.targetZ ?? (ant.z ?? 0);
+                let bestZScore = Infinity;
+                for (const cz of [-3.2, -2.0, -0.8, 0.8, 2.0, 3.2]) {
+                  let pen = 0;
+                  for (const o of this.ants) {
+                    if (o.id === ant.id || o.state !== ANT_STATE.REST) continue;
+                    if (Math.abs(o.x - tx) < 6.0 && Math.abs((o.z ?? 0) - cz) < 1.6) {
+                      pen += 1;
+                    }
+                  }
+                  const sc = pen * 10 + Math.abs(cz - (ant.z ?? 0)) * 0.1 + rng.range(0, 0.4);
+                  if (sc < bestZScore) {
+                    bestZScore = sc;
+                    bestZ = cz;
+                  }
+                }
+                ant.targetZ = bestZ;
                 this._setDestination(ant, tx, world.getSurfaceYMM(tx) - 0.8, world);
               }
             }
@@ -4836,7 +4898,7 @@ export class Colony {
             ant._groomBroodId = nearBrood.id;
             ant.allogroomCooldown = rng.range(10, 20);
             ant.speed = 0;
-            this._aimHeadToward(ant, nearBrood.x, nearBrood.y, world, 0.52);
+            this._aimHeadToward(ant, nearBrood.x, nearBrood.y, world, 0.42);
             nearBrood.drySec = Math.max(0, (nearBrood.drySec || 0) - 300);
             nearBrood.freshLaid = false;
             this.stats.broodGroomCount++;
@@ -8052,10 +8114,27 @@ export class Colony {
   _moveAnt(ant, moveDt, world, rng, env = null, solidObjects = null) {
     ant._uTurnCooldown = Math.max(0, (ant._uTurnCooldown || 0) - moveDt);
     ant._avoidZLockTimer = Math.max(0, (ant._avoidZLockTimer || 0) - moveDt);
+    ant._glassAvoidTimer = Math.max(0, (ant._glassAvoidTimer || 0) - moveDt);
+    ant._yieldTimer = Math.max(0, (ant._yieldTimer || 0) - moveDt);
+    ant._feelerActive = false;
+    ant._yieldBumpAccum = Math.max(0, (ant._yieldBumpAccum || 0) - moveDt * 0.5);
+    ant._senseHeadYawTarget = (ant._senseHeadYawTarget || 0) * Math.max(0, 1 - moveDt * 4.5);
+    if (Math.abs(ant._senseHeadYawTarget) < 0.005) ant._senseHeadYawTarget = 0;
     ant.greetCooldown = Math.max(0, (ant.greetCooldown || 0) - moveDt);
     ant.groomCooldown = Math.max(0, (ant.groomCooldown || 0) - moveDt);
     ant.surfaceHoldTimer = Math.max(0, (ant.surfaceHoldTimer || 0) - moveDt);
     ant.facingFlipCooldown = Math.max(0, (ant.facingFlipCooldown || 0) - moveDt);
+
+    const applyYieldCue = (cue) => {
+      if (!cue || !cue.target) return;
+      const tgt = cue.target;
+      tgt._yieldTimer = Math.max(tgt._yieldTimer || 0, 0.55);
+      if (cue.yieldDirZ !== 0) tgt._yieldDirZ = cue.yieldDirZ;
+      if (cue.awayDirX) tgt._yieldAwayX = cue.awayDirX;
+      if (cue.relocateRest) {
+        tgt._yieldBumpAccum = Math.min(3.0, (tgt._yieldBumpAccum || 0) + cue.bumpDt);
+      }
+    };
     if (ant.state === ANT_STATE.DEAD) {
       ant.speed = 0;
       ant.turnProgress = -1;
@@ -8106,7 +8185,11 @@ export class Colony {
           }
         } else if (ant.pauseKind === 2 && ant._greetPartnerId != null) {
           const partner = this.ants.find((o) => o.id === ant._greetPartnerId && o.state !== ANT_STATE.DEAD);
-          if (partner) {
+          if (!partner || dist(ant.x, ant.y, partner.x, partner.y) > 8.0) {
+            ant.pauseTimer = 0;
+            ant.pauseKind = 0;
+            ant._greetPartnerId = null;
+          } else {
             this._aimHeadToward(ant, partner.x, partner.y, world, 0.52);
             if (!isQueen) {
               const cz = ant.z ?? 0;
@@ -8127,7 +8210,7 @@ export class Colony {
           if (ant._greetPartnerId != null) {
             const partner = this.ants.find((o) => o.id === ant._greetPartnerId && o.state !== ANT_STATE.DEAD);
             if (partner) {
-              this._aimHeadToward(ant, partner.x, partner.y, world, 0.52);
+              this._aimHeadToward(ant, partner.x, partner.y, world, 0.42);
               const cz = ant.z ?? 0;
               const candZ = clamp(cz + clamp((ant.targetZ ?? (partner.z ?? cz)) - cz, -1.4 * moveDt, 1.4 * moveDt), -3.2, 3.2);
               if (Math.abs(candZ - cz) > 1e-4 && !wouldAntOverlapAt(ant, ant.x, ant.y, candZ, solidObjects || this._stepSolidObjects, this.ants, getWaterDishBox(world))) {
@@ -8137,7 +8220,7 @@ export class Colony {
           } else if (ant._groomBroodId != null) {
             const br = this.brood.find((b) => b.id === ant._groomBroodId);
             if (br) {
-              this._aimHeadToward(ant, br.x, br.y, world, 0.52);
+              this._aimHeadToward(ant, br.x, br.y, world, 0.42);
             }
           }
         } else if (ant.pauseKind === 8 && ant._millSeedId != null) {
@@ -8318,6 +8401,87 @@ export class Colony {
     const hasIntermediateStep = usingDetour || (ant.waypointIds && ant.waypointIds.length > 0);
     const dGoal = dist(ant.x, ant.y, gx, gy);
     const effStopGoalRadius = onGlassDescendingToFloor ? Math.min(stopGoalRadius, 0.45) : stopGoalRadius;
+    const tryRelocateYieldingRest = (onSurf, floorRef) => {
+      const bumpThresh = (ant.surfacePlane || 0) !== 0 ? 0.35 : 0.60;
+      if (isQueen || ant.state !== ANT_STATE.REST || (ant._yieldBumpAccum || 0) < bumpThresh) {
+        return false;
+      }
+      const awayDir = ant._yieldAwayX || (ant.facingLeft ? -1 : 1);
+      let relocX = null;
+      let relocY = null;
+      if (onSurf) {
+        const queenRef = this.getQueen();
+        const shifts = [awayDir * 7.5, awayDir * 10.5, -awayDir * 7.5, -awayDir * 10.5];
+        let bestScore = Infinity;
+        for (const delta of shifts) {
+          const cx = clamp(ant.x + delta, WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+          const cy = world.getSurfaceYMM(cx) - WORKER_FOOT_MM;
+          const clearDish =
+            !world.waterDish || Math.abs(cx - world.waterDish.x) > world.waterDish.widthMM * 0.5 + 2.0;
+          if (!clearDish || world.isSolidMM(cx, cy) || world.isOpenShaftMouthAt(cx)) continue;
+          const nearMouthPen = this.digTips.length > 0 && Math.abs(cx - world.entranceX) < 5.5 ? 10 : 0;
+          const nearQueenPen = queenRef && Math.abs(cx - queenRef.x) < 4.5 && Math.abs(cy - queenRef.y) < 4.5 ? 6 : 0;
+          let crowd = 0;
+          for (const o of this.ants) {
+            if (o.id === ant.id || o.state !== ANT_STATE.REST) continue;
+            if (Math.abs(o.x - cx) < 3.5 && Math.abs(o.y - cy) < 3.0) crowd++;
+          }
+          const score = nearMouthPen + nearQueenPen + crowd * 2;
+          if (score < bestScore) {
+            bestScore = score;
+            relocX = cx;
+            relocY = cy;
+          }
+        }
+        if (relocX !== null) {
+          let bestZ = ant.targetZ ?? (ant.z ?? 0);
+          let bestZScore = Infinity;
+          for (const cz of [-3.4, -2.0, 2.0, 3.4]) {
+            let pen = 0;
+            for (const o of this.ants) {
+              if (o.id === ant.id || o.state === ANT_STATE.DEAD) continue;
+              if (Math.abs(o.x - relocX) < 5.0 && Math.abs((o.z ?? 0) - cz) < 1.6) pen++;
+            }
+            const zSc = pen * 10 + Math.abs(cz - (ant.z ?? 0)) * 0.1;
+            if (zSc < bestZScore) {
+              bestZScore = zSc;
+              bestZ = cz;
+            }
+          }
+          ant.targetZ = bestZ;
+        }
+      } else {
+        const shiftDist = rng ? rng.range(4.5, 6.5) : 5.5;
+        for (const sgn of [awayDir, -awayDir]) {
+          const cx = clamp(ant.x + sgn * shiftDist, 4, WORLD.WIDTH_MM - 4);
+          const cy = floorRef !== null ? floorRef - WORKER_FOOT_MM : ant.y;
+          if (!world.isSolidMM(cx, cy) && world.hasClearLine(ant.x, ant.y, cx, cy)) {
+            relocX = cx;
+            relocY = cy;
+            break;
+          }
+        }
+      }
+      if (relocX !== null && relocY !== null) {
+        this._setDestination(ant, relocX, relocY, world);
+        ant.stateTimer = Math.max(ant.stateTimer || 0, 8);
+      }
+      ant._yieldBumpAccum = 0;
+      ant._yieldTimer = 0;
+      return relocX !== null;
+    };
+    const surfHereY = world.getSurfaceYMM(ant.x);
+    if (
+      !isQueen &&
+      ant.state === ANT_STATE.REST &&
+      ant.y <= surfHereY + 1.5 &&
+      dGoal >= effStopGoalRadius &&
+      dGoal < 7.0 &&
+      (ant.speed || 0) < 0.75 &&
+      (ant._yieldBumpAccum || 0) >= 0.60
+    ) {
+      tryRelocateYieldingRest(true, null);
+    }
     if ((!hasIntermediateStep && dGoal < effStopGoalRadius) || settledOverFloorGoal) {
       ant.speed *= 0.4;
       if (!isQueen && (ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE)) {
@@ -8430,7 +8594,7 @@ export class Colony {
               Math.cos(ant.angle) * (ant.facingLeft ? -1 : 1) < (isQueen ? -0.18 : -0.35)
             ) {
               const wantLeft = Math.cos(ant.angle) < 0;
-              if ((ant.surfacePlane || 0) !== 0) {
+              if (isQueen && (ant.surfacePlane || 0) !== 0) {
                 ant.facingLeft = wantLeft;
               } else if ((ant._uTurnCooldown || 0) <= 0) {
                 const tgtA = wantLeft ? Math.PI : 0;
@@ -8492,7 +8656,9 @@ export class Colony {
             const onGlassNow =
               !isQueen && ((ant.surfacePlane || 0) !== 0 || (Math.abs(ant.z || 0) > 4.10 && Math.abs(ant.nz || 0) > 0.85));
             const dySettle = desiredY - ant.y;
-            const settleRate = (isQueen ? 3.5 : 5.5) * moveDt;
+            const queenHorizGlass =
+              isQueen && (ant.surfacePlane || 0) !== 0 && Math.abs(Math.cos(ant.angle)) > 0.80;
+            const settleRate = (queenHorizGlass ? 1.4 : isQueen ? 3.5 : 5.5) * moveDt;
             const candDownY = ant.y + clamp(dySettle, -settleRate, settleRate);
             const downClearForCand =
               candDownY <= ant.y + 1e-4 ||
@@ -8521,6 +8687,27 @@ export class Colony {
                 const nextClear = !world.isSolidMM(nextPts.headX, nextPts.headY) && !this._isGasterSolid(nextPts, world);
                 if (!curClear || nextClear) {
                   ant.y = nextY;
+                } else if (
+                  (ant.surfacePlane || 0) === 0 &&
+                  Math.abs(Math.sin(ant.angle)) < 0.35 &&
+                  floorY - ant.y > 1.8 &&
+                  floorY - ant.y <= 3.5 &&
+                  desiredY > ant.y + 0.25
+                ) {
+                  for (const sx of [0.25, -0.25, 0.50, -0.50]) {
+                    const cx = clamp(ant.x + sx, 3, WORLD.WIDTH_MM - 3);
+                    if (world.isSolidMM(cx, nextY) || !world.hasClearLine(ant.x, ant.y, cx, nextY)) continue;
+                    const sp = this.getAntSegmentPoints({ ...ant, x: cx, y: nextY });
+                    if (
+                      !world.isSolidMM(sp.headX, sp.headY) &&
+                      !this._isGasterSolid(sp, world) &&
+                      !wouldAntOverlapAt(ant, cx, nextY, ant.z ?? 0, solidObjects, this.ants, stopDishBox)
+                    ) {
+                      ant.x = cx;
+                      ant.y = nextY;
+                      break;
+                    }
+                  }
                 }
               }
             }
@@ -8546,16 +8733,28 @@ export class Colony {
             if (finishGlassDescentFirst) {
               // Keep vertical heading while finishing descent along glass to floor
             } else if (levelRes) {
-              ant.angle = nextAng;
-              if (straightHeadClear) {
-                ant.headAngle = wrapAngle(ant.headAngle + clamp(angleDiff(ant.headAngle, levelRes.headAngle), -maxTurn, maxTurn));
-              } else {
-                ant.headAngle = levelRes.headAngle;
-              }
-              if (straightGasterClear) {
-                ant.gasterAngle = wrapAngle(ant.gasterAngle + clamp(angleDiff(ant.gasterAngle, levelRes.gasterAngle), -maxTurn, maxTurn));
-              } else {
-                ant.gasterAngle = levelRes.gasterAngle;
+              const candHeadA = straightHeadClear
+                ? wrapAngle(ant.headAngle + clamp(angleDiff(ant.headAngle, levelRes.headAngle), -maxTurn, maxTurn))
+                : levelRes.headAngle;
+              const candGasterA = straightGasterClear
+                ? wrapAngle(ant.gasterAngle + clamp(angleDiff(ant.gasterAngle, levelRes.gasterAngle), -maxTurn, maxTurn))
+                : levelRes.gasterAngle;
+              const glassRotBlocked =
+                onGlassNow &&
+                !wouldAntOverlapAt(ant, ant.x, ant.y, ant.z ?? 0, null, this.ants, null) &&
+                wouldAntOverlapAt(
+                  { ...ant, angle: nextAng, headAngle: candHeadA, gasterAngle: candGasterA, _frameSync: null },
+                  ant.x,
+                  ant.y,
+                  ant.z ?? 0,
+                  null,
+                  this.ants,
+                  null
+                );
+              if (!glassRotBlocked) {
+                ant.angle = nextAng;
+                ant.headAngle = candHeadA;
+                ant.gasterAngle = candGasterA;
               }
             } else {
               const hBlk = !straightHeadClear;
@@ -8667,6 +8866,32 @@ export class Colony {
           ant.targetX = ant.x;
           ant.targetY = ant.y;
         }
+      }
+      if (
+        !isQueen &&
+        (ant._yieldTimer || 0) > 0 &&
+        (ant.pauseTimer || 0) <= 0 &&
+        (ant.turnProgress ?? -1) < 0 &&
+        ant.state !== ANT_STATE.EXCAVATE_DIG &&
+        ant.state !== ANT_STATE.TROPHALLAXIS
+      ) {
+        const activeSolids = solidObjects || this._stepSolidObjects;
+        if ((ant.surfacePlane || 0) === 0 && (ant._yieldDirZ || 0) !== 0) {
+          const yLim = onSurfStop ? 4.10 : 3.55;
+          const cz = ant.z ?? 0;
+          const candZ = clamp(cz + ant._yieldDirZ * 2.6 * moveDt, -yLim, yLim);
+          if (
+            Math.abs(candZ - cz) > 1e-4 &&
+            !wouldAntOverlapAt(ant, ant.x, ant.y, candZ, activeSolids, this.ants, stopDishBox) &&
+            isZPathClear(ant, cz, candZ, world, this.ants, activeSolids, stopDishBox, { includeEnd: true }) &&
+            hasAllSpheresClearOfSoil(ant, world, ant.x, ant.y, candZ)
+          ) {
+            ant.z = candZ;
+            ant.targetZ = candZ;
+            ant._feelerActive = true;
+          }
+        }
+        tryRelocateYieldingRest(onSurfStop, floorHere);
       }
       return;
     }
@@ -8846,9 +9071,16 @@ export class Colony {
           if (inDishFootprint && dishProj) {
             const nextS = clamp(dishProj.s + prevDir * brakeStep, 0, dishProf.total);
             const brk = sampleWaterDishProfile(dishProf, nextS, prevDir);
-            if (!world.isSolidMM(brk.x, brk.y)) {
-              ant.x = brk.x;
-              ant.y = brk.y;
+            const pullMax = 0.25;
+            const candX = clamp(
+              ant.x + (brk.x - dishProj.x) + clamp(dishProj.x - ant.x, -pullMax, pullMax),
+              WORLD.WALL_MARGIN_MM,
+              WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM
+            );
+            const candY = ant.y + (brk.y - dishProj.y) + clamp(dishProj.y - ant.y, -pullMax, pullMax);
+            if (!world.isSolidMM(candX, candY) && (candX - ant.x) * prevDir >= -0.05) {
+              ant.x = candX;
+              ant.y = candY;
             }
             ant.angle = wrapAngle(ant.angle + clamp(angleDiff(ant.angle, brk.ang), -maxTurn, maxTurn));
             ant.legPhase += brakeStep * legRate;
@@ -9142,7 +9374,29 @@ export class Colony {
         ant.carrying === CARRY.NONE && (ant.state === ANT_STATE.HARVEST || ant.state === ANT_STATE.NECROPHORESIS)
           ? this._findNearestFoodNear(ant.targetX, ant.targetY, 3.5, false)
           : null;
-      const avoid = computeObstacleAvoidanceZ(ant, dir, 0, solidObjects, this.ants, world, targetFoodObj);
+      const senseProfile = getAntSensoryProfile(ant, world, env, this._lastLightMode);
+      const avoid = computeObstacleAvoidanceZ(ant, dir, 0, solidObjects, this.ants, world, targetFoodObj, {
+        env,
+        lightMode: this._lastLightMode,
+        profile: senseProfile,
+      });
+      if (avoid?.feelerActive) {
+        ant._feelerActive = true;
+      }
+      if (avoid?.feelerBlockers?.length > 0) {
+        for (const fb of avoid.feelerBlockers) {
+          applyYieldCue(computeSensoryYieldCue(ant, fb, dir, 0, this.ants, world, moveDt));
+        }
+      }
+      if (avoid?.closestAnt) {
+        applyYieldCue(computeSensoryYieldCue(ant, avoid.closestAnt, dir, 0, this.ants, world, moveDt));
+        if (avoid.feelerActive || !avoid.holdOnly) {
+          const zBias = avoid.holdOnly
+            ? Math.sign(avoid.closestAnt.dz || 0)
+            : Math.sign(avoid.avoidZ - (ant.z ?? 0));
+          ant._senseHeadYawTarget = clamp(-zBias * 0.24 * (ant.facingLeft ? -1 : 1), -0.28, 0.28);
+        }
+      }
       const surfMid = getClimbableSurfaceYAt(nextX, activeZ, world.getSmoothWalkSurfaceYMM(nextX), solidObjects, ant.id, antRadZ, world);
       const surfFront = getClimbableSurfaceYAt(frontX, activeZ, world.getSmoothWalkSurfaceYMM(frontX), solidObjects, ant.id, antRadZ, world);
       const surfRear = getClimbableSurfaceYAt(rearX, activeZ, world.getSmoothWalkSurfaceYMM(rearX), solidObjects, ant.id, antRadZ, world);
@@ -9188,7 +9442,7 @@ export class Colony {
           ? 4.35
           : approachingOpenMouth
           ? 4.4
-          : 3.4;
+          : 4.15;
       let zDriftRate = 2.6;
       if (onDishSpan) {
         if (ant.state === ANT_STATE.DRINK) {
@@ -9196,16 +9450,16 @@ export class Colony {
         } else {
           ant.targetZ = prevZ >= 0 ? 4.20 : -4.20;
         }
-      } else if (avoid) {
-        if (!avoid.holdOnly) {
-          ant.targetZ = clamp(avoid.avoidZ, -zLim, zLim);
-        } else {
-          ant.targetZ = prevZ;
-        }
+      } else if (avoid && !avoid.holdOnly) {
+        ant.targetZ = clamp(avoid.avoidZ, -zLim, zLim);
         zDriftRate = 5.4 * avoid.urgency;
       } else if (approachingOpenMouth) {
-        ant.targetZ = prevZ >= 0 ? 4.4 : -4.4;
+        const mouthPane = chooseBestGlassPane(ant, dir, 0, this.ants, world, senseProfile);
+        ant.targetZ = mouthPane === 1 ? -4.4 : 4.4;
         zDriftRate = 8.5;
+      } else if (avoid) {
+        ant.targetZ = prevZ;
+        zDriftRate = 2.6;
       } else if ((ant._avoidZLockTimer || 0) > 0) {
         zDriftRate = 2.6;
       } else if (
@@ -9229,14 +9483,80 @@ export class Colony {
       const urgentZ = Boolean(onDishSpan || approachingOpenMouth || (avoid && !avoid.holdOnly));
       let adjNextX = nextX;
       let adjNextY = nextY;
-      let maxDz = urgentZ
-        ? Math.min(zDriftRate * moveDt, Math.max(step * 0.78, 1.6 * moveDt))
-        : Math.min(zDriftRate * moveDt, Math.max(0.05 * moveDt, step * 0.45));
+      let maxDz =
+        avoid && !avoid.holdOnly
+          ? Math.min(0.45, Math.min(zDriftRate * moveDt, Math.max(step * 0.85, 3.6 * moveDt)))
+          : urgentZ
+          ? Math.min(zDriftRate * moveDt, Math.max(step * 0.78, 1.6 * moveDt))
+          : Math.min(zDriftRate * moveDt, Math.max(0.05 * moveDt, step * 0.45));
+      let activeSidestepZ = false;
+      if (!onDishSpan && avoid && !avoid.holdOnly && avoid.blockedForward && Math.abs(avoid.avoidZ - prevZ) > 0.28) {
+        const closeBlocker = avoid.closestAnt && avoid.closestAnt.fwd < 5.2;
+        if (closeBlocker) {
+          const sidestepScale = clamp(1 - Math.abs(avoid.avoidZ - prevZ) * 0.16, 0.50, 0.88);
+          const sdStep = Math.min(horizDist, Math.max(step, maxSpeed * 0.55 * moveDt) * sidestepScale);
+          adjNextX = clamp(prevX + dir * sdStep, WORLD.WALL_MARGIN_MM, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM);
+          const sdMid = getClimbableSurfaceYAt(
+            adjNextX,
+            activeZ,
+            world.getSmoothWalkSurfaceYMM(adjNextX),
+            solidObjects,
+            ant.id,
+            antRadZ,
+            world
+          );
+          const sdClimb = getAntClimbableStandY(
+            ant,
+            adjNextX,
+            activeZ,
+            world.getSmoothWalkSurfaceYMM(adjNextX),
+            solidObjects,
+            world
+          );
+          const sdTargetY = Math.min(sdMid - effClearance, sdClimb);
+          adjNextY = ant.y + clamp(sdTargetY - ant.y, -6.2 * moveDt, 5.5 * moveDt);
+          if (world.isSolidMM(adjNextX, adjNextY)) {
+            const colIdx = clamp(world.mmToCellX(adjNextX), 0, world.surfaceY.length - 1);
+            adjNextY = Math.min(adjNextY, world.surfaceY[colIdx] - 0.15);
+          }
+        }
+        maxDz = Math.min(Math.max(zDriftRate, 6.2) * moveDt, maxSpeed * moveDt * 0.90);
+        activeSidestepZ = true;
+      } else if (!onDishSpan && avoid?.allZBlocked) {
+        const blkStep = Math.min(horizDist, maxSpeed * 0.55 * moveDt * slopeCos);
+        adjNextX = clamp(prevX + dir * blkStep, WORLD.WALL_MARGIN_MM, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM);
+        const blkMid = getClimbableSurfaceYAt(
+          adjNextX,
+          activeZ,
+          world.getSmoothWalkSurfaceYMM(adjNextX),
+          solidObjects,
+          ant.id,
+          antRadZ,
+          world
+        );
+        const blkClimb = getAntClimbableStandY(
+          ant,
+          adjNextX,
+          activeZ,
+          world.getSmoothWalkSurfaceYMM(adjNextX),
+          solidObjects,
+          world
+        );
+        adjNextY = ant.y + clamp(Math.min(blkMid - effClearance, blkClimb) - ant.y, -6.2 * moveDt, 5.5 * moveDt);
+        if (world.isSolidMM(adjNextX, adjNextY)) {
+          const colIdx = clamp(world.mmToCellX(adjNextX), 0, world.surfaceY.length - 1);
+          adjNextY = Math.min(adjNextY, world.surfaceY[colIdx] - 0.15);
+        }
+        if (avoid.closestAnt) {
+          ant._feelerActive = true;
+          applyYieldCue(computeSensoryYieldCue(ant, avoid.closestAnt, dir, 0, this.ants, world, moveDt));
+        }
+      }
       if (
         approachingOpenMouth &&
         (ant.surfacePlane || 0) === 0 &&
         Math.abs(tgtZ - prevZ) > 0.6 &&
-        world.isOpenShaftMouthAt(prevX + dir * 2.0)
+        world.isOpenShaftMouthAt(prevX + dir * Math.max(2.0, step + 1.2))
       ) {
         const xyScale = Math.max(0.30, 1 - Math.abs(tgtZ - prevZ) * 0.22);
         adjNextX = prevX + (nextX - prevX) * xyScale;
@@ -9284,7 +9604,7 @@ export class Colony {
       ant.y = clamped.y;
       ant.z = clamped.z;
       if (clamped.blocked) {
-        ant.speed *= 0.25;
+        ant.speed *= Math.abs(ant.z - prevZ) > 0.05 ? 0.60 : 0.30;
         if (avoid) ant.targetZ = clamp(avoid.avoidZ, -zLim, zLim);
       }
       let pitchedSurfGlass = false;
@@ -9337,14 +9657,18 @@ export class Colony {
       const tgtGaster = pitchedSurfGlass ? ant.angle : gasterSlope;
       ant.headAngle = wrapAngle(prevHead + clamp(angleDiff(prevHead, tgtHead), -maxTurn * 1.4, maxTurn * 1.4));
       ant.gasterAngle = wrapAngle(prevGaster + clamp(angleDiff(prevGaster, tgtGaster), -maxTurn * 0.9, maxTurn * 0.9));
-      const movedDist = Math.hypot(ant.x - prevX, ant.y - prevY, approachingOpenMouth ? ant.z - prevZ : 0);
+      const movedDist = Math.hypot(
+        ant.x - prevX,
+        ant.y - prevY,
+        approachingOpenMouth || activeSidestepZ || (avoid && !avoid.holdOnly) ? ant.z - prevZ : 0
+      );
       ant.speed = Math.min(ant.speed, movedDist / Math.max(moveDt, 0.001));
       ant.legPhase += movedDist * legRate;
       if ((ant.state === ANT_STATE.RETURN_FOOD || ant.state === ANT_STATE.PATROL) && moveDt >= 0.05) {
         world.depositPheromone('home', ant.x, ant.y, 0.015);
       }
     } else {
-      // Underground 360° smooth steering with floor/wall hugging, two-way lane passing & fine feelers
+      // Underground 360° smooth steering with floor/wall hugging, two-way lane passing & sight/feelers
       let steerTargetX = gx;
       let steerTargetY = gy;
       const gLen = Math.hypot(gx - ant.x, gy - ant.y) || 1;
@@ -9352,43 +9676,43 @@ export class Colony {
       const dirY = (gy - ant.y) / gLen;
       const perpX = -dirY;
       const perpY = (gx - ant.x) / gLen;
+      const senseProfile = getAntSensoryProfile(ant, world, env, this._lastLightMode);
+      let glassAvoid = null;
+      let ugAvoid = null;
       let needsYield = false;
       let yieldPriorityBackoff = false;
       let yieldOtherOnBackGlass = false;
-      for (const other of this.ants) {
-        if (other.id === ant.id || other.state === ANT_STATE.DEAD) continue;
-        const dxO = other.x - ant.x;
-        const dyO = other.y - ant.y;
-        if (dxO * dxO + dyO * dyO > 6.5 * 6.5) continue;
-        const yieldZGap = ant.caste === CASTE.QUEEN || other.caste === CASTE.QUEEN ? 3.2 : 2.2;
-        if (Math.abs((other.z ?? 0) - (ant.z ?? 0)) > yieldZGap) continue;
-        const lateralDist = Math.abs(dxO * perpX + dyO * perpY);
-        const forwardDist = dxO * dirX + dyO * dirY;
-        if (lateralDist > 2.6 || forwardDist < -1.5) continue;
-        const oDirX = Math.cos(other.angle);
-        const oDirY = Math.sin(other.angle);
-        const oncoming = dirX * oDirX + dirY * oDirY < -0.25;
-        const slowOrQueen = other.speed < 0.5 || other.caste === CASTE.QUEEN;
-        if (oncoming || slowOrQueen) {
-          needsYield = true;
-          if (
-            oncoming &&
-            dxO * dxO + dyO * dyO < 3.2 * 3.2 &&
-            ant.caste !== CASTE.QUEEN &&
-            ant.carrying === CARRY.NONE &&
-            (other.caste === CASTE.QUEEN || other.carrying !== CARRY.NONE)
-          ) {
-            yieldPriorityBackoff = true;
-            yieldOtherOnBackGlass =
-              other.surfacePlane === 1 ||
-              (other.z ?? 0) < -2.5 ||
-              other.carrying === CARRY.SOIL ||
-              other.carrying === CARRY.CORPSE ||
-              other.carrying === CARRY.CHAFF;
+
+      if ((ant.surfacePlane || 0) !== 0) {
+        const perceived = perceiveNearbyAnts(ant, dirX, dirY, this.ants, world, senseProfile);
+        glassAvoid = computeGlassPlaneAvoidance(
+          ant,
+          Math.atan2(gy - ant.y, gx - ant.x),
+          dirX,
+          dirY,
+          perceived,
+          world,
+          senseProfile
+        );
+        if (glassAvoid) {
+          if (glassAvoid.feelerActive) ant._feelerActive = true;
+          const lookDist = Math.min(gLen, 5.0);
+          steerTargetX = ant.x + Math.cos(glassAvoid.steerAngle) * lookDist;
+          steerTargetY = ant.y + Math.sin(glassAvoid.steerAngle) * lookDist;
+          maxSpeed *= glassAvoid.speedScale;
+          if (glassAvoid.closestBlocker) {
+            applyYieldCue(
+              computeSensoryYieldCue(ant, glassAvoid.closestBlocker, dirX, dirY, this.ants, world, moveDt)
+            );
+            const steerDelta = angleDiff(Math.atan2(gy - ant.y, gx - ant.x), glassAvoid.steerAngle);
+            ant._senseHeadYawTarget = clamp(-(ant.surfacePlane || 1) * steerDelta * 0.55, -0.28, 0.28);
           }
-          break;
+          if (glassAvoid.wantDetachToSoil) {
+            ant.surfaceHoldTimer = 0;
+          }
         }
       }
+
       const aheadX = clamp(ant.x + dirX * 4.5, 3, WORLD.WIDTH_MM - 3);
       const aheadY = clamp(ant.y + dirY * 4.5, 4, WORLD.HEIGHT_MM - 4);
       const farAheadX = clamp(ant.x + dirX * 7.5, 3, WORLD.WIDTH_MM - 3);
@@ -9411,32 +9735,65 @@ export class Colony {
         ant.carrying === CARRY.NONE && (ant.state === ANT_STATE.HARVEST || ant.state === ANT_STATE.NECROPHORESIS)
           ? this._findNearestFoodNear(ant.targetX, ant.targetY, 3.5, false)
           : null;
-      const ugAvoid = computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, this.ants, world, ugTargetFoodObj);
-      let ugZDriftRate = 3.2;
-      if (ugAvoid) {
-        if (!ugAvoid.holdOnly) {
-          ant.targetZ = clamp(ugAvoid.avoidZ, -zLim, zLim);
-        } else {
-          ant.targetZ = ant.z ?? 0;
+      if ((ant.surfacePlane || 0) === 0) {
+        ugAvoid = computeObstacleAvoidanceZ(ant, dirX, dirY, solidObjects, this.ants, world, ugTargetFoodObj, {
+          env,
+          lightMode: this._lastLightMode,
+          profile: senseProfile,
+        });
+        if (ugAvoid?.feelerActive) {
+          ant._feelerActive = true;
         }
+        if (ugAvoid?.feelerBlockers?.length > 0) {
+          for (const fb of ugAvoid.feelerBlockers) {
+            applyYieldCue(
+              computeSensoryYieldCue(ant, fb, dirX, dirY, this.ants, world, moveDt)
+            );
+          }
+        }
+        if (ugAvoid?.closestAnt) {
+          applyYieldCue(
+            computeSensoryYieldCue(ant, ugAvoid.closestAnt, dirX, dirY, this.ants, world, moveDt)
+          );
+          if (ugAvoid.feelerActive || !ugAvoid.holdOnly) {
+            const zBias = ugAvoid.holdOnly
+              ? Math.sign(ugAvoid.closestAnt.dz || 0)
+              : Math.sign(ugAvoid.avoidZ - (ant.z ?? 0));
+            ant._senseHeadYawTarget = clamp(-zBias * 0.24 * (ant.facingLeft ? -1 : 1), -0.28, 0.28);
+          }
+        }
+        if (ugAvoid?.allZBlocked) {
+          needsYield = true;
+          if (
+            ugAvoid.closestAnt &&
+            ugAvoid.closestAnt.oncoming &&
+            ugAvoid.closestAnt.distXY < 3.4 &&
+            ant.caste !== CASTE.QUEEN &&
+            ant.carrying === CARRY.NONE &&
+            (ugAvoid.closestAnt.oIsQueen || ugAvoid.closestAnt.other.carrying !== CARRY.NONE)
+          ) {
+            yieldPriorityBackoff = true;
+            const o = ugAvoid.closestAnt.other;
+            yieldOtherOnBackGlass =
+              o.surfacePlane === 1 ||
+              (o.z ?? 0) < -2.5 ||
+              o.carrying === CARRY.SOIL ||
+              o.carrying === CARRY.CORPSE ||
+              o.carrying === CARRY.CHAFF;
+          }
+        }
+      }
+      let ugZDriftRate = 3.2;
+      if (ugAvoid && !ugAvoid.holdOnly) {
+        ant.targetZ = clamp(ugAvoid.avoidZ, -zLim, zLim);
         ugZDriftRate = 5.4 * ugAvoid.urgency;
       } else if (approachingVoid) {
-        const descEmpty =
-          ant.carrying === CARRY.NONE &&
-          Math.sin(ant.angle) > 0.65 &&
-          (ant.targetY ?? ant.y) - ant.y > 4.0;
-        ant.targetZ = isQueen
-          ? -4.4
-          : ant.carrying === CARRY.SOIL ||
-            ant.carrying === CARRY.CORPSE ||
-            ant.carrying === CARRY.CHAFF
-          ? -4.4
-          : descEmpty
-          ? 4.4
-          : (ant.z ?? 0) < 0
-          ? -4.4
-          : 4.4;
+        const voidPane = chooseBestGlassPane(ant, dirX, dirY, this.ants, world, senseProfile);
+        ant.targetZ = voidPane === 1 ? -4.4 : 4.4;
         ugZDriftRate = 9.0;
+      } else if (ugAvoid) {
+        ant.targetZ = ant.z ?? 0;
+        ugZDriftRate = 2.8;
       } else if ((ant._avoidZLockTimer || 0) > 0) {
         ugZDriftRate = 2.8;
       } else if (
@@ -9459,21 +9816,24 @@ export class Colony {
           ant.targetZ = rng.range(-3.0, 3.0);
         }
       }
-      if (needsYield) {
-        const off = 0.85;
+      if (needsYield && !glassAvoid) {
+        const localLen = Math.min(gLen, 5.5);
+        const off = 1.5;
         const clearDist = 2.2;
+        const baseX = ant.x + dirX * localLen;
+        const baseY = ant.y + dirY * localLen;
         const plusOpen =
           !world.isSolidMM(ant.x + perpX * clearDist, ant.y + perpY * clearDist) &&
-          !world.isSolidMM(gx + perpX * clearDist, gy + perpY * clearDist);
+          !world.isSolidMM(baseX + perpX * off, baseY + perpY * off);
         const minusOpen =
           !world.isSolidMM(ant.x - perpX * clearDist, ant.y - perpY * clearDist) &&
-          !world.isSolidMM(gx - perpX * clearDist, gy - perpY * clearDist);
+          !world.isSolidMM(baseX - perpX * off, baseY - perpY * off);
         if (plusOpen && (!minusOpen || ant.id % 2 === 0)) {
-          steerTargetX = gx + perpX * off;
-          steerTargetY = gy + perpY * off;
+          steerTargetX = baseX + perpX * off;
+          steerTargetY = baseY + perpY * off;
         } else if (minusOpen) {
-          steerTargetX = gx - perpX * off;
-          steerTargetY = gy - perpY * off;
+          steerTargetX = baseX - perpX * off;
+          steerTargetY = baseY - perpY * off;
         } else if (yieldPriorityBackoff) {
           ant.targetZ = yieldOtherOnBackGlass ? 3.6 : -3.6;
           maxSpeed *= 0.45;
@@ -9488,7 +9848,7 @@ export class Colony {
 
       let floorStandY = null;
       let verticalWallTargetX = null;
-      if (!reachingDigFace) {
+      if (!reachingDigFace && !glassAvoid) {
         if (Math.abs(Math.sin(baseDesired)) < 0.55) {
           // Horizontal / sloped tunnel & chamber floor-hugging
           const climbingToGoal = steerTargetY < ant.y - 0.55 || (usingDetour && gy < ant.y - 0.35);
@@ -9684,8 +10044,26 @@ export class Colony {
 
       const prevHead = ant.headAngle ?? ant.angle;
       const prevGaster = ant.gasterAngle ?? ant.angle;
-      ant.headAngle = wrapAngle(prevHead + clamp(angleDiff(prevHead, steer), -maxTurn * 1.4, maxTurn * 1.4));
-      ant.angle = wrapAngle(ant.angle + clamp(turnNeeded, -maxTurn, maxTurn));
+      const candHead = wrapAngle(prevHead + clamp(angleDiff(prevHead, steer), -maxTurn * 1.4, maxTurn * 1.4));
+      const candAng = wrapAngle(ant.angle + clamp(turnNeeded, -maxTurn, maxTurn));
+      const candGaster = wrapAngle(prevGaster + clamp(angleDiff(prevGaster, candAng), -maxTurn * 0.8, maxTurn * 0.8));
+      const glassMoveRotBlocked =
+        !isQueen &&
+        (ant.surfacePlane || 0) !== 0 &&
+        !wouldAntOverlapAt(ant, ant.x, ant.y, ant.z ?? 0, null, this.ants, null) &&
+        wouldAntOverlapAt(
+          { ...ant, angle: candAng, headAngle: candHead, gasterAngle: candGaster, _frameSync: null },
+          ant.x,
+          ant.y,
+          ant.z ?? 0,
+          null,
+          this.ants,
+          null
+        );
+      if (!glassMoveRotBlocked) {
+        ant.headAngle = candHead;
+        ant.angle = candAng;
+      }
       if (Math.abs(Math.sin(baseDesired)) < 0.65) {
         const wantLeft = Math.cos(ant.angle) < -0.32 ? true : Math.cos(ant.angle) > 0.32 ? false : ant.facingLeft;
         if (wantLeft !== ant.facingLeft && (ant._uTurnCooldown || 0) <= 0) {
@@ -9724,9 +10102,21 @@ export class Colony {
       const curUgZ = ant.z ?? 0;
       const tgtUgZ = clamp(ant.targetZ ?? curUgZ, -zLim, zLim);
       const urgentUgZ = Boolean(approachingVoid || (ugAvoid && !ugAvoid.holdOnly));
-      let maxUgDz = urgentUgZ
-        ? Math.min(ugZDriftRate * moveDt, Math.max(step * 0.78, 1.6 * moveDt))
-        : Math.min(ugZDriftRate * moveDt, Math.max(0.05 * moveDt, step * 0.45));
+      let maxUgDz =
+        ugAvoid && !ugAvoid.holdOnly
+          ? Math.min(0.45, Math.min(ugZDriftRate * moveDt, Math.max(step * 0.85, 3.2 * moveDt)))
+          : urgentUgZ
+          ? Math.min(ugZDriftRate * moveDt, Math.max(step * 0.78, 1.6 * moveDt))
+          : Math.min(ugZDriftRate * moveDt, Math.max(0.05 * moveDt, step * 0.45));
+      if (ugAvoid && !ugAvoid.holdOnly && ugAvoid.blockedForward && Math.abs(ugAvoid.avoidZ - curUgZ) > 0.28) {
+        if (ugAvoid.closestAnt && ugAvoid.closestAnt.fwd < 5.2) {
+          const sidestepScale = clamp(1 - Math.abs(ugAvoid.avoidZ - curUgZ) * 0.16, 0.50, 0.88);
+          const sdStep = Math.min(dGoal, Math.max(step, maxSpeed * 0.55 * moveDt) * sidestepScale);
+          nx = ant.x + Math.cos(ant.angle) * sdStep;
+          ny = ant.y + Math.sin(ant.angle) * sdStep;
+        }
+        maxUgDz = Math.min(0.45, Math.min(Math.max(ugZDriftRate, 6.2) * moveDt, maxSpeed * moveDt * 0.90));
+      }
       if (approachingVoid && (ant.surfacePlane || 0) === 0 && Math.abs(tgtUgZ - curUgZ) > 0.35) {
         const nearAx = clamp(ant.x + Math.cos(ant.angle) * 2.2, 3, WORLD.WIDTH_MM - 3);
         const nearAy = clamp(ant.y + Math.sin(ant.angle) * 2.2, 4, WORLD.HEIGHT_MM - 4);
@@ -9751,22 +10141,8 @@ export class Colony {
             world.hasSoilFootSupport(nx, ny, ant.angle, ant.facingLeft, clearance, s) ||
             hasSolidObjectFootSupport({ ...ant, x: nx, y: ny, z: nextUgZ }, solidObjects, clearance);
           if (!candSupported) {
-            const descEmpty =
-              ant.carrying === CARRY.NONE &&
-              Math.sin(ant.angle) > 0.65 &&
-              (ant.targetY ?? ant.y) - ant.y > 4.0;
-            const isRefuse =
-              ant.carrying === CARRY.SOIL ||
-              ant.carrying === CARRY.CORPSE ||
-              ant.carrying === CARRY.CHAFF;
-            const glassZ =
-              Math.abs(curUgZ) >= 0.4
-                ? (curUgZ >= 0 ? 4.4 : -4.4)
-                : isRefuse
-                ? -4.4
-                : descEmpty
-                ? 4.4
-                : (curUgZ >= 0 ? 4.4 : -4.4);
+            const edgePane = chooseBestGlassPane(ant, dirX, dirY, this.ants, world, senseProfile);
+            const glassZ = edgePane === 1 ? -4.4 : 4.4;
             const approachStep = Math.min(Math.max(maxSpeed * moveDt * 0.95, 0.35), 0.55);
             const slideZ = clamp(curUgZ + clamp(glassZ - curUgZ, -approachStep, approachStep), -4.4, 4.4);
             if (curHasSoil || hasSolidObjectFootSupport({ ...ant, z: slideZ }, solidObjects, clearance)) {
@@ -10684,12 +11060,21 @@ export class Colony {
           }
         }
         if (!clearedByGasterFlex && gInfo) {
-          const sdfDirs = [
-            [gInfo.avgNx, gInfo.avgNy],
-            [0, -1],
-            [gInfo.avgNx, 0],
-            [0, gInfo.avgNy],
-          ];
+          const sdfDirs =
+            (ant.surfacePlane || 0) !== 0
+              ? [
+                  [gInfo.avgNx, gInfo.avgNy],
+                  [Math.cos(ant.angle), Math.sin(ant.angle)],
+                  [0, -1],
+                  [gInfo.avgNx, 0],
+                  [0, gInfo.avgNy],
+                ]
+              : [
+                  [gInfo.avgNx, gInfo.avgNy],
+                  [0, -1],
+                  [gInfo.avgNx, 0],
+                  [0, gInfo.avgNy],
+                ];
           const sdfDists = isQueen ? [0.3, 0.6, 1.0, 1.5, 2.0] : [0.25, 0.5, 0.85, 1.25];
           const prevX = ant.x;
           const prevY = ant.y;
@@ -10771,11 +11156,15 @@ export class Colony {
       if (world.isSolidMM(pts.headX, pts.headY) || this._isGasterSolid(pts, world)) {
         const tryGasterFlex = (ang, ha) => {
           const p0 = this.getAntSegmentPoints(ant, ang, ha, ant.gasterAngle);
-          if (!this._isGasterSolid(p0, world)) return ant.gasterAngle;
+          if (!this._isGasterSolid(p0, world) && isDishClearForPose(ant.x, ant.y, ang, ha, ant.gasterAngle)) {
+            return ant.gasterAngle;
+          }
           for (const off of [0.16, -0.16, 0.34, -0.34, 0.54, -0.54, 0.72, -0.72]) {
             const testGa = wrapAngle(ang + off);
             const pf = this.getAntSegmentPoints(ant, ang, ha, testGa);
-            if (!this._isGasterSolid(pf, world)) return testGa;
+            if (!this._isGasterSolid(pf, world) && isDishClearForPose(ant.x, ant.y, ang, ha, testGa)) {
+              return testGa;
+            }
           }
           return null;
         };
@@ -10862,7 +11251,7 @@ export class Colony {
                 // Smooth partial alignment or immediate clearance if needed
                 const blend = wrapAngle(ant.angle + angleDiff(ant.angle, testA) * 0.45);
                 const pb = this.getAntSegmentPoints(ant, blend, blend, blend);
-                if (!world.isSolidMM(pb.headX, pb.headY) && !this._isGasterSolid(pb, world)) {
+                if (!world.isSolidMM(pb.headX, pb.headY) && !this._isGasterSolid(pb, world) && isDishClearForPose(ant.x, ant.y, blend, blend, blend)) {
                   ant.angle = blend;
                   ant.headAngle = blend;
                   ant.gasterAngle = blend;
@@ -11057,13 +11446,19 @@ export class Colony {
     ant.fz = fr.fz;
 
     const sf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
+    const prevSenseHY = Number.isFinite(ant._senseHeadYaw) ? ant._senseHeadYaw : 0;
+    const tgtSenseHY = Number.isFinite(ant._senseHeadYawTarget) ? ant._senseHeadYawTarget : 0;
+    ant._senseHeadYaw = prevSenseHY + (tgtSenseHY - prevSenseHY) * Math.min(1, Math.max(0.01, moveDt) * 4.5);
+    if (Math.abs(ant._senseHeadYaw) < 0.005) ant._senseHeadYaw = 0;
+
     if (sf !== 0) {
       ant.headYaw = clamp(-sf * angleDiff(ant.angle || 0, ant.headAngle ?? (ant.angle || 0)), -0.58, 0.58);
       ant.gasterYaw = clamp(-sf * angleDiff(ant.angle || 0, ant.gasterAngle ?? (ant.angle || 0)), -0.70, 0.70);
       ant.headPitch = 0;
       ant.gasterPitch = 0;
     } else {
-      ant.headYaw = 0;
+      const candHY = Math.abs(fr.nz) < 0.25 ? clamp(ant._senseHeadYaw, -0.32, 0.32) : 0;
+      ant.headYaw = candHY;
       ant.gasterYaw = 0;
       const flip = ant.facingLeft ? -1 : 1;
       const baseHeadP = clamp(angleDiff(ant.angle || 0, ant.headAngle ?? (ant.angle || 0)) * flip, -0.58, 0.58);
@@ -11100,6 +11495,13 @@ export class Colony {
       } else {
         ant.headPitch = baseHeadP;
         ant.gasterPitch = baseGasterP;
+      }
+      if (candHY !== 0) {
+        stampFrameSync(ant);
+        const hSp = getAntBodySpheres(ant)[0];
+        if (world.isSolidMM(hSp.x, hSp.y)) {
+          ant.headYaw = 0;
+        }
       }
     }
     stampFrameSync(ant);
@@ -11155,47 +11557,17 @@ export class Colony {
 
     const curZ = ant.z ?? 0;
     const dishBox = getWaterDishBox(world);
-    const pickPane = (isCrossing) => {
+    const pickPane = () => {
       if (isQueen) return 1;
-      if (isCrossing || ant.y <= surfHere + 1.5) {
-        let backNear = 0;
-        let frontNear = 0;
-        for (const o of this.ants) {
-          if (o.id === ant.id || o.state === ANT_STATE.DEAD) continue;
-          if (Math.abs(o.x - ant.x) < 5.5 && Math.abs(o.y - ant.y) < 3.0) {
-            if (o.surfacePlane === 1) backNear++;
-            else if (o.surfacePlane === -1) frontNear++;
-          }
-        }
-        if (backNear > frontNear) return -1;
-        if (frontNear > backNear) return 1;
-        return curZ >= 0 ? -1 : 1;
-      }
-      if (Math.abs(curZ) >= 1.2) return curZ >= 0 ? -1 : 1;
-      if (
-        ant.carrying !== CARRY.SOIL &&
-        ant.carrying !== CARRY.CORPSE &&
-        ant.carrying !== CARRY.CHAFF
-      ) {
-        const descendingEmpty =
-          ant.carrying === CARRY.NONE &&
-          Math.sin(ant.angle) > 0.65 &&
-          (ant.targetY ?? ant.y) - ant.y > 4.0;
-        if (descendingEmpty) return -1;
-        if (Math.abs(curZ) >= 1.5) return curZ >= 0 ? -1 : 1;
-        let backNear = 0;
-        let frontNear = 0;
-        for (const o of this.ants) {
-          if (o.id === ant.id || o.state === ANT_STATE.DEAD) continue;
-          if (Math.abs(o.x - ant.x) < 5.5 && Math.abs(o.y - ant.y) < 3.0) {
-            if (o.surfacePlane === 1) backNear++;
-            else if (o.surfacePlane === -1) frontNear++;
-          }
-        }
-        if (curZ >= 0) return frontNear > backNear + 1 ? 1 : -1;
-        return backNear > frontNear + 1 ? -1 : 1;
-      }
-      return 1;
+      const prof = getAntSensoryProfile(ant, world, null, this._lastLightMode);
+      return chooseBestGlassPane(
+        ant,
+        Math.cos(ant.angle || 0),
+        Math.sin(ant.angle || 0),
+        this.ants,
+        world,
+        prof
+      );
     };
 
     if (!hasSoil) {
@@ -11258,16 +11630,16 @@ export class Colony {
       const prefZ = nextPlane === 1 ? -4.4 : 4.4;
       const isUnderground = ant.y > surfHere + 1.5;
       let nearbyAntCount = 0;
-      if (!isQueen && isUnderground && solidObjects && solidObjects.length > 0 && Math.abs(prefZ - curZ) > 0.95) {
+      if (isUnderground && solidObjects && solidObjects.length > 0 && Math.abs(prefZ - curZ) > 0.55) {
         for (const o of this.ants) {
           if (o.id === ant.id || o.state === ANT_STATE.DEAD) continue;
-          if (Math.abs(o.x - ant.x) < 9.5 && Math.abs(o.y - ant.y) < 7.5) {
+          if (Math.abs(o.x - ant.x) < 10.5 && Math.abs(o.y - ant.y) < 8.5) {
             nearbyAntCount++;
-            if (nearbyAntCount >= 3) break;
+            if (nearbyAntCount >= 2) break;
           }
         }
       }
-      if (nearbyAntCount >= 3) {
+      if (nearbyAntCount >= 2) {
         if (allowRevert && ant._stepStart) {
           const st = ant._stepStart;
           const stSup =
@@ -11326,7 +11698,7 @@ export class Colony {
           })
         ) {
           ant.z = stepZ;
-        } else {
+        } else if (!isQueen) {
           const dropY = ant.y + 0.35;
           if (
             !world.isSolidMM(ant.x, dropY) &&
@@ -11443,7 +11815,7 @@ export class Colony {
               ant._needsGlassZLock = saved.lock;
             }
           }
-          if (isUnderground) {
+          if (isUnderground && !(solidObjects && solidObjects.length > 0 && Math.abs(prefZ - curZ) > 0.90)) {
             const landOffsets = [
               [0.6, 0], [-0.6, 0], [0, -0.6], [0, 0.6],
               [0.7, -0.7], [-0.7, -0.7], [0.7, 0.7], [-0.7, 0.7],
@@ -11596,7 +11968,7 @@ export class Colony {
       ant.surfaceHoldTimer = Math.max(ant.surfaceHoldTimer || 0, 0.45);
       ant.targetZ = nextPlane === 1 ? -4.4 : 4.4;
       ant.z = ant.targetZ;
-    } else if (crossingMouthHoriz) {
+    } else if (crossingMouthHoriz && (ant.turnProgress ?? -1) < 0) {
       if (ant.surfacePlane === 1 || ant.surfacePlane === -1) {
         ant.surfaceHoldTimer = Math.max(ant.surfaceHoldTimer || 0, 0.45);
         ant.targetZ = ant.surfacePlane === 1 ? -4.4 : 4.4;

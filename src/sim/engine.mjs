@@ -203,6 +203,9 @@ export class SimulationEngine {
     if (a.surfacePlane === 1 || a.surfacePlane === -1) {
       packed.sf = a.surfacePlane;
     }
+    if (a._feelerActive && (a.pauseKind || 0) === 0 && a.state !== 'EXCAVATE_DIG' && a.state !== 'TROPHALLAXIS') {
+      packed.fe = 1;
+    }
     const fr = getAntFrameReadOnly(a);
     const q = frameToThreeQuat(fr.fx, fr.fy, fr.fz, fr.nx, fr.ny, fr.nz);
     packed.q = [
