@@ -1593,7 +1593,9 @@ export class Colony {
       } else if (!antSurface && tgtSurface) {
         const entX = world.entranceX;
         const entY = world.getNaturalSurfaceYMM(entX) - 0.8;
-        const airPts = world.findAirPath(ant.x, ant.y, entX, entY, 42, 6500, bodyClr);
+        const airPts =
+          world.findAirPath(ant.x, ant.y, entX, entY, 42, 6500, bodyClr) ||
+          world.findAirPath(ant.x, ant.y, entX, entY, 42, 6500, 0);
         if (airPts) {
           ant.detourPoints = airPts;
           ant.waypointIds = ['surface_entry'];
@@ -1626,15 +1628,36 @@ export class Colony {
       }
     }
 
-    if (forceAirGrid && antSurface && !tgtSurface) {
+    if (antSurface && !tgtSurface) {
       const entX = world.entranceX;
-      const entY = world.getNaturalSurfaceYMM(entX) + 1.5;
-      const airPts = world.findAirPath(entX, entY, tx, ty, 42, 6500, bodyClr);
+      const natEntY = world.getNaturalSurfaceYMM(entX);
+      const airPts =
+        world.findAirPath(entX, natEntY + 1.5, tx, ty, 42, 6500, bodyClr) ||
+        world.findAirPath(entX, natEntY + 1.5, tx, ty, 42, 6500, 0);
       if (airPts) {
-        ant.detourPoints = [{ x: entX, y: world.getNaturalSurfaceYMM(entX) - 0.8 }, ...airPts];
+        ant.detourPoints = [{ x: entX, y: natEntY - 0.8 }, ...airPts];
         ant.waypointIds = null;
         return;
       }
+      ant.waypointIds = null;
+      ant._pathUnreachable = true;
+      return;
+    }
+
+    if (!antSurface && tgtSurface) {
+      const entX = world.entranceX;
+      const natEntY = world.getNaturalSurfaceYMM(entX);
+      const airPts =
+        world.findAirPath(ant.x, ant.y, entX, natEntY - 0.8, 42, 6500, bodyClr) ||
+        world.findAirPath(ant.x, ant.y, entX, natEntY - 0.8, 42, 6500, 0);
+      if (airPts) {
+        ant.detourPoints = airPts;
+        ant.waypointIds = ['surface_entry'];
+        return;
+      }
+      ant.waypointIds = null;
+      ant._pathUnreachable = true;
+      return;
     }
 
     const fallbackPts =
@@ -4525,9 +4548,10 @@ export class Colony {
               WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4
             );
             const tx = this._keepClearOfWaterDishX(rawX, world, 2.4);
-            this._setDestination(ant, tx, world.getSurfaceYMM(tx) - 0.8, world);
+            const ty = world.getSurfaceYMM(tx) - 0.8;
+            this._setDestination(ant, tx, ty, world);
             ant.patrolPhase = 1;
-            ant.stateTimer = rng.range(14, 26);
+            ant.stateTimer = Math.max(rng.range(14, 26), dist(ant.x, ant.y, tx, ty) / 2.6 + 10);
           } else {
             ant.patrolPhase = 2;
             const destChamber = royal || world.chambers[0] || null;
@@ -5143,11 +5167,25 @@ export class Colony {
             if (nearEntrance) {
               const tDir = this._chooseTrailDirectionFromEntrance(world, rng);
               if (tDir !== 0) {
-                ant._trailFollowDir = tDir;
-                this.stats.trailRecruits++;
-                const nx = this._keepClearOfWaterDishX(world.entranceX + tDir * rng.range(22, 30), world, 2.2);
-                this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
-                ant.stateTimer = rng.range(16, 28);
+                const chosenTrail = this._sampleSurfaceTrailSide(world, tDir);
+                if (chosenTrail >= BIO.TRAIL_FOLLOW_THRESHOLD * 0.6) {
+                  ant._trailFollowDir = tDir;
+                  this.stats.trailRecruits++;
+                  const nx = this._keepClearOfWaterDishX(world.entranceX + tDir * rng.range(22, 30), world, 2.2);
+                  this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
+                  ant.stateTimer = rng.range(16, 28);
+                } else {
+                  ant._trailFollowDir = 0;
+                  if (Math.abs(ant.targetX - world.entranceX) < 18) {
+                    const nx = this._keepClearOfWaterDishX(
+                      clamp(world.entranceX + tDir * rng.range(28, 75), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4),
+                      world,
+                      2.2
+                    );
+                    this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
+                    ant.stateTimer = rng.range(16, 32);
+                  }
+                }
               }
             } else {
               const tHere = world.getPheromone('trail', ant.x, world.getSurfaceYMM(ant.x));
@@ -5172,14 +5210,24 @@ export class Colony {
             const x2 = clamp(ant.x + dir * 11, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
             const t1 = world.getPheromone('trail', x1, world.getSurfaceYMM(x1));
             const t2 = world.getPheromone('trail', x2, world.getSurfaceYMM(x2));
-            if (Math.max(t1, t2) > BIO.TRAIL_FOLLOW_THRESHOLD) {
+            let tAhead = Math.max(t1, t2);
+            if ((ant.x - world.entranceX) * dir < 14) {
+              const x3 = clamp(world.entranceX + dir * 10, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
+              const x4 = clamp(world.entranceX + dir * 18, WORLD.WALL_MARGIN_MM + 2, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2);
+              tAhead = Math.max(
+                tAhead,
+                world.getPheromone('trail', x3, world.getSurfaceYMM(x3)),
+                world.getPheromone('trail', x4, world.getSurfaceYMM(x4))
+              );
+            }
+            if (tAhead > BIO.TRAIL_FOLLOW_THRESHOLD) {
               const targetNotOutward = Math.sign(ant.targetX - ant.x) !== dir;
               if (Math.abs(ant.targetX - ant.x) < 10 || targetNotOutward) {
                 const nx = this._keepClearOfWaterDishX(ant.x + dir * rng.range(18, 26), world, 2.2);
                 this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
                 ant.stateTimer = rng.range(14, 24);
               }
-            } else {
+            } else if (Math.abs(ant.x - world.entranceX) >= 18) {
               // Reached far tip of pheromone trail: switch to short local search
               ant._trailFollowDir = 0;
               ant._trailEndSearchX = ant.x;
@@ -5187,6 +5235,18 @@ export class Colony {
               const nx = this._keepClearOfWaterDishX(ant._trailEndSearchX + rng.range(-12, 12), world, 2.2);
               this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
               ant.stateTimer = rng.range(8, 14);
+            } else {
+              // Avoid trapping local search on top of the entrance when trail fades or was empty on this side
+              ant._trailFollowDir = 0;
+              ant._trailEndSearchX = null;
+              ant._trailSearchTimer = 0;
+              const nx = this._keepClearOfWaterDishX(
+                clamp(world.entranceX + dir * rng.range(30, 80), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4),
+                world,
+                2.2
+              );
+              this._setDestination(ant, nx, world.getSurfaceYMM(nx) - 0.8, world);
+              ant.stateTimer = rng.range(16, 32);
             }
           }
         }
@@ -5222,9 +5282,14 @@ export class Colony {
           } else {
             const tDir = this._chooseTrailDirectionFromEntrance(world, rng);
             if (tDir !== 0 && (needsSurfaceLaunch || Math.abs(ant.x - world.entranceX) <= 12)) {
-              ant._trailFollowDir = tDir;
-              this.stats.trailRecruits++;
-              nx = clamp(world.entranceX + tDir * rng.range(22, 30), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+              if (this._sampleSurfaceTrailSide(world, tDir) >= BIO.TRAIL_FOLLOW_THRESHOLD * 0.6) {
+                ant._trailFollowDir = tDir;
+                this.stats.trailRecruits++;
+                nx = clamp(world.entranceX + tDir * rng.range(22, 30), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+              } else {
+                ant._trailFollowDir = 0;
+                nx = clamp(world.entranceX + tDir * rng.range(28, 85), WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
+              }
             } else {
               // Pick a fresh foraging stretch (lightly biased by Dufour's gland home trunk odor near entrance)
               let dir = rng.chance(0.5) ? 1 : -1;
@@ -8335,8 +8400,16 @@ export class Colony {
       }
       const pt = ant.detourPoints[0];
       const dPt = dist(ant.x, ant.y, pt.x, pt.y);
+      const antOnTopSurf = ant.y <= world.getSurfaceYMM(ant.x) + 2.0;
+      const ptOnTopSurf = pt.y <= world.getSurfaceYMM(pt.x) + 1.5;
+      const horizPopSurfDetour =
+        antOnTopSurf &&
+        ptOnTopSurf &&
+        Math.abs(ant.x - pt.x) < (isQueen ? 1.2 : 1.1) &&
+        Math.abs(ant.y - pt.y) < 3.5;
       const canPopDetour =
         dPt < (isQueen ? 0.95 : 1.1) ||
+        horizPopSurfDetour ||
         (dPt < 2.2 &&
           (ant.detourPoints.length === 1 ||
             world.hasClearCorridor(ant.x, ant.y, ant.detourPoints[1].x, ant.detourPoints[1].y, bodyClr)));
@@ -9075,14 +9148,14 @@ export class Colony {
           gx = entryX;
           gy = world.getSurfaceYMM(entryX) - clearance;
         }
-      } else if (!antOnSurface && goalOnSurface && ant.y > natEntY + 0.5) {
+      } else if (!antOnSurface && goalOnSurface && (ant.y > natEntY + 0.5 || ant.y > surfaceHere + 1.1)) {
         const rawExitX = hasCarvedMouth
           ? ant.x <= world.entranceX
             ? clamp(lips.leftLipX + clearance + 0.35, lips.leftLipX + 0.5, world.entranceX)
             : clamp(lips.rightLipX - clearance - 0.35, world.entranceX, lips.rightLipX - 0.5)
           : world.entranceX;
         gx = hasCarvedMouth ? clearLipX(rawExitX) : world.entranceX;
-        gy = natEntY - clearance;
+        gy = Math.min(natEntY, world.getSurfaceYMM(gx)) - clearance;
       }
     }
 
@@ -10603,7 +10676,11 @@ export class Colony {
     const isQueen = ant.caste === CASTE.QUEEN;
     ant._loopClock = (ant._loopClock || 0) + moveDt;
 
-    if (dGoal < (isQueen ? 3.5 : 2.5)) {
+    const hasIntermediate = Boolean(
+      (ant.detourPoints && ant.detourPoints.length > 0) ||
+        (ant.waypointIds && ant.waypointIds.length > 0)
+    );
+    if (!hasIntermediate && dGoal < (isQueen ? 3.5 : 2.5)) {
       ant._loopStage = 0;
       ant._stuckCount = 0;
       ant._escapeAttempted = false;
@@ -13003,6 +13080,17 @@ export class Colony {
         dist(ant.x, ant.y, ant.targetX, ant.targetY) > 10
       ) {
         needsReplan = true;
+      } else if (
+        ant.y <= world.getSurfaceYMM(ant.x) + 2.0 &&
+        ant.targetY > world.getSurfaceYMM(ant.targetX) + 2.2 &&
+        dist(ant.x, ant.y, ant.targetX, ant.targetY) > 10
+      ) {
+        needsReplan = true;
+      }
+
+      if (ant._trailEndSearchX !== null && Math.abs(ant._trailEndSearchX - world.entranceX) < 18) {
+        ant._trailEndSearchX = null;
+        ant._trailSearchTimer = 0;
       }
 
       if (needsReplan) {

@@ -835,3 +835,143 @@ test('Founding colony exploration continuity & entrance-mouth smoothness (seed 4
   assert.ok(maxZeroForageStreakSec < 25, `expected maxZeroForageStreakSec < 25, got ${maxZeroForageStreakSec}`);
   assert.ok(farExploreSamples > 0, `expected farExploreSamples > 0, got ${farExploreSamples}`);
 });
+
+test('Curved/disconnected chamber shaftNodes + tall spoil crater: workers leave royal chamber, harvest distant food, and never freeze on sky detours', () => {
+  const nowDay = new Date('2026-12-29T16:09:00Z');
+  const engine = new SimulationEngine({ seed: 888 });
+  engine.initNewColony(888);
+  const { world, colony, rng } = engine;
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 58, 4.0, rng, true);
+  const royal = world.carveChamber('royal', entX - 24, entY + 34, 15, 5.5, false);
+  world._carveTunnelSegment(entX, entY + 28, royal.x + 8, royal.y, 3.8, rng, false);
+  const granary = world.carveChamber('granary', entX + 26, entY + 24, 16, 5.5, false);
+  world._carveTunnelSegment(entX, entY + 22, granary.x - 8, granary.y, 3.8, rng, false);
+  for (let i = 0; i < 900; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    world.depositSpoilGrain(entX + side * (5 + (i % 34) + rng.range(-2, 2)), 24);
+  }
+  world.relaxSpoilSlopes(40, false);
+  world.recomputeSurfaceProfile();
+  // Straight-line-broken shaftNodes simulating curved / rock-dodging chamber necks
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 's1', x: entX, y: entY + 14, parentId: 'surface_entry' },
+    { id: 's2', x: entX, y: entY + 28, parentId: 's1' },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 's2' },
+    { id: 'node_ch_2', x: granary.x, y: granary.y, parentId: 's2' },
+  ];
+  colony.digTips = [];
+  const queen = colony.getQueen();
+  queen.x = royal.x;
+  queen.y = world.getChamberFloorYMM(royal, royal.x) - 0.95;
+  queen.targetX = queen.x;
+  queen.targetY = queen.y;
+  queen.state = ANT_STATE.REST;
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  workers.forEach((w, i) => {
+    w.x = royal.x + ((i % 5) - 2) * 2.5;
+    w.y = world.getChamberFloorYMM(royal, w.x) - 0.8;
+    w.state = ANT_STATE.REST;
+    w.stateTimer = 2 + i;
+    w.surfacePlane = 0;
+    w.z = ((i % 5) - 2) * 1.4;
+  });
+  engine.feed(FOOD_TYPE.PROTEIN, entX - 75);
+  engine.feed(FOOD_TYPE.PROTEIN, entX - 72);
+  engine.feed(FOOD_TYPE.SEEDS, entX - 50);
+  colony.sanitizeLoadedState(world);
+
+  const detourAnchor = new Map();
+  let frozenDetourAnts = 0;
+  let maxLeft = 0;
+  let maxRight = 0;
+  for (let sec = 1; sec <= 180; sec++) {
+    for (let k = 0; k < 10; k++) {
+      engine.step(0.1, nowDay);
+    }
+    const err = checkNoOverlaps(colony, world, sec, 'crater-broken-graph');
+    assert.equal(err, null, err || '');
+    for (const w of workers) {
+      const onSurf = w.y <= world.getSurfaceYMM(w.x) + 2.5;
+      if (onSurf) {
+        if (entX - w.x > maxLeft) maxLeft = entX - w.x;
+        if (w.x - entX > maxRight) maxRight = w.x - entX;
+      }
+      if (onSurf && w.detourPoints && w.detourPoints.length > 0) {
+        const prev = detourAnchor.get(w.id);
+        if (!prev || Math.hypot(w.x - prev.x, w.y - prev.y) >= 0.1) {
+          detourAnchor.set(w.id, { x: w.x, y: w.y, sec });
+        } else if (sec - prev.sec >= 5) {
+          frozenDetourAnts++;
+        }
+      } else {
+        detourAnchor.delete(w.id);
+      }
+    }
+  }
+  const surfFood = colony.food.filter((f) => !f.stored).length;
+  assert.equal(frozenDetourAnts, 0, `expected 0 frozen surface sky-detour ants, got ${frozenDetourAnts}`);
+  assert.ok(surfFood <= 6, `expected active foraging to harvest food (surfFood <= 6), got ${surfFood}`);
+  assert.ok(maxLeft >= 65, `expected workers to reach left patch (maxLeft >= 65), got ${maxLeft.toFixed(1)}`);
+  assert.ok(maxRight >= 35, `expected workers to explore right of crater (maxRight >= 35), got ${maxRight.toFixed(1)}`);
+});
+
+test('Entrance trail-end guard: foragers do not trap in local search at entrance when trail is one-sided or fades near entrance', () => {
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const { rng, world, colony } = makeStarter(9205);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 24, 4.0, rng, false);
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+  // Short trail only on the left side (dx = 2..12 mm)
+  for (let dx = 2; dx <= 12; dx += 2) {
+    world.depositPheromone('trail', entX - dx, world.getSurfaceYMM(entX - dx), 0.55);
+  }
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const scouts = workers.slice(0, 4);
+  parkUnused(colony, world, scouts.map((w) => w.id));
+  const startOffsets = [-4, 6, -2, 8];
+  scouts.forEach((w, i) => {
+    const x = entX + startOffsets[i];
+    w.x = x;
+    w.y = world.getSurfaceYMM(x) - 0.8;
+    w.z = (i - 1.5) * 2.1;
+    w.surfacePlane = 0;
+    w.angle = i % 2 === 0 ? Math.PI : 0;
+    w.facingLeft = i % 2 === 0;
+    w.state = ANT_STATE.FORAGE;
+    w.stateTimer = 0.2;
+    w.memoryFoodX = null;
+    w.memoryFoodStrength = 0;
+    w._trailFollowDir = 0;
+    w._trailEndSearchX = null;
+    w._trailSearchTimer = 0;
+    w.targetX = w.x;
+    w.targetY = w.y;
+    w.greetCooldown = 999;
+  });
+
+  const maxDist = new Map(scouts.map((w) => [w.id, 0]));
+  for (let t = 0; t < 500; t++) {
+    colony.step(world, 0.05, rng, env);
+    for (const w of scouts) {
+      if (w._trailEndSearchX !== null && w._trailEndSearchX !== undefined) {
+        assert.ok(
+          Math.abs(w._trailEndSearchX - entX) >= 18,
+          `t=${t} ant #${w.id} trapped _trailEndSearchX=${w._trailEndSearchX.toFixed(1)} near entX=${entX.toFixed(1)}`
+        );
+      }
+      const d = Math.abs(w.x - entX);
+      if (d > maxDist.get(w.id)) maxDist.set(w.id, d);
+    }
+  }
+  for (const w of scouts) {
+    assert.ok(
+      maxDist.get(w.id) >= 22,
+      `expected scout #${w.id} to move clear of entrance (maxDist >= 22), got ${maxDist.get(w.id).toFixed(1)}`
+    );
+  }
+});
