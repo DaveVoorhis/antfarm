@@ -56,7 +56,9 @@ export class TerrainMaps {
     this.soilType = new Uint8Array(gridW * gridH);
     this.soilVariant = new Uint8Array(gridW * gridH);
     this.moisture = new Uint8Array(fieldW * fieldH);
+    this.rawSurfaceGy = new Int16Array(gridW);
     this.surfaceGy = new Int16Array(gridW);
+    this.openMouthDip = new Float32Array(gridW);
 
     this.textures = generateMineralTextures();
 
@@ -144,6 +146,7 @@ export class TerrainMaps {
     for (; gy < this.gridH; gy++) {
       if (this.soilType[gy * w + gx] !== SOIL.AIR) break;
     }
+    this.rawSurfaceGy[gx] = gy;
     this.surfaceGy[gx] = gy;
   }
 
@@ -159,32 +162,96 @@ export class TerrainMaps {
 
   _bridgeEntranceMouth() {
     const entGx = Math.round(this.entranceX * 2);
+    const scanStart = Math.max(2, entGx - 28);
+    const scanEnd = Math.min(this.gridW - 3, entGx + 28);
+    const prevLen = scanEnd - scanStart + 1;
+    const prevSurf = new Int16Array(prevLen);
+    const prevDip = new Float32Array(prevLen);
+    for (let gx = scanStart; gx <= scanEnd; gx++) {
+      const i = gx - scanStart;
+      prevSurf[i] = this.surfaceGy[gx];
+      prevDip[i] = this.openMouthDip[gx];
+      this.surfaceGy[gx] = this.rawSurfaceGy[gx];
+      this.openMouthDip[gx] = 0;
+    }
+
     const medianOf = (arr) => {
       arr.sort((a, b) => a - b);
       const mid = arr.length >> 1;
       return arr.length % 2 === 1 ? arr[mid] : Math.round((arr[mid - 1] + arr[mid]) * 0.5);
     };
     const leftSamples = [];
-    for (let gx = Math.max(0, entGx - 22); gx <= Math.max(0, entGx - 10); gx++) {
-      leftSamples.push(this._findNaturalSurfaceGy(gx));
+    for (let gx = Math.max(0, entGx - 26); gx <= Math.max(0, entGx - 12); gx++) {
+      const ny = this._findNaturalSurfaceGy(gx);
+      if (ny < this.gridH - 2) leftSamples.push(ny);
     }
     const rightSamples = [];
-    for (let gx = Math.min(this.gridW - 1, entGx + 10); gx <= Math.min(this.gridW - 1, entGx + 22); gx++) {
-      rightSamples.push(this._findNaturalSurfaceGy(gx));
+    for (let gx = Math.min(this.gridW - 1, entGx + 12); gx <= Math.min(this.gridW - 1, entGx + 26); gx++) {
+      const ny = this._findNaturalSurfaceGy(gx);
+      if (ny < this.gridH - 2) rightSamples.push(ny);
     }
-    const leftRef = Math.max(0, entGx - 16);
-    const rightRef = Math.min(this.gridW - 1, entGx + 16);
-    const leftY = leftSamples.length > 0 ? medianOf(leftSamples) : this.surfaceGy[leftRef];
-    const rightY = rightSamples.length > 0 ? medianOf(rightSamples) : this.surfaceGy[rightRef];
-    const minGx = Math.max(0, entGx - 14);
-    const maxGx = Math.min(this.gridW - 1, entGx + 14);
-    for (let gx = minGx; gx <= maxGx; gx++) {
+    const leftRef = Math.max(0, entGx - 19);
+    const rightRef = Math.min(this.gridW - 1, entGx + 19);
+    const leftNat = leftSamples.length > 0 ? medianOf(leftSamples) : this.rawSurfaceGy[leftRef];
+    const rightNat = rightSamples.length > 0 ? medianOf(rightSamples) : this.rawSurfaceGy[rightRef];
+    const baseLineGy = (gx) => {
       const t = (gx - leftRef) / Math.max(1, rightRef - leftRef);
-      const bridgeGy = Math.round(leftY + (rightY - leftY) * Math.max(0, Math.min(1, t)));
-      if (this.surfaceGy[gx] > bridgeGy + 1) {
-        this.surfaceGy[gx] = bridgeGy;
+      return leftNat + (rightNat - leftNat) * Math.max(0, Math.min(1, t));
+    };
+
+    let gx = scanStart;
+    while (gx <= scanEnd) {
+      if (this.rawSurfaceGy[gx] > Math.round(baseLineGy(gx)) + 1) {
+        const runL = gx;
+        while (gx <= scanEnd && this.rawSurfaceGy[gx] > Math.round(baseLineGy(gx)) + 1) {
+          gx++;
+        }
+        const runR = gx - 1;
+        const lipL = Math.max(0, runL - 1);
+        const lipR = Math.min(this.gridW - 1, runR + 1);
+        const natL = this._findNaturalSurfaceGy(lipL);
+        const natR = this._findNaturalSurfaceGy(lipR);
+        const leftLipGy = Math.max(this.rawSurfaceGy[lipL], natL < this.gridH ? natL : Math.round(baseLineGy(lipL)));
+        const rightLipGy = Math.max(this.rawSurfaceGy[lipR], natR < this.gridH ? natR : Math.round(baseLineGy(lipR)));
+
+        for (let x = runL; x <= runR; x++) {
+          const u = (x - lipL) / Math.max(1, lipR - lipL);
+          const bridgeGy = Math.round(leftLipGy + (rightLipGy - leftLipGy) * u);
+          if (this.rawSurfaceGy[x] > bridgeGy + 1) {
+            this.surfaceGy[x] = bridgeGy;
+            const depthFactor = Math.min(1, (this.rawSurfaceGy[x] - bridgeGy) / 4);
+            this.openMouthDip[x] = Math.sin(u * Math.PI) * 0.75 * depthFactor;
+          }
+        }
+      } else {
+        gx++;
       }
     }
+
+    let chMinGx = this.gridW;
+    let chMaxGx = -1;
+    let chMinGy = this.gridH;
+    let chMaxGy = -1;
+    for (let x = scanStart; x <= scanEnd; x++) {
+      const i = x - scanStart;
+      if (this.surfaceGy[x] !== prevSurf[i] || Math.abs(this.openMouthDip[x] - prevDip[i]) > 1e-4) {
+        if (x < chMinGx) chMinGx = x;
+        if (x > chMaxGx) chMaxGx = x;
+        const lo = Math.min(this.surfaceGy[x], prevSurf[i]) - 2;
+        const hi = Math.max(this.surfaceGy[x], prevSurf[i]) + 4;
+        if (lo < chMinGy) chMinGy = lo;
+        if (hi > chMaxGy) chMaxGy = hi;
+      }
+    }
+    if (chMaxGx >= chMinGx) {
+      return {
+        gx0: chMinGx,
+        gx1: chMaxGx,
+        gy0: Math.max(0, chMinGy),
+        gy1: Math.min(this.gridH - 1, chMaxGy),
+      };
+    }
+    return null;
   }
 
   isOpenShaftAt(xMM) {
@@ -222,7 +289,13 @@ export class TerrainMaps {
       if (gy < minGy) minGy = gy;
       if (gy > maxGy) maxGy = gy;
     }
-    this._bridgeEntranceMouth();
+    const bridgeRange = this._bridgeEntranceMouth();
+    if (bridgeRange) {
+      if (bridgeRange.gx0 < minGx) minGx = bridgeRange.gx0;
+      if (bridgeRange.gx1 > maxGx) maxGx = bridgeRange.gx1;
+      if (bridgeRange.gy0 < minGy) minGy = bridgeRange.gy0;
+      if (bridgeRange.gy1 > maxGy) maxGy = bridgeRange.gy1;
+    }
 
     const pad = 6;
     const x0 = Math.max(0, minGx - pad);
@@ -359,10 +432,7 @@ export class TerrainMaps {
         : type === SOIL.AIR && this._isSolid(gx, gy + 2)
         ? 0.08
         : 0;
-    const cgx = Math.max(0, Math.min(this.gridW - 1, gx));
-    const distBelowMouth = gy - this.surfaceGy[cgx];
-    const mouthDark = type === SOIL.AIR && distBelowMouth >= 0 && distBelowMouth < 5 ? 0.68 + distBelowMouth * 0.064 : 1.0;
-    return Math.max(0.42, Math.min(1.08, 0.90 - occ * 0.46 + nearFloor)) * mouthDark;
+    return Math.max(0.42, Math.min(1.08, 0.90 - occ * 0.46 + nearFloor));
   }
 
   _findAdjacentStoneVariant(gx, gy) {
@@ -411,6 +481,19 @@ export class TerrainMaps {
     const { microGrain, warmShift, pebbles, pebbleStartY, backNoise } = this.textures;
     const w = this.gridW;
 
+    // Precompute smoothed back-wall top horizon tucked 0.175mm (0.35 cell) beneath top sand surface
+    const btStart = Math.max(0, gx0 - 1);
+    const btEnd = Math.min(w - 1, gx1 + 1);
+    const backTopGy = new Float32Array(btEnd - btStart + 1);
+    for (let gx = btStart; gx <= btEnd; gx++) {
+      let sum = 0;
+      for (let k = -2; k <= 2; k++) {
+        const sx = Math.max(0, Math.min(w - 1, gx + k));
+        sum += this.surfaceGy[sx] * AO_W[k + 2];
+      }
+      backTopGy[gx - btStart] = sum / 16 + 0.35 + this.openMouthDip[gx];
+    }
+
     for (let gy = gy0; gy <= gy1; gy++) {
       const pyBase = gy * 2;
       const depthBelowRef = gy * 0.5;
@@ -428,10 +511,14 @@ export class TerrainMaps {
         const cIdx = gy * w + gx;
         const type = this.soilType[cIdx];
         const pxBase = gx * 2;
-        const isSky = gy < this.surfaceGy[gx];
 
-        // 1. Back wall maps (alpha = 0 in open sky, smooth Gaussian AO below surface)
-        if (isSky) {
+        // 1. Back wall maps (smooth sub-pixel anti-aliased horizon tucked behind top sand surface)
+        const btC = backTopGy[gx - btStart];
+        const btL = backTopGy[Math.max(0, gx - 1) - btStart];
+        const btR = backTopGy[Math.min(w - 1, gx + 1) - btStart];
+        const topLeft = 0.75 * btC + 0.25 * btL;
+        const topRight = 0.75 * btC + 0.25 * btR;
+        if (pyBase + 1.5 - Math.min(topLeft, topRight) * 2.0 <= -1.1) {
           for (let sy = 0; sy < 2; sy++) {
             const rowOff = ((pyBase + sy) * TEX_W + pxBase) * 4;
             ba[rowOff + 3] = 0;
@@ -457,17 +544,24 @@ export class TerrainMaps {
               const pxL = Math.max(0, px - 1);
               const pxR = Math.min(TEX_W - 1, px + 1);
               const ux = sx === 0 ? 0.25 : 0.75;
+              const pIdx = py * TEX_W + px;
+              const o = pIdx * 4;
+              const topPy = (sx === 0 ? topLeft : topRight) * 2.0;
+              const dPy = py + 0.5 - topPy + microGrain[pIdx] * 0.008;
+              if (dPy <= -0.75) {
+                ba[o + 3] = 0;
+                writeNormalPixel(bn, o, 0, 0, 1);
+                continue;
+              }
               const aoFactor =
                 (aoC * (1 - ux) + aoR * ux) * (1 - vy) +
                 (aoD * (1 - ux) + aoRD * ux) * vy;
 
-              const pIdx = py * TEX_W + px;
               const bNoise = backNoise[pIdx] * 0.65;
-              const o = pIdx * 4;
               ba[o] = clampByte((brBase + bNoise) * aoFactor * wetBack);
               ba[o + 1] = clampByte((bgBase + bNoise * 0.85) * aoFactor * wetBack);
               ba[o + 2] = clampByte((bbBase + bNoise * 0.72) * aoFactor * wetBack);
-              ba[o + 3] = 255;
+              ba[o + 3] = dPy >= 0.75 ? 255 : clampByte(smoothstep01(-0.75, 0.75, dPy) * 255);
 
               const dx = (backNoise[py * TEX_W + pxR] - backNoise[py * TEX_W + pxL]) * 0.018;
               const dy = (backNoise[pyUp * TEX_W + px] - backNoise[pyDn * TEX_W + px]) * 0.018;

@@ -173,28 +173,6 @@ function createGlassImperfectionMaps() {
   return { roughnessMap: rTex, normalMap: nTex };
 }
 
-function createTopSandTexture() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#c8a36e';
-  ctx.fillRect(0, 0, 512, 128);
-  for (let i = 0; i < 11000; i++) {
-    const u = hash2(i, 1, 313) * 512;
-    const v = hash2(i, 2, 313) * 128;
-    const shade = (i % 19) - 9;
-    ctx.fillStyle = `rgb(${200 + shade * 2.2}, ${163 + shade * 1.9}, ${110 + shade * 1.6})`;
-    ctx.fillRect(u, v, 1.5, 1.5);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(12, 0.8);
-  return tex;
-}
-
 function createSkyCanvas() {
   const c = document.createElement('canvas');
   c.width = 1024;
@@ -364,23 +342,6 @@ export class FormicariumScene {
     });
     this.scene.add(this.frontSlab);
 
-    // 3. Contoured 3D Top Sand Surface Floor Ribbon (10 depth segments with granular undulation)
-    this._topSandGeo = new THREE.PlaneGeometry(WORLD_W, 11.4, WORLD_W, 10);
-    this._topSandGeo.rotateX(-Math.PI * 0.5);
-    this._topSandMat = applySoilMicroDetail(
-      new THREE.MeshStandardMaterial({
-        map: createTopSandTexture(),
-        roughness: 0.94,
-        metalness: 0.0,
-      }),
-      { microTextures: this._soilMicro, tileScale: 1 / 14, detailStrength: 0.52, normalStrength: 0.50, sparkleStrength: 0.46, cacheTag: 'top_sand' }
-    );
-    this._topSandMesh = new THREE.Mesh(this._topSandGeo, this._topSandMat);
-    this._topSandMesh.position.set(0, 0, -0.1);
-    this._topSandMesh.receiveShadow = true;
-    this.scene.add(this._topSandMesh);
-    this.updateTopSandSurface();
-
     // Instanced 3D mineral detritus (surface granules, tunnel floor crumbs, embedded cobbles)
     this.detritusLayer = new SoilDetritusLayer(this._soilMicro);
     this.scene.add(this.detritusLayer.group);
@@ -526,7 +487,6 @@ export class FormicariumScene {
       this.frontRoughnessTex.needsUpdate = true;
       this.backAlbedoTex.needsUpdate = true;
       this.backNormalTex.needsUpdate = true;
-      this.updateTopSandSurface(dirtyRange);
 
       if (dirtyRange) {
         this.tunnelMesh.updateDirtyRange(dirtyRange);
@@ -541,33 +501,6 @@ export class FormicariumScene {
         this._lastDetritusRebuildAt = performance.now();
       }
     }
-  }
-
-  updateTopSandSurface(dirtyRange = null) {
-    const pos = this._topSandGeo.attributes.position;
-    const cols = WORLD_W + 1;
-    const zSegs = 10;
-    const xStart = dirtyRange ? Math.max(0, Math.floor(dirtyRange.gx0 / 2) - 2) : 0;
-    const xEnd = dirtyRange ? Math.min(WORLD_W, Math.ceil(dirtyRange.gx1 / 2) + 2) : WORLD_W;
-    const entX = this.terrainMaps.entranceX;
-
-    for (let ix = xStart; ix <= xEnd; ix++) {
-      const surfMM = this.terrainMaps.getSurfaceYMM(ix);
-      const dEnt = Math.abs(ix - entX);
-      const dip = dEnt < 3.6 && this.terrainMaps.isOpenShaftAt(ix) ? (1 - (dEnt / 3.6) ** 2) * 0.55 : 0;
-      const yBase = HALF_H - surfMM - 0.08;
-      for (let iz = 0; iz <= zSegs; iz++) {
-        const idx = iz * cols + ix;
-        const zFrac = iz / zSegs; // 0..1 across glass gap
-        const zMid = Math.sin(zFrac * Math.PI);
-        const centerDip = dip * (0.45 + 0.55 * zMid);
-        // Subtle deterministic granular height undulation across Z
-        const undul = (hash2(ix, iz, 607) - 0.5) * 0.16 * zMid;
-        pos.setY(idx, yBase - centerDip + undul);
-      }
-    }
-    pos.needsUpdate = true;
-    this._topSandGeo.computeVertexNormals();
   }
 
   resize(widthCss, heightCss) {

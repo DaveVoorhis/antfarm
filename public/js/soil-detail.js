@@ -333,7 +333,7 @@ export class SoilDetritusLayer {
       const r3 = hash2(i, 4, 4111);
       const xMM = 2 + r0 * (WORLD_W - 4);
       const gx = Math.min(w - 1, Math.max(0, Math.round(xMM * 2)));
-      if (terrainMaps.isOpenShaftAt(xMM)) continue;
+      if (terrainMaps.isOpenShaftAt(xMM) || terrainMaps.isOpenShaftAt(xMM - 0.8) || terrainMaps.isOpenShaftAt(xMM + 0.8)) continue;
       const gy = Math.min(h - 1, surfaceGy[gx]);
       const surfMM = terrainMaps.getSurfaceYMM(xMM);
       const wx = xMM - HALF_W;

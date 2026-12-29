@@ -14,9 +14,10 @@ const HALF_H = WORLD_H * 0.5;
 const CHUNK_W = 32;
 const CHUNK_H = 30;
 
-// 7-ring silky organic cavity depth profile (front tucked +5.44 -> back flared -5.64)
-const Z_SLICES = [5.44, 4.1, 2.2, 0.0, -2.2, -4.1, -5.64];
+// 7-ring silky organic cavity depth profile (front tucked +5.39 -> back flush -5.60)
+const Z_SLICES = [5.39, 4.1, 2.2, 0.0, -2.2, -4.1, -5.60];
 const Z_DEPTH_AO = [0.96, 0.91, 0.85, 0.78, 0.70, 0.62, 0.54];
+const Z_SKY_AO = [0.98, 1.00, 1.01, 1.01, 1.00, 0.98, 0.95];
 const Z_CONCAVITY = [-0.08, -0.05, -0.02, 0.0, -0.02, -0.05, -0.06];
 const GAUSS_W = [1, 4, 6, 4, 1];
 
@@ -26,6 +27,11 @@ function clampByte(v) {
 
 function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function smoothstep01(edge0, edge1, x) {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
 }
 
 function hash3(ix, iy, iz) {
@@ -113,9 +119,10 @@ export class TunnelWallMesh {
   }
 
   _isSolid(gx, gy) {
-    if (gx < 0 || gx >= this.gridW || gy >= this.gridH) return 1;
     if (gy < 0) return 0;
-    return this.terrainMaps.soilType[gy * this.gridW + gx] !== SOIL_AIR ? 1 : 0;
+    if (gy >= this.gridH) return 1;
+    const cx = gx < 0 ? 0 : gx >= this.gridW ? this.gridW - 1 : gx;
+    return this.terrainMaps.soilType[gy * this.gridW + cx] !== SOIL_AIR ? 1 : 0;
   }
 
   /**
@@ -133,20 +140,31 @@ export class TunnelWallMesh {
     return sum / 256;
   }
 
-  _sampleNearestSolidColor(gx, gy, outRGB) {
+  /**
+   * Continuous distance-weighted vertex color sampling so adjacent cells and chunks
+   * share identical vertex colors with zero 0.5mm banding.
+   */
+  _sampleColorAt(gxF, gyF, outRGB) {
     const w = this.gridW;
     const h = this.gridH;
     const soilType = this.terrainMaps.soilType;
     const soilVariant = this.terrainMaps.soilVariant;
-    let sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+    const y0 = Math.floor(gyF) - 1;
+    const y1 = y0 + 3;
+    const x0 = Math.floor(gxF) - 1;
+    const x1 = x0 + 3;
+    let sumR = 0, sumG = 0, sumB = 0, wSum = 0;
 
-    for (let dy = -1; dy <= 1; dy++) {
-      const sy = Math.max(0, Math.min(h - 1, gy + dy));
-      for (let dx = -1; dx <= 1; dx++) {
-        const sx = Math.max(0, Math.min(w - 1, gx + dx));
-        const t = soilType[sy * w + sx];
+    for (let iy = y0; iy <= y1; iy++) {
+      if (iy < 0 || iy >= h) continue;
+      const row = iy * w;
+      for (let ix = x0; ix <= x1; ix++) {
+        if (ix < 0 || ix >= w) continue;
+        const wt = Math.max(0, 1.65 - Math.hypot(ix - gxF, iy - gyF));
+        if (wt <= 0) continue;
+        const t = soilType[row + ix];
         if (t === SOIL_AIR) continue;
-        const v = soilVariant[sy * w + sx];
+        const v = soilVariant[row + ix];
         let r, g, b;
         if (t === SOIL_GRAVEL) {
           const base = 92 + (v / 255) * 48;
@@ -160,21 +178,67 @@ export class TunnelWallMesh {
         } else {
           [r, g, b] = variantBaseRGB(v);
         }
-        sumR += r; sumG += g; sumB += b;
-        cnt++;
+        sumR += r * wt;
+        sumG += g * wt;
+        sumB += b * wt;
+        wSum += wt;
       }
     }
 
     let r = 180, g = 145, b = 102;
-    if (cnt > 0) {
-      r = sumR / cnt;
-      g = sumG / cnt;
-      b = sumB / cnt;
+    if (wSum > 0) {
+      r = sumR / wSum;
+      g = sumG / wSum;
+      b = sumB / wSum;
+    } else {
+      // Fallback: nearest solid cell in a wider 5x5 neighborhood
+      let bestD = Infinity;
+      const fy0 = Math.max(0, Math.floor(gyF) - 2);
+      const fy1 = Math.min(h - 1, Math.floor(gyF) + 3);
+      const fx0 = Math.max(0, Math.floor(gxF) - 2);
+      const fx1 = Math.min(w - 1, Math.floor(gxF) + 3);
+      for (let iy = fy0; iy <= fy1; iy++) {
+        const row = iy * w;
+        for (let ix = fx0; ix <= fx1; ix++) {
+          const t = soilType[row + ix];
+          if (t === SOIL_AIR) continue;
+          const d = Math.hypot(ix - gxF, iy - gyF);
+          if (d < bestD) {
+            bestD = d;
+            const v = soilVariant[row + ix];
+            if (t === SOIL_GRAVEL) {
+              const base = 92 + (v / 255) * 48;
+              r = base * 1.02; g = base * 0.96; b = base * 0.89;
+            } else if (t === SOIL_STONE) {
+              const huePick = v % 3;
+              const base = 92 + (v / 255) * 62;
+              r = base * (huePick === 0 ? 1.10 : huePick === 1 ? 1.02 : 0.94);
+              g = base * (huePick === 0 ? 0.98 : huePick === 1 ? 0.98 : 0.93);
+              b = base * (huePick === 0 ? 0.85 : huePick === 1 ? 0.91 : 0.92);
+            } else {
+              [r, g, b] = variantBaseRGB(v);
+            }
+          }
+        }
+      }
     }
 
-    const fx = Math.min(this.terrainMaps.fieldW - 1, Math.max(0, gx >> 2));
-    const fy = Math.min(this.terrainMaps.fieldH - 1, Math.max(0, gy >> 2));
-    const m = this.terrainMaps.moisture[fy * this.terrainMaps.fieldW + fx] / 255;
+    const fieldW = this.terrainMaps.fieldW;
+    const fieldH = this.terrainMaps.fieldH;
+    const moisture = this.terrainMaps.moisture;
+    const ffx = Math.max(0, Math.min(fieldW - 1.001, gxF * 0.25 - 0.5));
+    const ffy = Math.max(0, Math.min(fieldH - 1.001, gyF * 0.25 - 0.5));
+    const fx0 = Math.floor(ffx);
+    const fy0 = Math.floor(ffy);
+    const fx1 = Math.min(fieldW - 1, fx0 + 1);
+    const fy1 = Math.min(fieldH - 1, fy0 + 1);
+    const tx = ffx - fx0;
+    const ty = ffy - fy0;
+    const m00 = moisture[fy0 * fieldW + fx0];
+    const m10 = moisture[fy0 * fieldW + fx1];
+    const m01 = moisture[fy1 * fieldW + fx0];
+    const m11 = moisture[fy1 * fieldW + fx1];
+    const m = ((m00 * (1 - tx) + m10 * tx) * (1 - ty) + (m01 * (1 - tx) + m11 * tx) * ty) / 255;
     const wetDark = 1.0 - clamp01((m - 0.1) * 0.54);
 
     outRGB[0] = clampByte(r * wetDark) / 255;
@@ -183,30 +247,82 @@ export class TunnelWallMesh {
   }
 
   _buildChunk(cx, cy) {
-    const gxStart = Math.max(1, cx * CHUNK_W);
-    const gxEnd = Math.min(this.gridW - 2, (cx + 1) * CHUNK_W);
-    const gyStart = Math.max(0, cy * CHUNK_H);
-    const gyEnd = Math.min(this.gridH - 2, (cy + 1) * CHUNK_H);
+    // Non-overlapping owned cell ranges covering gx ∈ [-1, gridW - 1], gy ∈ [0, gridH - 2]
+    const gxStart = cx === 0 ? -1 : cx * CHUNK_W;
+    const gxEnd = cx === this.chunksX - 1 ? this.gridW : (cx + 1) * CHUNK_W;
+    const gyStart = cy * CHUNK_H;
+    const gyEnd = Math.min(this.gridH - 1, (cy + 1) * CHUNK_H);
 
-    // Local padded corner occupancy array
-    const lw = gxEnd - gxStart + 2;
-    const lh = gyEnd - gyStart + 2;
+    // 1-cell halo around owned cells for seamless cross-chunk normal averaging
+    const loopGx0 = gxStart - 1;
+    const loopGx1 = gxEnd; // inclusive
+    const loopGy0 = Math.max(0, gyStart - 1);
+    const loopGy1 = Math.min(this.gridH - 2, gyEnd); // inclusive
+
+    // Padded corner occupancy covering [loopGx0 - 1 .. loopGx1 + 2] x [loopGy0 - 1 .. loopGy1 + 2]
+    const occX0 = loopGx0 - 1;
+    const occX1 = loopGx1 + 2;
+    const occY0 = loopGy0 - 1;
+    const occY1 = loopGy1 + 2;
+    const lw = occX1 - occX0 + 1;
+    const lh = occY1 - occY0 + 1;
     const occ = new Float32Array(lw * lh);
     for (let ly = 0; ly < lh; ly++) {
-      const gy = gyStart + ly;
+      const gy = occY0 + ly;
+      const row = ly * lw;
       for (let lx = 0; lx < lw; lx++) {
-        occ[ly * lw + lx] = this._smoothedOcc(gxStart + lx, gy);
+        occ[row + lx] = this._smoothedOcc(occX0 + lx, gy);
       }
     }
+
+    const occAt = (gx, gy) => occ[(gy - occY0) * lw + (gx - occX0)];
+    const sampleOcc = (gxF, gyF) => {
+      const cxF = Math.max(occX0, Math.min(occX1 - 0.0001, gxF));
+      const cyF = Math.max(occY0, Math.min(occY1 - 0.0001, gyF));
+      const ix = Math.floor(cxF);
+      const iy = Math.floor(cyF);
+      const tx = cxF - ix;
+      const ty = cyF - iy;
+      const lx = ix - occX0;
+      const ly = iy - occY0;
+      const row0 = ly * lw + lx;
+      const row1 = row0 + lw;
+      const top = occ[row0] * (1 - tx) + occ[row0 + 1] * tx;
+      const bot = occ[row1] * (1 - tx) + occ[row1 + 1] * tx;
+      return top * (1 - ty) + bot * ty;
+    };
+
+    const sampleVertexNormal2D = (gxF, gyF, outN) => {
+      const eps = 0.5;
+      const dOccX = sampleOcc(gxF + eps, gyF) - sampleOcc(gxF - eps, gyF);
+      const dOccY = sampleOcc(gxF, gyF + eps) - sampleOcc(gxF, gyF - eps);
+      const agx = -dOccX;
+      const agy = dOccY; // world +Y is -gy
+      const len = Math.hypot(agx, agy);
+      if (len < 1e-6) {
+        outN[0] = 0;
+        outN[1] = 1;
+      } else {
+        outN[0] = agx / len;
+        outN[1] = agy / len;
+      }
+    };
 
     const positions = [];
     const colors = [];
     const indices = [];
-    const rgb = [0, 0, 0];
+    const vertexKeys = [];
+    const normalAccum = new Map();
+    const rgb0 = [0, 0, 0];
+    const rgb1 = [0, 0, 0];
+    const n0 = [0, 1];
+    const n1 = [0, 1];
     const tmpCol = this._tmpCol;
     const sliceCount = Z_SLICES.length;
     const iso = 0.5;
     const surfaceGy = this.terrainMaps.surfaceGy;
+    const ring0 = new Float32Array(sliceCount * 3);
+    const ring1 = new Float32Array(sliceCount * 3);
 
     const interp = (a, b) => {
       const d = b - a;
@@ -214,38 +330,67 @@ export class TunnelWallMesh {
       return clamp01((iso - a) / d);
     };
 
-    const emitVertex = (gxF, gyF, sIdx, nxW, nyW, baseRGB, shadeY) => {
+    const computeRingPositions = (gxF, gyF, nxW, nyW, outCoords) => {
       const wx0 = (gxF + 0.5) * 0.5 - HALF_W;
       const wy0 = HALF_H - (gyF + 0.5) * 0.5;
-      const wz = Z_SLICES[sIdx];
-
-      // Subtle mandibular concavity + softer deterministic 3D mineral lumpiness tapered cleanly at front slab
-      const innerWeight = sIdx === 0 ? 0.0 : sIdx === sliceCount - 1 ? 0.35 : 1.0;
-      const lump = (smoothNoise3(wx0 * 0.65, wy0 * 0.65, wz * 0.55) - 0.5) * 0.16 * innerWeight;
-      const offset = Z_CONCAVITY[sIdx] + lump;
-      const wx = wx0 + nxW * offset;
-      const wy = wy0 + nyW * offset;
-
-      positions.push(wx, wy, wz);
-      const ao = Z_DEPTH_AO[sIdx] * shadeY;
-      tmpCol.setRGB(
-        clamp01(baseRGB[0] * ao),
-        clamp01(baseRGB[1] * ao),
-        clamp01(baseRGB[2] * ao),
-        THREE.SRGBColorSpace
-      );
-      colors.push(tmpCol.r, tmpCol.g, tmpCol.b);
+      for (let sIdx = 0; sIdx < sliceCount; sIdx++) {
+        const wz = Z_SLICES[sIdx];
+        const innerWeight = sIdx === 0 ? 0.0 : sIdx === sliceCount - 1 ? 0.35 : 1.0;
+        const lump = (smoothNoise3(wx0 * 0.65, wy0 * 0.65, wz * 0.55) - 0.5) * 0.16 * innerWeight;
+        const offset = Z_CONCAVITY[sIdx] + lump;
+        const wx = Math.max(-HALF_W, Math.min(HALF_W, wx0 + nxW * offset));
+        const wy = wy0 + nyW * offset;
+        const o = sIdx * 3;
+        outCoords[o] = wx;
+        outCoords[o + 1] = wy;
+        outCoords[o + 2] = wz;
+      }
     };
 
-    for (let ly = 0; ly < lh - 1; ly++) {
-      const gy = gyStart + ly;
-      for (let lx = 0; lx < lw - 1; lx++) {
-        const gx = gxStart + lx;
+    const keyOf = (x, y, z) => `${Math.round(x * 200)},${Math.round(y * 200)},${Math.round(z * 200)}`;
 
-        const v0 = occ[ly * lw + lx];         // TL
-        const v1 = occ[ly * lw + lx + 1];     // TR
-        const v2 = occ[(ly + 1) * lw + lx + 1]; // BR
-        const v3 = occ[(ly + 1) * lw + lx];   // BL
+    const addNormal = (key, nx, ny, nz) => {
+      let acc = normalAccum.get(key);
+      if (!acc) {
+        acc = [0, 0, 0];
+        normalAccum.set(key, acc);
+      }
+      acc[0] += nx;
+      acc[1] += ny;
+      acc[2] += nz;
+    };
+
+    const accumTri = (cA, iA, kA, cB, iB, kB, cC, iC, kC) => {
+      const ax = cA[iA], ay = cA[iA + 1], az = cA[iA + 2];
+      const e1x = cB[iB] - ax, e1y = cB[iB + 1] - ay, e1z = cB[iB + 2] - az;
+      const e2x = cC[iC] - ax, e2y = cC[iC + 1] - ay, e2z = cC[iC + 2] - az;
+      const fnx = e1y * e2z - e1z * e2y;
+      const fny = e1z * e2x - e1x * e2z;
+      const fnz = e1x * e2y - e1y * e2x;
+      addNormal(kA, fnx, fny, fnz);
+      addNormal(kB, fnx, fny, fnz);
+      addNormal(kC, fnx, fny, fnz);
+    };
+
+    const sampleEndpointShade = (gxF, gyF, nyW, outShade) => {
+      const sxF = Math.max(0, Math.min(this.gridW - 1, gxF));
+      const s0 = Math.floor(sxF);
+      const s1 = Math.min(this.gridW - 1, s0 + 1);
+      const st = sxF - s0;
+      const surfGyF = surfaceGy[s0] * (1 - st) + surfaceGy[s1] * st;
+      const depthCells = (gyF + 0.5) - surfGyF;
+      outShade[0] = (1.0 - smoothstep01(0.6, 5.0, depthCells)) * smoothstep01(-0.1, 0.45, nyW);
+      outShade[1] = 0.78 + smoothstep01(-0.35, 0.45, nyW) * 0.26;
+    };
+    const sh0 = [0, 1];
+    const sh1 = [0, 1];
+
+    for (let gy = loopGy0; gy <= loopGy1; gy++) {
+      for (let gx = loopGx0; gx <= loopGx1; gx++) {
+        const v0 = occAt(gx, gy);         // TL
+        const v1 = occAt(gx + 1, gy);     // TR
+        const v2 = occAt(gx + 1, gy + 1); // BR
+        const v3 = occAt(gx, gy + 1);     // BL
 
         let mask = 0;
         if (v0 >= iso) mask |= 1;
@@ -266,9 +411,6 @@ export class TunnelWallMesh {
         const dOccY = (v3 + v2) - (v0 + v1);
         const airGradX = -dOccX;
         const airGradY = dOccY; // world +Y is -gy
-        const gLen = Math.hypot(airGradX, airGradY) || 1;
-        const nxW = airGradX / gLen;
-        const nyW = airGradY / gLen;
 
         const edgePt = (e) => {
           if (e === 0) return [gx + interp(v0, v1), gy];
@@ -277,21 +419,13 @@ export class TunnelWallMesh {
           return [gx, gy + interp(v0, v3)];
         };
 
-        this._sampleNearestSolidColor(gx, gy, rgb);
-        const shadeY = nyW < -0.15 ? 0.78 : nyW > 0.25 ? 1.04 : 0.94;
+        const owned = gx >= gxStart && gx < gxEnd && gy >= gyStart && gy < gyEnd;
 
         for (let s = 0; s < segs.length; s++) {
           let p0 = edgePt(segs[s][0]);
           let p1 = edgePt(segs[s][1]);
 
-          const midGx = Math.max(0, Math.min(this.gridW - 1, Math.round((p0[0] + p1[0]) * 0.5)));
-          const midGy = (p0[1] + p1[1]) * 0.5;
-          // Sky-cap exclusion: skip flat open-sky top ground edge, keep shaft throats & overhangs
-          if (midGy <= surfaceGy[midGx] + 1.0 && nyW > 0.60) continue;
-
           // Guarantee outward winding into air cavity:
-          // Vector along segment in world XY = (dx, dy) where dy = -(p1.y - p0.y).
-          // Along depth sweep A0(front) -> B0(back): dZ = (0, 0, -1).
           // Cross((p1 - p0), (0, 0, -1)) = (-dy, +dx, 0).
           const dx = (p1[0] - p0[0]) * 0.5;
           const dy = -(p1[1] - p0[1]) * 0.5;
@@ -303,11 +437,61 @@ export class TunnelWallMesh {
             p1 = tmp;
           }
 
+          sampleVertexNormal2D(p0[0], p0[1], n0);
+          sampleVertexNormal2D(p1[0], p1[1], n1);
+          computeRingPositions(p0[0], p0[1], n0[0], n0[1], ring0);
+          computeRingPositions(p1[0], p1[1], n1[0], n1[1], ring1);
+
+          const keys0 = new Array(sliceCount);
+          const keys1 = new Array(sliceCount);
+          for (let si = 0; si < sliceCount; si++) {
+            const o = si * 3;
+            keys0[si] = keyOf(ring0[o], ring0[o + 1], ring0[o + 2]);
+            keys1[si] = keyOf(ring1[o], ring1[o + 1], ring1[o + 2]);
+          }
+
+          for (let si = 0; si < sliceCount - 1; si++) {
+            const iA = si * 3;
+            const iB = (si + 1) * 3;
+            accumTri(ring0, iA, keys0[si], ring1, iA, keys1[si], ring0, iB, keys0[si + 1]);
+            accumTri(ring1, iA, keys1[si], ring1, iB, keys1[si + 1], ring0, iB, keys0[si + 1]);
+          }
+
+          if (!owned) continue;
+
+          this._sampleColorAt(p0[0], p0[1], rgb0);
+          this._sampleColorAt(p1[0], p1[1], rgb1);
+          sampleEndpointShade(p0[0], p0[1], n0[1], sh0);
+          sampleEndpointShade(p1[0], p1[1], n1[1], sh1);
+
           const baseIdx = positions.length / 3;
           for (let si = 0; si < sliceCount; si++) {
-            emitVertex(p0[0], p0[1], si, nxW, nyW, rgb, shadeY);
-            emitVertex(p1[0], p1[1], si, nxW, nyW, rgb, shadeY);
+            const o = si * 3;
+            positions.push(ring0[o], ring0[o + 1], ring0[o + 2]);
+            vertexKeys.push(keys0[si]);
+            const sliceAO0 = Z_DEPTH_AO[si] + (Z_SKY_AO[si] - Z_DEPTH_AO[si]) * sh0[0];
+            const ao0 = sliceAO0 * sh0[1];
+            tmpCol.setRGB(
+              clamp01(rgb0[0] * ao0),
+              clamp01(rgb0[1] * ao0),
+              clamp01(rgb0[2] * ao0),
+              THREE.SRGBColorSpace
+            );
+            colors.push(tmpCol.r, tmpCol.g, tmpCol.b);
+
+            positions.push(ring1[o], ring1[o + 1], ring1[o + 2]);
+            vertexKeys.push(keys1[si]);
+            const sliceAO1 = Z_DEPTH_AO[si] + (Z_SKY_AO[si] - Z_DEPTH_AO[si]) * sh1[0];
+            const ao1 = sliceAO1 * sh1[1];
+            tmpCol.setRGB(
+              clamp01(rgb1[0] * ao1),
+              clamp01(rgb1[1] * ao1),
+              clamp01(rgb1[2] * ao1),
+              THREE.SRGBColorSpace
+            );
+            colors.push(tmpCol.r, tmpCol.g, tmpCol.b);
           }
+
           for (let si = 0; si < sliceCount - 1; si++) {
             const a0 = baseIdx + si * 2;
             const a1 = a0 + 1;
@@ -331,12 +515,26 @@ export class TunnelWallMesh {
       return;
     }
 
+    const vCount = vertexKeys.length;
+    const normals = new Float32Array(vCount * 3);
+    for (let i = 0; i < vCount; i++) {
+      const acc = normalAccum.get(vertexKeys[i]);
+      const o = i * 3;
+      if (acc) {
+        const len = Math.hypot(acc[0], acc[1], acc[2]) || 1;
+        normals[o] = acc[0] / len;
+        normals[o + 1] = acc[1] / len;
+        normals[o + 2] = acc[2] / len;
+      } else {
+        normals[o + 1] = 1;
+      }
+    }
+
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     geo.setIndex(indices);
-    geo.computeVertexNormals();
-    this._smoothSharedNormals(geo);
 
     if (existing) {
       existing.geometry.dispose();
@@ -350,37 +548,6 @@ export class TunnelWallMesh {
     }
   }
 
-  /**
-   * Averages normals across shared quantized (x,y,z) vertices so carved walls shade smoothly.
-   */
-  _smoothSharedNormals(geo) {
-    const pos = geo.attributes.position;
-    const norm = geo.attributes.normal;
-    const accum = new Map();
-    const count = pos.count;
-    const keys = new Array(count);
-
-    for (let i = 0; i < count; i++) {
-      const key = `${Math.round(pos.getX(i) * 200)},${Math.round(pos.getY(i) * 200)},${Math.round(pos.getZ(i) * 200)}`;
-      keys[i] = key;
-      let acc = accum.get(key);
-      if (!acc) {
-        acc = [0, 0, 0];
-        accum.set(key, acc);
-      }
-      acc[0] += norm.getX(i);
-      acc[1] += norm.getY(i);
-      acc[2] += norm.getZ(i);
-    }
-
-    for (let i = 0; i < count; i++) {
-      const acc = accum.get(keys[i]);
-      const len = Math.hypot(acc[0], acc[1], acc[2]) || 1;
-      norm.setXYZ(i, acc[0] / len, acc[1] / len, acc[2] / len);
-    }
-    norm.needsUpdate = true;
-  }
-
   rebuildAll() {
     for (let cy = 0; cy < this.chunksY; cy++) {
       for (let cx = 0; cx < this.chunksX; cx++) {
@@ -391,15 +558,15 @@ export class TunnelWallMesh {
 
   updateDirtyRange(dirtyRange) {
     if (!dirtyRange) return;
-    const minGx = Math.max(0, dirtyRange.gx0 - 2);
-    const maxGx = Math.min(this.gridW - 1, dirtyRange.gx1 + 2);
-    const minGy = Math.max(0, dirtyRange.gy0 - 2);
-    const maxGy = Math.min(this.gridH - 1, dirtyRange.gy1 + 2);
+    const minGx = Math.max(-1, dirtyRange.gx0 - 3);
+    const maxGx = Math.min(this.gridW - 1, dirtyRange.gx1 + 3);
+    const minGy = Math.max(0, dirtyRange.gy0 - 3);
+    const maxGy = Math.min(this.gridH - 2, dirtyRange.gy1 + 3);
 
-    const cx0 = Math.floor(minGx / CHUNK_W);
-    const cx1 = Math.floor(maxGx / CHUNK_W);
-    const cy0 = Math.floor(minGy / CHUNK_H);
-    const cy1 = Math.floor(maxGy / CHUNK_H);
+    const cx0 = Math.max(0, Math.floor(minGx / CHUNK_W));
+    const cx1 = Math.min(this.chunksX - 1, Math.floor(maxGx / CHUNK_W));
+    const cy0 = Math.max(0, Math.floor(minGy / CHUNK_H));
+    const cy1 = Math.min(this.chunksY - 1, Math.floor(maxGy / CHUNK_H));
 
     for (let cy = cy0; cy <= cy1; cy++) {
       for (let cx = cx0; cx <= cx1; cx++) {
