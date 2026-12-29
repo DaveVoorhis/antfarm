@@ -2311,10 +2311,16 @@ export class Colony {
       const f = entry.f;
       let bounds = entry.bounds;
       const restOff = this._foodRestOffsetMM(f.type);
+      const surfY = world.getSurfaceYMM(f.x);
+      const buriedInSurfaceSpoil =
+        !f.stored &&
+        !world.isOpenShaftMouthAt(f.x) &&
+        world.isSolidMM(f.x, f.y) &&
+        (world.getSoilMM(f.x, f.y) === SOIL.SPOIL || f.y <= world.getNaturalSurfaceYMM(f.x) + 2.5);
       const onClosedSurface =
-        !f.stored && !world.isOpenShaftMouthAt(f.x) && f.y <= world.getSurfaceYMM(f.x) + 2.5;
+        !f.stored && !world.isOpenShaftMouthAt(f.x) && (f.y <= surfY + 2.5 || buriedInSurfaceSpoil);
       const solidFloorY = onClosedSurface
-        ? world.getSurfaceYMM(f.x)
+        ? surfY
         : world.findFloorYMM(f.x, f.y, WORLD.HEIGHT_MM);
       if (solidFloorY === null) {
         if (f._vy !== undefined) delete f._vy;
@@ -2499,6 +2505,11 @@ export class Colony {
             delete f._falling;
           }
           anyMoved = true;
+        } else if (f.y > supportY + 0.08 && (onClosedSurface || world.isSolidMM(f.x, f.y))) {
+          f.y = supportY;
+          delete f._vy;
+          delete f._falling;
+          anyMoved = true;
         } else {
           if (f._vy !== undefined) delete f._vy;
           if (f._falling !== undefined) delete f._falling;
@@ -2516,6 +2527,18 @@ export class Colony {
     const stepSimpleGravity = (list, restOff, isCorpse = false) => {
       for (const item of list) {
         if (item.carriedBy !== null && item.carriedBy !== undefined) continue;
+        if (
+          !world.isOpenShaftMouthAt(item.x) &&
+          world.isSolidMM(item.x, item.y) &&
+          (world.getSoilMM(item.x, item.y) === SOIL.SPOIL ||
+            item.y <= world.getNaturalSurfaceYMM(item.x) + 2.5)
+        ) {
+          item.y = world.getSurfaceYMM(item.x) - restOff;
+          delete item._vy;
+          delete item._falling;
+          anyMoved = true;
+          continue;
+        }
         const solidFloorY = world.findFloorYMM(item.x, item.y, WORLD.HEIGHT_MM);
         if (solidFloorY === null) {
           if (item._vy !== undefined) delete item._vy;
@@ -4502,13 +4525,33 @@ export class Colony {
 
         const patrolFood = this._findBestFood(ant, world);
         if (patrolFood && patrolFood.type !== FOOD_TYPE.WATER) {
-          ant.memoryFoodX = patrolFood.x;
-          ant.memoryFoodStrength = 1.0;
-          ant.patrolPhase = 0;
-          ant.state = ANT_STATE.HARVEST;
+          const prevTx = ant.targetX;
+          const prevTy = ant.targetY;
+          const prevWp = ant.waypointIds;
+          const prevDet = ant.detourPoints;
           this._setDestination(ant, patrolFood.x, patrolFood.y, world);
-          ant.stateTimer = 45;
-          break;
+          if (ant._pathUnreachable) {
+            if (patrolFood.id !== undefined) {
+              ant._avoidFoodId = patrolFood.id;
+              ant._avoidFoodTimer = 35;
+            }
+            if (ant.memoryFoodX !== null && Math.abs(ant.memoryFoodX - patrolFood.x) < 10) {
+              ant.memoryFoodX = null;
+              ant.memoryFoodStrength = 0;
+            }
+            ant._pathUnreachable = false;
+            ant.targetX = prevTx;
+            ant.targetY = prevTy;
+            ant.waypointIds = prevWp;
+            ant.detourPoints = prevDet;
+          } else {
+            ant.memoryFoodX = patrolFood.x;
+            ant.memoryFoodStrength = 1.0;
+            ant.patrolPhase = 0;
+            ant.state = ANT_STATE.HARVEST;
+            ant.stateTimer = 45;
+            break;
+          }
         }
 
         // Return leg: re-enter nest safely to unlock foraging
@@ -5145,17 +5188,32 @@ export class Colony {
         // Sense food or water on surface
         const targetFood = this._findBestFood(ant, world);
         if (targetFood) {
-          if (targetFood.type !== FOOD_TYPE.WATER) {
-            ant.memoryFoodX = targetFood.x;
-            ant.memoryFoodStrength = 1.0;
-          }
           if ((ant.pauseTimer || 0) > 0 && ant.pauseKind === 5) {
             break;
           }
-          ant.state = targetFood.type === FOOD_TYPE.WATER ? ANT_STATE.DRINK : ANT_STATE.HARVEST;
           this._setDestination(ant, targetFood.x, targetFood.y, world);
-          ant.stateTimer = targetFood.isWaterDish ? 90 : 45;
-          break;
+          if (ant._pathUnreachable) {
+            if (targetFood.id !== undefined) {
+              ant._avoidFoodId = targetFood.id;
+              ant._avoidFoodTimer = 35;
+            }
+            if (ant.memoryFoodX !== null && Math.abs(ant.memoryFoodX - targetFood.x) < 10) {
+              ant.memoryFoodX = null;
+              ant.memoryFoodStrength = 0;
+            }
+            ant._pathUnreachable = false;
+            ant.targetX = ant.x;
+            ant.targetY = ant.y;
+            ant.stateTimer = 0;
+          } else {
+            if (targetFood.type !== FOOD_TYPE.WATER) {
+              ant.memoryFoodX = targetFood.x;
+              ant.memoryFoodStrength = 1.0;
+            }
+            ant.state = targetFood.type === FOOD_TYPE.WATER ? ANT_STATE.DRINK : ANT_STATE.HARVEST;
+            ant.stateTimer = targetFood.isWaterDish ? 90 : 45;
+            break;
+          }
         }
 
         // True outward trail tropotaxis + end-of-trail local search (never reverses toward entrance peak)
@@ -6761,6 +6819,13 @@ export class Colony {
       if (f.type === FOOD_TYPE.CHAFF) continue;
       if (f.id === ant._avoidFoodId && (ant._avoidFoodTimer || 0) > 0) continue;
       if (f.type === FOOD_TYPE.WATER && ant.hydration > 0.75) continue;
+      if (
+        f.type !== FOOD_TYPE.WATER &&
+        world.isSolidMM(f.x, f.y) &&
+        world.isSolidMM(f.x, f.y - 0.8)
+      ) {
+        continue;
+      }
       if (
         !hasUndergroundStorage &&
         queen &&
@@ -10899,6 +10964,20 @@ export class Colony {
         ant._avoidFoodTimer = 22;
         ant._millSeedId = null;
         ant._millProgress = 0;
+      } else if (ant.state === ANT_STATE.HARVEST) {
+        const nearFood = this._findNearestFoodNear(ant.targetX, ant.targetY, 6.0, false);
+        if (nearFood) {
+          ant._avoidFoodId = nearFood.id;
+          ant._avoidFoodTimer = 30;
+        }
+        if (
+          ant._pathUnreachable &&
+          ant.memoryFoodX !== null &&
+          Math.abs(ant.memoryFoodX - ant.targetX) < 10
+        ) {
+          ant.memoryFoodX = null;
+          ant.memoryFoodStrength = 0;
+        }
       }
     }
 
@@ -12980,6 +13059,14 @@ export class Colony {
         );
         c.y = world.getSurfaceYMM(c.x) - 0.6;
       }
+      if (
+        (c.carriedBy === null || c.carriedBy === undefined) &&
+        !world.isOpenShaftMouthAt(c.x) &&
+        world.isSolidMM(c.x, c.y) &&
+        (world.getSoilMM(c.x, c.y) === SOIL.SPOIL || c.y <= world.getNaturalSurfaceYMM(c.x) + 2.5)
+      ) {
+        c.y = world.getSurfaceYMM(c.x) - 0.60;
+      }
     }
 
     const queen = this.getQueen();
@@ -13102,21 +13189,30 @@ export class Colony {
     const settleItem = (item, footOff) => {
       if (item.carriedBy !== null && item.carriedBy !== undefined) return;
       if (world.isSolidMM(item.x, item.y)) {
-        // Nudge to nearest open air cell
-        for (let r = 0.5; r <= 6; r += 0.5) {
-          let found = false;
-          for (let k = 0; k < 8; k++) {
-            const a = (k / 8) * Math.PI * 2;
-            const tx = item.x + Math.cos(a) * r;
-            const ty = item.y + Math.sin(a) * r;
-            if (!world.isSolidMM(tx, ty)) {
-              item.x = tx;
-              item.y = ty;
-              found = true;
-              break;
+        if (
+          !world.isOpenShaftMouthAt(item.x) &&
+          (world.getSoilMM(item.x, item.y) === SOIL.SPOIL ||
+            item.y <= world.getNaturalSurfaceYMM(item.x) + 2.5)
+        ) {
+          item.y = world.getSurfaceYMM(item.x) - footOff;
+        }
+        if (world.isSolidMM(item.x, item.y)) {
+          // Nudge to nearest open air cell
+          for (let r = 0.5; r <= 6; r += 0.5) {
+            let found = false;
+            for (let k = 0; k < 8; k++) {
+              const a = (k / 8) * Math.PI * 2;
+              const tx = item.x + Math.cos(a) * r;
+              const ty = item.y + Math.sin(a) * r;
+              if (!world.isSolidMM(tx, ty)) {
+                item.x = tx;
+                item.y = ty;
+                found = true;
+                break;
+              }
             }
+            if (found) break;
           }
-          if (found) break;
         }
       }
       const floorY = world.findFloorYMM(item.x, item.y, WORLD.HEIGHT_MM);
@@ -13131,20 +13227,30 @@ export class Colony {
       if (f.type === FOOD_TYPE.WATER) continue;
       if (f.carriedBy !== null && f.carriedBy !== undefined) continue;
       if (world.isSolidMM(f.x, f.y)) {
-        for (let r = 0.5; r <= 6; r += 0.5) {
-          let found = false;
-          for (let k = 0; k < 8; k++) {
-            const a = (k / 8) * Math.PI * 2;
-            const tx = f.x + Math.cos(a) * r;
-            const ty = f.y + Math.sin(a) * r;
-            if (!world.isSolidMM(tx, ty)) {
-              f.x = tx;
-              f.y = ty;
-              found = true;
-              break;
+        if (
+          !f.stored &&
+          !world.isOpenShaftMouthAt(f.x) &&
+          (world.getSoilMM(f.x, f.y) === SOIL.SPOIL ||
+            f.y <= world.getNaturalSurfaceYMM(f.x) + 2.5)
+        ) {
+          f.y = world.getSurfaceYMM(f.x) - this._foodRestOffsetMM(f.type);
+        }
+        if (world.isSolidMM(f.x, f.y)) {
+          for (let r = 0.5; r <= 6; r += 0.5) {
+            let found = false;
+            for (let k = 0; k < 8; k++) {
+              const a = (k / 8) * Math.PI * 2;
+              const tx = f.x + Math.cos(a) * r;
+              const ty = f.y + Math.sin(a) * r;
+              if (!world.isSolidMM(tx, ty)) {
+                f.x = tx;
+                f.y = ty;
+                found = true;
+                break;
+              }
             }
+            if (found) break;
           }
-          if (found) break;
         }
       }
     }

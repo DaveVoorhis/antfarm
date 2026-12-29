@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CASTE, FOOD_TYPE, ANT_STATE, CARRY } from '../src/config.mjs';
+import { CASTE, FOOD_TYPE, ANT_STATE, CARRY, SOIL } from '../src/config.mjs';
 import { Mulberry32 } from '../src/sim/prng.mjs';
 import { World } from '../src/sim/world.mjs';
 import { Colony } from '../src/sim/colony.mjs';
@@ -974,4 +974,180 @@ test('Entrance trail-end guard: foragers do not trap in local search at entrance
       `expected scout #${w.id} to move clear of entrance (maxDist >= 22), got ${maxDist.get(w.id).toFixed(1)}`
     );
   }
+});
+
+test('Spoil deposition keeps honey on surface and sanitizeLoadedState unburies deep spoil-buried honey', () => {
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const { rng, world, colony } = makeStarter(9401);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 26, 4.0, rng, false);
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  const honeyX = entX - 18;
+  const [honey] = colony.addFood(world, FOOD_TYPE.HONEY, honeyX, rng);
+  const initMass = honey.mass;
+
+  // Deposit spoil mound right across and on top of the honey droplet
+  for (let i = 0; i < 250; i++) {
+    world.depositSpoilGrain(honey.x + rng.range(-10, 10), 28);
+  }
+  world.relaxSpoilSlopes(30, false);
+  world.recomputeSurfaceProfile();
+
+  for (let t = 0; t < 20; t++) {
+    colony.step(world, 0.05, rng, env);
+  }
+
+  const surfAtHoney = world.getSurfaceYMM(honey.x);
+  assert.equal(world.isSolidMM(honey.x, honey.y), false, 'honey must ride on top of rising spoil instead of being buried');
+  assert.ok(
+    Math.abs(honey.y - (surfAtHoney - 0.8)) < 0.25,
+    `expected honey on spoil surface (${(surfAtHoney - 0.8).toFixed(2)}), got ${honey.y.toFixed(2)}`
+  );
+  assert.equal(checkNoOverlaps(colony, world, 20, 'spoil-honey'), null);
+
+  // Mirror slot-a.antfarm #499: deeply buried honey inside SOIL.SPOIL well below r=6 mm
+  const deepSurf = world.getSurfaceYMM(honey.x);
+  const deepGy = Math.min(world.surfaceY.length - 1, Math.floor((deepSurf + 8.5) * 2));
+  const gx = world.mmToCellX(honey.x);
+  for (let gy = Math.floor(deepSurf * 2); gy <= deepGy + 1; gy++) {
+    world._setCell(gx, gy, SOIL.SPOIL, 28, false);
+  }
+  world.recomputeSurfaceProfile();
+  honey.y = world.getSurfaceYMM(honey.x) + 8.5;
+  honey.stored = false;
+  honey.carriedBy = null;
+  honey.mass = initMass;
+  assert.equal(world.isSolidMM(honey.x, honey.y), true, 'setup: honey should start deeply buried in spoil');
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const foragers = workers.slice(0, 4);
+  parkUnused(colony, world, foragers.map((w) => w.id));
+  foragers.forEach((w, i) => {
+    const x = entX + (i % 2 === 0 ? -4 - i * 1.2 : 4 + i * 1.2);
+    w.x = x;
+    w.y = world.getSurfaceYMM(x) - 0.8;
+    w.z = (i - 1.5) * 2.1;
+    w.surfacePlane = 0;
+    w.state = ANT_STATE.FORAGE;
+    w.stateTimer = 0.2;
+    w.memoryFoodX = honey.x;
+    w.memoryFoodStrength = 0.95;
+    w.targetX = w.x;
+    w.targetY = w.y;
+    w.greetCooldown = 999;
+  });
+
+  colony.sanitizeLoadedState(world);
+  const unburiedSurf = world.getSurfaceYMM(honey.x);
+  assert.equal(world.isSolidMM(honey.x, honey.y), false, 'sanitizeLoadedState must unbury spoil-buried honey');
+  assert.ok(
+    Math.abs(honey.y - (unburiedSurf - 0.8)) < 0.25,
+    `expected unburied honey at ${(unburiedSurf - 0.8).toFixed(2)}, got ${honey.y.toFixed(2)}`
+  );
+
+  let unreachableStalls = 0;
+  for (let t = 0; t < 400; t++) {
+    colony.step(world, 0.05, rng, env);
+    for (const w of foragers) {
+      if (w._pathUnreachable) unreachableStalls++;
+    }
+  }
+  assert.equal(unreachableStalls, 0, `expected 0 _pathUnreachable stalls on unburied honey, got ${unreachableStalls}`);
+  assert.ok(honey.mass < initMass, `expected workers to climb spoil mound and consume honey (${honey.mass} < ${initMass})`);
+});
+
+test('Unreachable food guard prevents entrance clustering and poisoned site memory', () => {
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const { rng, world, colony } = makeStarter(9402);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 26, 4.0, rng, false);
+  const royal = world.carveChamber('royal', entX, entY + 26, 12, 5.5, false);
+  // Sealed subterranean pocket completely unreachable from surface (within odor range of entrance)
+  const pocket = world.carveChamber('living', entX - 18, entY + 12, 5, 3.5, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  // Unstored honey inside sealed pocket (not solid soil, but topologically unreachable)
+  const trappedHoney = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.HONEY,
+    x: pocket.x,
+    y: world.getChamberFloorYMM(pocket, pocket.x) - 0.8,
+    z: 0,
+    mass: 2.2,
+    maxMass: 2.2,
+    carbs: 1.0,
+    protein: 0.0,
+    water: 0.75,
+    ageSec: 0,
+    spoilSec: null,
+    evapSec: null,
+    spoiled: false,
+    stored: false,
+    onMidden: false,
+    portable: false,
+    carriedBy: null,
+  };
+  colony.food = [trappedHoney];
+
+  // Place reachable surface seeds further out on both sides so scouts harvest them
+  const [leftSeed] = colony.addFood(world, FOOD_TYPE.SEEDS, entX - 42, rng);
+  const [rightSeed] = colony.addFood(world, FOOD_TYPE.SEEDS, entX + 42, rng);
+  const initialFoodCount = colony.food.length;
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const scouts = workers.slice(0, 4);
+  parkUnused(colony, world, scouts.map((w) => w.id));
+  scouts.forEach((w, i) => {
+    const x = entX + (i % 2 === 0 ? -4 - i : 4 + i);
+    w.x = x;
+    w.y = world.getSurfaceYMM(x) - 0.8;
+    w.z = (i - 1.5) * 2.1;
+    w.surfacePlane = 0;
+    w.angle = i % 2 === 0 ? Math.PI : 0;
+    w.facingLeft = i % 2 === 0;
+    w.state = ANT_STATE.FORAGE;
+    w.stateTimer = 0.2;
+    w.memoryFoodX = pocket.x;
+    w.memoryFoodStrength = 0.95;
+    w.targetX = w.x;
+    w.targetY = w.y;
+    w.greetCooldown = 999;
+  });
+
+  const maxDist = new Map(scouts.map((w) => [w.id, 0]));
+  let clearedMemory = false;
+  let blacklistedTrapped = false;
+  for (let t = 0; t < 600; t++) {
+    colony.step(world, 0.05, rng, env);
+    for (const w of scouts) {
+      if (w._avoidFoodId === trappedHoney.id && (w._avoidFoodTimer || 0) > 0) {
+        blacklistedTrapped = true;
+      }
+      if (w.memoryFoodX === null || Math.abs(w.memoryFoodX - pocket.x) >= 10) {
+        clearedMemory = true;
+      }
+      const d = Math.abs(w.x - entX);
+      if (d > maxDist.get(w.id)) maxDist.set(w.id, d);
+    }
+  }
+  const harvestedCount = colony.food.filter(
+    (f) => f.id !== trappedHoney.id && (f.carriedBy !== null || f.stored || f.y > world.getNaturalSurfaceYMM(f.x) + 10)
+  ).length;
+  const maxAnyDist = Math.max(...maxDist.values());
+  assert.equal(blacklistedTrapped, true, 'expected workers to blacklist unreachable trapped honey');
+  assert.equal(clearedMemory, true, 'expected poisoned memoryFoodX pointing at trapped honey to be cleared');
+  assert.ok(maxAnyDist >= 25, `expected workers to leave entrance and explore outward (maxDist >= 25), got ${maxAnyDist.toFixed(1)}`);
+  assert.ok(
+    harvestedCount > 0 || colony.food.length < initialFoodCount || leftSeed.carriedBy !== null || rightSeed.carriedBy !== null || colony.ants.some((a) => a.carrying !== CARRY.NONE),
+    `expected workers to reach and harvest reachable surface seeds (harvested=${harvestedCount})`
+  );
 });

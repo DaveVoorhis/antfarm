@@ -1905,7 +1905,7 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
       const origZ = e.bounds.z;
       const zList = [origZ, ...honeyZOpts.filter((zv) => Math.abs(zv - origZ) > 0.05)];
       let placed = false;
-      for (let absDx = 0; absDx <= 16 && !placed; absDx++) {
+      for (let absDx = 0; absDx <= 36 && !placed; absDx++) {
         const dxList = absDx === 0 ? [0] : [absDx, -absDx];
         for (const dx of dxList) {
           const cx = origX + dx;
