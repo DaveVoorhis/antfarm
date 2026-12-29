@@ -911,22 +911,35 @@ export class FormicariumScene {
           const pa = entry.placeAnim;
           pa.t += dt;
           if (pa.isNaturalPlace) {
-            // Track releasing ant's lowering jaw over [0..0.20s], then rest cleanly while jaws lift away
-            const rawU = clamp(pa.t / 0.20, 0, 1);
-            const u = rawU * rawU * (3 - 2 * rawU);
-            const carrier = pa.carrierId !== null ? this.antRigs.get(pa.carrierId) : null;
-            if (carrier && rawU < 1) {
-              carrier.rig.getMandibleCarryPose(dims.rx, this._tmpCarryPos, this._tmpCarryQuat);
-              entry.group.position.lerpVectors(this._tmpCarryPos, this._tmpRestPos, u);
-              entry.group.quaternion.slerpQuaternions(this._tmpCarryQuat, this._tmpRestQuat, u);
+            if (this._tmpRestPos.y < pa.startPos.y - 0.65) {
+              // Falling drop under gravity: damp smoothly downward without pinning back up to the jaw
+              const k = Math.min(1, dt * 28);
+              entry.group.position.lerp(this._tmpRestPos, k);
+              entry.group.quaternion.slerp(this._tmpRestQuat, k);
+              if (entry.group.position.distanceTo(this._tmpRestPos) < 0.15 || pa.t >= 0.22) {
+                entry.group.position.copy(this._tmpRestPos);
+                entry.group.quaternion.copy(this._tmpRestQuat);
+                entry.placeAnim = null;
+              }
             } else {
-              entry.group.position.lerpVectors(pa.startPos, this._tmpRestPos, u);
-              entry.group.quaternion.slerpQuaternions(pa.startQuat, this._tmpRestQuat, u);
-            }
-            if (pa.t >= pa.dur) {
-              entry.group.position.copy(this._tmpRestPos);
-              entry.group.quaternion.copy(this._tmpRestQuat);
-              entry.placeAnim = null;
+              // Close put-down: track releasing ant's lowering jaw over [0..0.20s], then rest cleanly while jaws lift away
+              const rawU = clamp(pa.t / 0.20, 0, 1);
+              const u = rawU * rawU * (3 - 2 * rawU);
+              const carrier = pa.carrierId !== null ? this.antRigs.get(pa.carrierId) : null;
+              if (carrier && rawU < 1) {
+                carrier.rig.getMandibleCarryPose(dims.rx, this._tmpCarryPos, this._tmpCarryQuat);
+                entry.group.position.lerpVectors(this._tmpCarryPos, this._tmpRestPos, u);
+                entry.group.quaternion.slerpQuaternions(this._tmpCarryQuat, this._tmpRestQuat, u);
+                entry.group.position.y = Math.min(entry.group.position.y, Math.max(pa.startPos.y, this._tmpCarryPos.y));
+              } else {
+                entry.group.position.lerpVectors(pa.startPos, this._tmpRestPos, u);
+                entry.group.quaternion.slerpQuaternions(pa.startQuat, this._tmpRestQuat, u);
+              }
+              if (pa.t >= pa.dur) {
+                entry.group.position.copy(this._tmpRestPos);
+                entry.group.quaternion.copy(this._tmpRestQuat);
+                entry.placeAnim = null;
+              }
             }
           } else if (this._tmpRestPos.y < pa.startPos.y - 0.8) {
             // Mid-air / non-placed drop: fall naturally under gravity

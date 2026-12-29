@@ -1,5 +1,6 @@
 import { WORLD, SOIL, CASTE, BROOD_STAGE, FOOD_TYPE, ANT_STATE, CARRY, SIM_DEFAULTS } from '../config.mjs';
 import { BIO, FOOD_PRESETS, DAY_SEC, thermalScale } from './biology.mjs';
+import { getFoodDimensionsMM } from '../../public/js/food-visuals.js';
 import {
   getFoodZ as getSharedFoodZ,
   getFoodZLimits,
@@ -153,6 +154,7 @@ export class Colony {
   }
 
   initStarterColony(world, rng, wallMs = Date.now()) {
+    this._lastWorld = world;
     this.ants = [];
     this.brood = [];
     this.food = [];
@@ -511,6 +513,270 @@ export class Colony {
     return avoidDish && world ? this._keepClearOfWaterDishX(fb, world, 2.2) : fb;
   }
 
+  _getFoodReleasePose(ant, food, world = this._lastWorld) {
+    const isQueen = ant?.caste === CASTE.QUEEN;
+    const s = isQueen ? 4.45 : 2.75;
+    const fr = getAntFrameReadOnly(ant);
+    const dims = getFoodDimensionsMM(food?.type || FOOD_TYPE.SEEDS, food?.id ?? 0, food?.mass ?? 1, food?.maxMass ?? 1);
+    const thoraxY = isQueen ? 0.1265 : 0;
+    const hX0 = isQueen ? 0.18 : 0.15;
+    const hY0 = isQueen ? 0.03 : 0.01;
+    const hRx = isQueen ? 0.225 : 0.21;
+    const hRy = isQueen ? 0.228 : 0.205;
+    const cranTilt = isQueen ? -0.40 : -0.34;
+    const cLocalX = Math.max(hRx * 1.24, hRx * 0.98 + (dims.rx / s) * 0.92);
+    const cLocalY = -hRy * 0.56;
+    const cosT = Math.cos(cranTilt);
+    const sinT = Math.sin(cranTilt);
+    const px = hX0 + cLocalX * cosT - cLocalY * sinT;
+    const py = hY0 + cLocalX * sinT + cLocalY * cosT;
+    const carryBend = clamp((Number.isFinite(ant?.headPitch) ? ant.headPitch : 0) - 0.24, -0.62, 0.62);
+    const cosB = Math.cos(-carryBend);
+    const sinB = Math.sin(-carryBend);
+    const lx = s * (0.34 + px * cosB - py * sinB);
+    const ly = s * (0.07 + thoraxY + px * sinB + py * cosB);
+    const restOff = this._foodRestOffsetMM(food?.type);
+    const storedSeatShift = dims.ry + 0.08 - restOff;
+    const unstoredSeatShift = dims.ry - 0.04 - restOff;
+    const x = ant.x + lx * fr.fx + ly * fr.nx;
+    let cy = ant.y + lx * fr.fy + ly * fr.ny;
+    const z = (ant.z ?? 0) + lx * fr.fz + ly * fr.nz;
+    if (world) {
+      const surfY = world.getSurfaceYMM(x);
+      const undergroundRelease = ant.y > surfY + 2.5;
+      const useClosedSurface = !food?.stored && !world.isOpenShaftMouthAt(x) && !undergroundRelease;
+      const floorY = useClosedSurface
+        ? surfY
+        : world.findFloorYMM(x, ant.y, 12.0) ?? world.findFloorYMM(ant.x, ant.y, 12.0);
+      if (floorY !== null) {
+        const activeSeatShift = food?.stored || undergroundRelease ? storedSeatShift : unstoredSeatShift;
+        const floorCy = floorY - restOff - activeSeatShift;
+        if (cy > floorCy) cy = floorCy;
+      }
+    }
+    return {
+      x,
+      cy,
+      z,
+      dims,
+      restOff,
+      storedSimY: cy + storedSeatShift,
+      unstoredSimY: cy + unstoredSeatShift,
+    };
+  }
+
+  _collectLocalFoodBounds(excludeFoodId, centerX, radiusMM = 5.5) {
+    const out = [];
+    for (const o of this.food) {
+      if (
+        o.id === excludeFoodId ||
+        o.carriedBy !== null ||
+        o.type === FOOD_TYPE.WATER ||
+        (o.mass ?? 0) <= 0.01 ||
+        Math.abs(o.x - centerX) > radiusMM
+      ) {
+        continue;
+      }
+      const ob = getFoodBounds(o);
+      if (ob) out.push(ob);
+    }
+    return out;
+  }
+
+  _applyGravityRelease(ant, f, releasePose, placeX, placeZ, targetSup, world, opts = {}) {
+    const maxHorizDrift = opts.maxHorizontalDrift ?? 2.0;
+    const maxZDrift = opts.maxZDrift ?? 0.25;
+    const minAllowedCy = releasePose.cy - 0.18;
+    const seatShift = f.stored
+      ? releasePose.dims.ry + 0.08 - releasePose.restOff
+      : releasePose.dims.ry - 0.04 - releasePose.restOff;
+
+    f.carriedBy = null;
+    f.x = placeX;
+    f.z = placeZ;
+    f._noRiseCy = minAllowedCy;
+    f._noRiseTicks = 6;
+
+    if (!targetSup) {
+      const releaseSimY = f.stored ? releasePose.storedSimY : releasePose.unstoredSimY;
+      const floorY = world ? world.findFloorYMM(placeX, ant.y, 12.0) : null;
+      f.y = floorY !== null ? Math.min(releaseSimY, floorY - releasePose.restOff) : releaseSimY;
+      delete f._falling;
+      delete f._vy;
+      return;
+    }
+
+    const dropDistMM = targetSup.cy - releasePose.cy;
+    if (dropDistMM > 0.45) {
+      const headSp = getAntBodySpheres(ant)[0];
+      let startCy = releasePose.cy;
+      const maxStepCy = Math.min(targetSup.cy, releasePose.cy + 0.55);
+      while (startCy < maxStepCy - 1e-4) {
+        const hit = sphereEllipsoidOverlap(
+          headSp,
+          {
+            x: placeX,
+            y: startCy,
+            z: placeZ,
+            rx: releasePose.dims.rx,
+            ry: releasePose.dims.ry,
+            rz: releasePose.dims.rz,
+          },
+          0.02
+        );
+        if (!hit) break;
+        startCy = Math.min(maxStepCy, startCy + 0.15);
+      }
+      const startSimY = startCy + seatShift;
+      const testItem = { ...f, x: placeX, y: startSimY, z: placeZ, carriedBy: null };
+      const overlapsFood = this.food.some(
+        (o) =>
+          o.id !== f.id &&
+          o.carriedBy === null &&
+          o.type !== FOOD_TYPE.WATER &&
+          (o.mass ?? 0) > 0.01 &&
+          foodPiecesOverlap(testItem, o, 0.01)
+      );
+      if (world && !world.isSolidMM(placeX, startSimY) && startSimY < targetSup.simY - 0.04 && !overlapsFood) {
+        f.y = startSimY;
+        f._falling = true;
+        f._vy = 0;
+        return;
+      }
+    }
+
+    f.y = targetSup.simY;
+    delete f._falling;
+    delete f._vy;
+    const needsSettle =
+      targetSup.supportedBy !== null ||
+      this.food.some(
+        (o) =>
+          o.id !== f.id &&
+          o.carriedBy === null &&
+          o.type !== FOOD_TYPE.WATER &&
+          (o.mass ?? 0) > 0.01 &&
+          foodPiecesOverlap(f, o, 0.01)
+      );
+    if (needsSettle) {
+      resolveFoodCollisions(this, world, {
+        settleIds: new Set([f.id]),
+        maxRollSteps: 8,
+        maxHorizontalDrift: maxHorizDrift,
+        maxZDrift,
+        maxRiseCy: minAllowedCy,
+      });
+    }
+  }
+
+  _placeReleasedFood(ant, f, world, opts = {}) {
+    const onSurface = Boolean(opts.onSurface);
+    const minX = WORLD.WALL_MARGIN_MM + 2;
+    const maxX = WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2;
+    const rawDropX = opts.dropX ?? this._getMandibleDropX(ant, world, minX, maxX, onSurface);
+    const dropX = clamp(rawDropX, minX, maxX);
+    const releasePose = this._getFoodReleasePose(ant, f, world);
+    const zLim = getFoodZLimits(f);
+    const dropZ = clamp(ant.z ?? releasePose.z, zLim.minZ, zLim.maxZ);
+    const minAllowedCy = releasePose.cy - 0.18;
+    const dishBox = world ? getWaterDishBox(world) : null;
+    const localExisting = this._collectLocalFoodBounds(f.id, (dropX + ant.x) * 0.5, 7.5);
+
+    const zCands = [];
+    for (const off of [0, -0.25, 0.25, -0.5, 0.5, -1.0, 1.0, -1.5, 1.5]) {
+      const cz = clamp(dropZ + off, zLim.minZ, zLim.maxZ);
+      if (!zCands.some((v) => Math.abs(v - cz) < 0.05)) zCands.push(cz);
+    }
+
+    const toAnt = Math.sign(ant.x - dropX) || 1;
+    const rawXCands = [
+      dropX,
+      dropX + 0.5 * toAnt,
+      dropX - 0.5 * toAnt,
+      dropX + 1.0 * toAnt,
+      dropX - 1.0 * toAnt,
+      dropX + 1.5 * toAnt,
+      dropX - 1.5 * toAnt,
+      dropX + 2.0 * toAnt,
+      dropX + 2.5 * toAnt,
+      ant.x,
+      ant.x + 0.5 * toAnt,
+      ant.x - 0.5 * toAnt,
+      ant.x + 1.0 * toAnt,
+    ];
+    const xCands = [];
+    for (const rx of rawXCands) {
+      const clampedX = clamp(rx, minX, maxX);
+      if (Math.abs(clampedX - ant.x) > 3.0) continue;
+      const cx = onSurface && world ? this._keepClearOfWaterDishX(clampedX, world, 2.2) : clampedX;
+      if (!xCands.some((v) => Math.abs(v - cx) < 0.15)) xCands.push(cx);
+    }
+
+    let chosenX = dropX;
+    let chosenZ = dropZ;
+    let chosenSup = null;
+    for (const cx of xCands) {
+      const forceSurf = onSurface && (!world || !world.isOpenShaftMouthAt(cx));
+      const refY = forceSurf ? world.getSurfaceYMM(cx) : ant.y;
+      const ceilY = !world || forceSurf ? null : world.findCeilingYMM(cx, ant.y, 12);
+      for (const cz of zCands) {
+        const probe = { ...f, x: cx, y: refY - releasePose.restOff, z: cz, carriedBy: null };
+        const pBounds = getFoodBounds(probe);
+        if (!pBounds) continue;
+        const sup = computeFoodSupportAt(
+          probe,
+          pBounds,
+          cx,
+          cz,
+          refY,
+          ceilY,
+          localExisting,
+          world,
+          dishBox,
+          { forceSurfaceFloor: forceSurf }
+        );
+        if (sup && sup.cy >= minAllowedCy) {
+          chosenX = cx;
+          chosenZ = cz;
+          chosenSup = sup;
+          break;
+        }
+      }
+      if (chosenSup) break;
+    }
+
+    if (chosenSup) {
+      this._applyGravityRelease(ant, f, releasePose, chosenX, chosenZ, chosenSup, world, {
+        maxHorizontalDrift: opts.maxHorizontalDrift ?? 2.0,
+        maxZDrift: opts.maxZDrift ?? 0.25,
+      });
+      return;
+    }
+
+    const releaseSimY = f.stored ? releasePose.storedSimY : releasePose.unstoredSimY;
+    const fbFloorY = onSurface && world
+      ? world.getSurfaceYMM(dropX)
+      : world
+      ? world.findFloorYMM(dropX, ant.y, 12)
+      : null;
+    f.carriedBy = null;
+    f.x = dropX;
+    f.z = dropZ;
+    f._noRiseCy = minAllowedCy;
+    f._noRiseTicks = 6;
+    f.y = fbFloorY !== null ? Math.min(releaseSimY, fbFloorY - releasePose.restOff) : releaseSimY;
+    if (world && world.isSolidMM(f.x, f.y)) {
+      f.x = ant.x;
+      const antFloorY = world.findFloorYMM(ant.x, ant.y, 12);
+      f.y =
+        antFloorY !== null && !world.isSolidMM(ant.x, antFloorY - releasePose.restOff)
+          ? Math.min(releaseSimY, antFloorY - releasePose.restOff)
+          : ant.y;
+    }
+    delete f._falling;
+    delete f._vy;
+  }
+
   _standXForSpot(world, spotX, floorY, chamber) {
     const dirToCenter = Math.sign(chamber.x - spotX) || 1;
     const minX = chamber.x - chamber.rx * 0.72;
@@ -525,6 +791,57 @@ export class Colony {
       }
     }
     return clamp(spotX, minX, maxX);
+  }
+
+  _getChamberStandPoseForSpot(ant, world, spot, chamber, solidObjects = null) {
+    const solids = solidObjects || this._stepSolidObjects || collectSolidObjects(this);
+    const standZ = Number.isFinite(spot.z) ? spot.z : clamp(ant?.z ?? 1.75, -2.4, 2.6);
+    const minX = chamber.x - chamber.rx * 0.72;
+    const maxX = chamber.x + chamber.rx * 0.72;
+    const dirToCenter = Math.sign(chamber.x - spot.x) || 1;
+
+    const evalCand = (candX) => {
+      const candFloorY = world.getChamberFloorYMM(chamber, candX);
+      const candCeilY = world.findCeilingYMM(candX, candFloorY - 0.6, 14) ?? (chamber.y - chamber.ry);
+      const candStandY = ant
+        ? getAntClimbableStandY(ant, candX, standZ, candFloorY, solids, world)
+        : candFloorY - WORKER_FOOT_MM;
+      if (world.isSolidMM(candX, candStandY) || candStandY < candCeilY + WORKER_FOOT_MM) {
+        return null;
+      }
+      return { x: candX, y: candStandY, z: standZ };
+    };
+
+    const candidates = [];
+    for (const off of [2.2, 1.8, 1.4, 1.0, 0.5]) {
+      for (const s of [dirToCenter, -dirToCenter]) {
+        const candX = clamp(spot.x + s * off, minX, maxX);
+        const res = evalCand(candX);
+        if (res) candidates.push(res);
+      }
+    }
+    const selfRes = evalCand(clamp(spot.x, minX, maxX));
+    if (selfRes) candidates.push(selfRes);
+
+    // Prefer standing >= 0.85 mm away on top of the pile at or above spot.y
+    const preferred = candidates.find((c) => Math.abs(c.x - spot.x) >= 0.85 && c.y <= spot.y + 0.08);
+    if (preferred) return preferred;
+    // Fallback 1: any clear spot at or above spot.y (e.g. directly atop the mound)
+    const elevated = candidates.find((c) => c.y <= spot.y + 0.08);
+    if (elevated) return elevated;
+    // Fallback 2: highest clear candidate
+    if (candidates.length > 0) {
+      let best = candidates[0];
+      for (let i = 1; i < candidates.length; i++) {
+        if (candidates[i].y < best.y) best = candidates[i];
+      }
+      return best;
+    }
+    return {
+      x: this._standXForSpot(world, spot.x, spot.floorY, chamber),
+      y: spot.floorY - WORKER_FOOT_MM,
+      z: standZ,
+    };
   }
 
   _isClearChamberFloorSpot(world, x, y) {
@@ -852,15 +1169,41 @@ export class Colony {
     if (destChamber) {
       const foodType = this._carryToFoodType(ant.carrying) || FOOD_TYPE.PROTEIN;
       const spot = this._findChamberStorageSpot(world, destChamber, foodType, rng, ant.carryingId);
-      const standX = this._standXForSpot(world, spot.x, spot.floorY, destChamber);
+      const standPose = this._getChamberStandPoseForSpot(ant, world, spot, destChamber);
       ant._depositSpotX = spot.x;
-      ant._depositSpotZ = Number.isFinite(spot.z)
-        ? spot.z
-        : clamp(1.3 + ((Math.abs((ant.carryingId || 1) * 17) % 10) / 10) * 0.95, 1.3, 2.25);
-      this._setDestination(ant, standX, spot.floorY - WORKER_FOOT_MM, world);
+      ant._depositSpotZ = standPose.z;
+      ant._returnChamberId = destChamber.id;
+      this._setDestination(ant, standPose.x, standPose.y, world);
+      if (ant._pathUnreachable && (world.chambers?.length || 0) > 1) {
+        const rank = (c) =>
+          c.type === 'granary' ? 0 : c.type === 'living' ? 1 : c.type === 'nursery' ? 2 : 3;
+        const fallbacks = world.chambers
+          .filter((c) => c.id !== destChamber.id)
+          .sort((a, b) => rank(a) - rank(b));
+        let foundReachable = false;
+        for (const altCh of fallbacks) {
+          const altSpot = this._findChamberStorageSpot(world, altCh, foodType, rng, ant.carryingId);
+          const altPose = this._getChamberStandPoseForSpot(ant, world, altSpot, altCh);
+          this._setDestination(ant, altPose.x, altPose.y, world);
+          if (!ant._pathUnreachable) {
+            ant._depositSpotX = altSpot.x;
+            ant._depositSpotZ = altPose.z;
+            ant._returnChamberId = altCh.id;
+            foundReachable = true;
+            break;
+          }
+        }
+        if (!foundReachable) {
+          ant._depositSpotX = spot.x;
+          ant._depositSpotZ = standPose.z;
+          ant._returnChamberId = destChamber.id;
+          this._setDestination(ant, standPose.x, standPose.y, world);
+        }
+      }
     } else {
       ant._depositSpotX = null;
       ant._depositSpotZ = null;
+      ant._returnChamberId = null;
       const deepest = this._deepestNode(world);
       if (deepest && deepest.y > world.getNaturalSurfaceYMM(deepest.x) + 10) {
         this._setDestination(ant, deepest.x, deepest.y - 0.8, world);
@@ -1674,6 +2017,7 @@ export class Colony {
 
   step(world, dtSec, rng, env, wallMs = Date.now()) {
     if (dtSec <= 0) return;
+    this._lastWorld = world;
 
     const moveDt = Math.min(dtSec, 0.5); // Keep physical positions stable during fast-forward tests
     this._ensureNodeLinks(world);
@@ -2053,6 +2397,78 @@ export class Colony {
       }
     }
 
+    // Align 3D yaw of underground food-pile workers to their actual post-collision travel vector
+    // (only committing the updated frame if strictly clear of soil, dish, solid objects, and other ants).
+    const syncDishBox = getWaterDishBox(world);
+    for (const ant of this.ants) {
+      if (
+        ant.state === ANT_STATE.DEAD ||
+        ant.caste === CASTE.QUEEN ||
+        ant.state === ANT_STATE.NURSE ||
+        (ant.surfacePlane || 0) !== 0 ||
+        (ant.turnProgress ?? -1) >= 0 ||
+        (ant._pileStepOffTimer || 0) <= 0 ||
+        Math.abs(ant.z ?? 0) >= 3.15 ||
+        !ant._stepStart
+      ) {
+        continue;
+      }
+      const totDx = ant.x - ant._stepStart.x;
+      const totDy = ant.y - ant._stepStart.y;
+      const totDz = (ant.z ?? 0) - ant._stepStart.z;
+      const totFwd = totDx * Math.cos(ant.angle || 0) + totDy * Math.sin(ant.angle || 0);
+      if (totFwd > 0.03 || (totFwd >= -0.02 && Math.abs(totDz) > 0.04)) {
+        const trueDirZ = clamp(totDz / Math.max(0.06, Math.abs(totFwd)), -0.55, 0.55);
+        ant._travelDirZ = (ant._travelDirZ || 0) + (trueDirZ - (ant._travelDirZ || 0)) * Math.min(1, moveDt * 18.0);
+      } else if (ant._travelDirZ) {
+        ant._travelDirZ *= Math.max(0, 1 - moveDt * 10.0);
+        if (Math.abs(ant._travelDirZ) < 0.005) ant._travelDirZ = 0;
+      }
+      if (!ant._travelDirZ && Math.abs(ant.fz || 0) <= 0.02) continue;
+      const savedFr = {
+        nx: ant.nx,
+        ny: ant.ny,
+        nz: ant.nz,
+        fx: ant.fx,
+        fy: ant.fy,
+        fz: ant.fz,
+        frameSync: ant._frameSync ? { ...ant._frameSync } : undefined,
+      };
+      syncAntFrameOnManifold(ant, world, postSolidObjects);
+      let ok = hasAllSpheresClearOfSoil(ant, world, ant.x, ant.y, ant.z ?? 0);
+      if (ok && syncDishBox && antOverlapsWaterDish(ant, syncDishBox, 0)) ok = false;
+      if (ok) {
+        for (const obj of postSolidObjects) {
+          if (obj.ref?.carriedBy === ant.id) continue;
+          if (Math.abs(ant.x - obj.x) > obj.rx + 4.5 || Math.abs(ant.y - obj.y) > obj.ry + 4.5) continue;
+          if (antOverlapsObject(ant, obj, 0)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (ok) {
+        for (const other of this.ants) {
+          if (other === ant || other.state === ANT_STATE.DEAD) continue;
+          if (Math.abs(ant.x - other.x) > 9.0 || Math.abs(ant.y - other.y) > 9.0) continue;
+          if (antsOverlap(ant, other, 0)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (!ok) {
+        ant.nx = savedFr.nx;
+        ant.ny = savedFr.ny;
+        ant.nz = savedFr.nz;
+        ant.fx = savedFr.fx;
+        ant.fy = savedFr.fy;
+        ant.fz = savedFr.fz;
+        if (savedFr.frameSync === undefined) delete ant._frameSync;
+        else ant._frameSync = savedFr.frameSync;
+      }
+    }
+
     // Stamp 3D surface frames to final resolved positions without rotating spheres post-collision;
     // if collision resolution changed surfacePlane/angle/facingLeft/turnProgress (converging on legacyPoseToFrame),
     // rebuild the frame from that exact converged legacy pose.
@@ -2290,7 +2706,12 @@ export class Colony {
 
     const uncarriedFood = [];
     for (const f of this.food) {
-      if ((f.carriedBy !== null && f.carriedBy !== undefined) || f.type === FOOD_TYPE.WATER) continue;
+      if (f.carriedBy !== null && f.carriedBy !== undefined) {
+        if (f._noRiseCy !== undefined) delete f._noRiseCy;
+        if (f._noRiseTicks !== undefined) delete f._noRiseTicks;
+        continue;
+      }
+      if (f.type === FOOD_TYPE.WATER) continue;
       const b = getFoodBounds(f);
       if (b) uncarriedFood.push({ f, bounds: b });
     }
@@ -2347,9 +2768,11 @@ export class Colony {
           f.y = Math.min(f.y + f._vy * moveDt, supportY);
           bounds = getFoodBounds(f);
           if (bounds) {
+            const preX = f.x;
+            const preZ = bounds.z;
             const antHit = resolveFallingObjectAgainstAnts(f, bounds, this, world);
             if (antHit?.adjusted) {
-              const sup2 = computeFoodSupportAt(
+              let sup2 = computeFoodSupportAt(
                 f,
                 bounds,
                 f.x,
@@ -2361,8 +2784,33 @@ export class Colony {
                 dishBox,
                 { forceSurfaceFloor: onClosedSurface }
               );
+              if (sup2 && sup2.simY < prevY - 0.15) {
+                const { minZ, maxZ } = getFoodZLimits(f);
+                const oppZ = clamp(2 * preZ - bounds.z, minZ, maxZ);
+                if (Math.abs(oppZ - bounds.z) > 0.05) {
+                  const supOpp = computeFoodSupportAt(
+                    f,
+                    bounds,
+                    preX,
+                    oppZ,
+                    f.y,
+                    ceilY,
+                    processedBounds,
+                    world,
+                    dishBox,
+                    { forceSurfaceFloor: onClosedSurface }
+                  );
+                  if (supOpp && supOpp.simY >= prevY - 0.15) {
+                    f.x = preX;
+                    f.z = oppZ;
+                    bounds.x = preX;
+                    bounds.z = oppZ;
+                    sup2 = supOpp;
+                  }
+                }
+              }
               if (sup2) {
-                supportY = sup2.simY;
+                supportY = sup2.simY < prevY - 0.15 ? Math.max(prevY, sup2.simY) : sup2.simY;
                 if (f.y > supportY) f.y = supportY;
               }
             }
@@ -2392,6 +2840,7 @@ export class Colony {
                   {
                     maxRollSteps: Math.max(4, Math.round(moveDt * 48)),
                     forceSurfaceFloor: onClosedSurface,
+                    maxRiseCy: Number.isFinite(f._noRiseCy) ? f._noRiseCy : undefined,
                   }
                 );
                 if (settled) {
@@ -2418,13 +2867,14 @@ export class Colony {
             {
               maxRollSteps: 12,
               forceSurfaceFloor: onClosedSurface,
+              maxRiseCy: Number.isFinite(f._noRiseCy) ? f._noRiseCy : undefined,
             }
           );
           if (settled) {
             f.x = settled.x;
             f.y = settled.simY;
             f.z = settled.z;
-          } else {
+          } else if (!(Number.isFinite(f._noRiseCy) && sup && sup.cy < f._noRiseCy)) {
             f.y = supportY;
           }
           this._foodSettleSig.delete(f.id);
@@ -2513,6 +2963,14 @@ export class Colony {
         } else {
           if (f._vy !== undefined) delete f._vy;
           if (f._falling !== undefined) delete f._falling;
+        }
+      }
+
+      if (!f._falling && f._noRiseTicks > 0) {
+        f._noRiseTicks -= 1;
+        if (f._noRiseTicks <= 0) {
+          delete f._noRiseTicks;
+          delete f._noRiseCy;
         }
       }
 
@@ -2854,33 +3312,11 @@ export class Colony {
     if (this._isFoodCarry(ant.carrying)) {
       const f = this.food.find((it) => it.id === ant.carryingId);
       if (f) {
-        f.carriedBy = null;
-        f.z = clamp(ant.z ?? this._getFoodZ(f), -3.2, 3.2);
-        const restOff = this._foodRestOffsetMM(f.type);
-        if (onSurface) {
-          f.x = this._getMandibleDropX(
-            ant,
-            world,
-            WORLD.WALL_MARGIN_MM + 2,
-            WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2,
-            true
-          );
-          f.y = world.getSurfaceYMM(f.x) - restOff;
-        } else {
-          f.x = this._getMandibleDropX(
-            ant,
-            world,
-            WORLD.WALL_MARGIN_MM + 2,
-            WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2,
-            false
-          );
-          const floorY = world ? world.findFloorYMM(f.x, ant.y, 12) : null;
-          f.y = floorY !== null ? floorY - restOff : ant.y;
-          if (world && world.isSolidMM(f.x, f.y)) {
-            f.x = ant.x;
-            f.y = ant.y;
-          }
-        }
+        this._placeReleasedFood(ant, f, world, {
+          onSurface,
+          maxHorizontalDrift: 2.0,
+          maxZDrift: 0.25,
+        });
       }
     } else if (ant.carrying === CARRY.EGG || ant.carrying === CARRY.LARVA || ant.carrying === CARRY.PUPA) {
       const b = this.brood.find((it) => it.id === ant.carryingId);
@@ -5710,6 +6146,7 @@ export class Colony {
             this._performTrophallaxis(ant, queen, world, rng);
             ant._layFoodTrail = false;
             ant._lastPatchRich = false;
+            ant._returnChamberId = null;
             break;
           }
           const needyNurse = this.ants.find(
@@ -5728,16 +6165,19 @@ export class Colony {
             this._performTrophallaxis(ant, needyNurse, world, rng);
             ant._layFoodTrail = false;
             ant._lastPatchRich = false;
+            ant._returnChamberId = null;
             break;
           }
           if (dist(ant.x, ant.y, ant.targetX, ant.targetY) < 3.0) {
             ant._layFoodTrail = false;
             ant._lastPatchRich = false;
+            ant._returnChamberId = null;
             ant.state = this._defaultRoleState(ant, rng, world, env, avgEnergy);
             ant.stateTimer = rng.range(8, 18);
           } else if (ant.stateTimer <= 0) {
             ant._layFoodTrail = false;
             ant._lastPatchRich = false;
+            ant._returnChamberId = null;
             ant.targetX = ant.x;
             ant.targetY = ant.y;
             ant.waypointIds = null;
@@ -5749,7 +6189,7 @@ export class Colony {
         }
         const targetStorageChamber = world.chambers.find(
           (c) =>
-            c.type !== 'royal' &&
+            (c.type !== 'royal' || c.id === ant._returnChamberId) &&
             Math.abs(ant.targetX - c.x) <= c.rx * 0.85 &&
             Math.abs(ant.targetY - c.y) <= c.ry + 4.0
         );
@@ -5762,7 +6202,28 @@ export class Colony {
           this._routeReturnFoodToChamber(ant, world, destChamber, rng, queen);
           break;
         }
-        if (destChamber && dist(ant.x, ant.y, ant.targetX, ant.targetY) < 18) {
+        if (destChamber && Math.abs(ant.x - destChamber.x) <= destChamber.rx + 4) {
+          if (dist(ant.x, ant.y, ant.targetX, ant.targetY) < 18) {
+            ant._approachDepositZ = ant._depositSpotZ ?? 1.75;
+          }
+          const tgtFloorY = world.getChamberFloorYMM(destChamber, ant.targetX);
+          const nearTargetX = Math.abs(ant.x - ant.targetX) <= 6.0;
+          const sampleZ = nearTargetX ? (ant.z ?? ant._depositSpotZ ?? 1.75) : (ant._depositSpotZ ?? ant.z ?? 1.75);
+          const tgtWalkY = getAntClimbableStandY(
+            ant,
+            ant.targetX,
+            sampleZ,
+            tgtFloorY,
+            this._stepSolidObjects,
+            world
+          );
+          if (
+            !world.isSolidMM(ant.targetX, tgtWalkY) &&
+            (nearTargetX ? Math.abs(tgtWalkY - ant.targetY) > 0.15 : tgtWalkY < ant.targetY - 0.15)
+          ) {
+            ant.targetY = tgtWalkY;
+          }
+        } else if (destChamber && dist(ant.x, ant.y, ant.targetX, ant.targetY) < 18) {
           ant._approachDepositZ = ant._depositSpotZ ?? 1.75;
         }
         const deepest = !destChamber ? this._deepestNode(world) : null;
@@ -5770,7 +6231,8 @@ export class Colony {
           destChamber &&
           Math.abs(ant.targetX - destChamber.x) <= destChamber.rx * 0.85 &&
           Math.abs(ant.targetY - destChamber.y) <= destChamber.ry + 4.0 &&
-          dist(ant.x, ant.y, ant.targetX, ant.targetY) < 1.8 &&
+          Math.abs(ant.x - ant.targetX) < 1.8 &&
+          Math.abs(ant.y - ant.targetY) < 2.0 &&
           (!Number.isFinite(ant._depositSpotX) ||
             Math.abs(ant._depositSpotX - ant.x) <= 2.65 ||
             ant.stateTimer <= 4);
@@ -5778,7 +6240,10 @@ export class Colony {
         let arrivedChamberCenter = false;
         if (destChamber && !arrivedTargetInChamber && !(ant._retargetDropCount > 0)) {
           const centerFloorY = world.getChamberFloorYMM(destChamber, destChamber.x) - WORKER_FOOT_MM;
-          if (dist(ant.x, ant.y, destChamber.x, centerFloorY) < 2.4) {
+          if (
+            dist(ant.x, ant.y, destChamber.x, centerFloorY) < 2.4 &&
+            Math.abs((ant.z ?? 0) - clamp(ant.z ?? 0, -2.4, 2.6)) <= 0.35
+          ) {
             const cMinX = destChamber.x - destChamber.rx * 0.68;
             const cMaxX = destChamber.x + destChamber.rx * 0.68;
             const foodObj = this.food.find((it) => it.id === ant.carryingId);
@@ -5823,6 +6288,27 @@ export class Colony {
               if (destChamber) {
                 const cMinX = destChamber.x - destChamber.rx * 0.68;
                 const cMaxX = destChamber.x + destChamber.rx * 0.68;
+                const hitFallbackCap = (ant._retargetDropCount || 0) >= 2 || ant.stateTimer <= 4;
+                const zLim = getFoodZLimits({ ...f, stored: true });
+                const antZ = ant.z ?? 1.75;
+                const dropZ = clamp(antZ, zLim.minZ, zLim.maxZ);
+                if (!hitFallbackCap && Math.abs(antZ - dropZ) > 0.45) {
+                  const spot = this._findChamberStorageSpot(world, destChamber, f.type, rng, f.id, ant.x);
+                  const standPose = this._getChamberStandPoseForSpot(ant, world, spot, destChamber);
+                  ant._retargetDropCount = (ant._retargetDropCount || 0) + 1;
+                  ant._depositSpotX = spot.x;
+                  ant._depositSpotZ = standPose.z;
+                  ant._approachDepositZ = standPose.z;
+                  ant.targetZ = standPose.z;
+                  this._setDestination(ant, standPose.x, standPose.y, world);
+                  break;
+                }
+
+                const releasePose = this._getFoodReleasePose(ant, f, world);
+                const minAllowedCy = releasePose.cy - 0.18;
+                const dishBox = getWaterDishBox(world);
+                const localExisting = this._collectLocalFoodBounds(f.id, ant.x, 5.5);
+
                 let jawX = this._getMandibleDropX(ant, world, cMinX, cMaxX, false);
                 if (
                   Number.isFinite(ant._depositSpotX) &&
@@ -5837,21 +6323,6 @@ export class Colony {
                 const aheadFloorY = world.getChamberFloorYMM(destChamber, jawX);
                 const aheadBaseY = aheadFloorY - restOff;
                 const aheadClear = this._isClearChamberFloorSpot(world, jawX, aheadBaseY);
-                let nearCount = 0;
-                if (aheadClear) {
-                  for (const o of this.food) {
-                    if (
-                      o.id !== f.id &&
-                      o.stored &&
-                      o.carriedBy === null &&
-                      o.type !== FOOD_TYPE.WATER &&
-                      Math.abs(o.x - jawX) < 1.35 &&
-                      Math.abs(o.y - aheadBaseY) < 4.5
-                    ) {
-                      nearCount++;
-                    }
-                  }
-                }
                 const queenInDest =
                   queen && dist(queen.x, queen.y, destChamber.x, destChamber.y) <= destChamber.rx + 2;
                 const qSpan = queenInDest ? this._getQueenHorizontalSpan(queen) : null;
@@ -5859,176 +6330,145 @@ export class Colony {
                   !qSpan ||
                   ((x < qSpan.minX - 1.4 || x > qSpan.maxX + 1.4) && Math.abs(x - queen.x) >= 4.2);
                 const clearOfQueen = isSpotClearOfQueen(jawX);
-                const hitFallbackCap = (ant._retargetDropCount || 0) >= 2 || ant.stateTimer <= 4;
-                let jawUnstable = false;
-                if (aheadClear && clearOfQueen && nearCount < 3) {
-                  const zLimPreview = getFoodZLimits({ ...f, stored: true });
-                  const dropZ = clamp(ant.z ?? 1.75, zLimPreview.minZ, zLimPreview.maxZ);
-                  const previewItem = { ...f, x: jawX, y: aheadBaseY, z: dropZ, stored: true, carriedBy: null };
-                  const previewBounds = getFoodBounds(previewItem);
-                  if (previewBounds) {
-                    const localExisting = [];
-                    for (const o of this.food) {
-                      if (
-                        o.id === f.id ||
-                        o.carriedBy !== null ||
-                        o.type === FOOD_TYPE.WATER ||
-                        (o.mass ?? 0) <= 0.01 ||
-                        Math.abs(o.x - jawX) > 5.0
-                      ) {
-                        continue;
-                      }
-                      const ob = getFoodBounds(o);
-                      if (ob) localExisting.push(ob);
-                    }
-                    const jawCeilY = world.findCeilingYMM(jawX, aheadBaseY, 12) ?? (destChamber.y - destChamber.ry);
-                    const jawSup = computeFoodSupportAt(
-                      previewItem,
-                      previewBounds,
-                      jawX,
-                      dropZ,
-                      aheadFloorY,
-                      jawCeilY,
-                      localExisting,
-                      world,
-                      getWaterDishBox(world)
-                    );
-                    if (
-                      !jawSup ||
-                      (jawSup.supportedBy !== null &&
-                        !evaluateFoodStability(previewItem, previewBounds, jawSup, localExisting, world, 0.08).stable)
-                    ) {
-                      jawUnstable = true;
-                    }
-                  }
-                }
 
+                const evalDrop = (cx, cz) => {
+                  const cFloorY = world.getChamberFloorYMM(destChamber, cx);
+                  const cBaseY = cFloorY - restOff;
+                  if (world.isSolidMM(cx, cBaseY)) return null;
+                  const probe = { ...f, x: cx, y: cBaseY, z: cz, stored: true, carriedBy: null };
+                  const pBounds = getFoodBounds(probe);
+                  if (!pBounds) return null;
+                  const cCeilY = world.findCeilingYMM(cx, cBaseY, 12) ?? (destChamber.y - destChamber.ry);
+                  const sup = computeFoodSupportAt(
+                    probe,
+                    pBounds,
+                    cx,
+                    cz,
+                    cFloorY,
+                    cCeilY,
+                    localExisting,
+                    world,
+                    dishBox
+                  );
+                  if (!sup) return null;
+                  const stable =
+                    sup.supportedBy === null ||
+                    evaluateFoodStability(probe, pBounds, sup, localExisting, world, 0.08).stable;
+                  return {
+                    x: cx,
+                    z: cz,
+                    sup,
+                    noRise: sup.cy >= minAllowedCy,
+                    stable,
+                    clearOfQueen: isSpotClearOfQueen(cx),
+                  };
+                };
+
+                const jawEval = aheadClear && clearOfQueen ? evalDrop(jawX, dropZ) : null;
                 let placeX = null;
-                let placeY = null;
-                if (aheadClear && clearOfQueen && nearCount < 3 && !jawUnstable) {
-                  placeX = jawX;
-                  placeY = aheadBaseY - Math.floor(nearCount / 3) * 0.62;
-                  if (world.isSolidMM(placeX, placeY)) placeY = aheadBaseY;
-                } else if (hitFallbackCap) {
-                  // Place at nearest clear floor point within <= 2.5 mm of ant.x (NEVER teleport across chamber)
-                  const zLimFb = getFoodZLimits({ ...f, stored: true });
-                  const fbZ = clamp(ant.z ?? 1.75, zLimFb.minZ, zLimFb.maxZ);
-                  let bestNonOverlapDist = Infinity;
-                  let bestNonOverlapX = null;
-                  let bestNonOverlapY = null;
-                  let bestClearDist = Infinity;
-                  let bestClearX = null;
-                  let bestClearY = null;
-                  let furthestQDist = -1;
-                  let furthestX = null;
-                  let furthestY = null;
-                  for (const dx of [0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5]) {
-                    const cx = clamp(ant.x + dx, cMinX, cMaxX);
-                    const cfy = world.getChamberFloorYMM(destChamber, cx) - restOff;
-                    if (!world.isSolidMM(cx, cfy)) {
-                      if (isSpotClearOfQueen(cx)) {
-                        const dJ = Math.abs(cx - jawX);
-                        const overlapsStored = this.food.some(
-                          (o) =>
-                            o.id !== f.id &&
-                            o.stored &&
-                            o.carriedBy === null &&
-                            o.type !== FOOD_TYPE.WATER &&
-                            foodPiecesOverlap({ ...f, x: cx, y: cfy, z: fbZ }, o, 0.01)
-                        );
-                        if (!overlapsStored && dJ < bestNonOverlapDist) {
-                          bestNonOverlapDist = dJ;
-                          bestNonOverlapX = cx;
-                          bestNonOverlapY = cfy;
-                        }
-                        if (dJ < bestClearDist) {
-                          bestClearDist = dJ;
-                          bestClearX = cx;
-                          bestClearY = cfy;
-                        }
-                      }
-                      const dQ = queen ? Math.abs(cx - queen.x) : 0;
-                      if (dQ > furthestQDist) {
-                        furthestQDist = dQ;
-                        furthestX = cx;
-                        furthestY = cfy;
-                      }
-                    }
-                  }
-                  if (bestNonOverlapX !== null) {
-                    placeX = bestNonOverlapX;
-                    placeY = bestNonOverlapY;
-                  } else if (bestClearX !== null) {
-                    placeX = bestClearX;
-                    placeY = bestClearY;
-                  } else if (furthestX !== null) {
-                    placeX = furthestX;
-                    placeY = furthestY;
-                  } else {
-                    placeX = clamp(ant.x, cMinX, cMaxX);
-                    placeY = Math.min(aheadBaseY, ant.y);
-                  }
-                } else {
+                let placeZ = dropZ;
+                let targetSup = null;
+
+                if (jawEval && jawEval.noRise && jawEval.stable) {
+                  placeX = jawEval.x;
+                  placeZ = jawEval.z;
+                  targetSup = jawEval.sup;
+                } else if (!hitFallbackCap) {
                   const spot = this._findChamberStorageSpot(world, destChamber, f.type, rng, f.id, ant.x);
-                  if (Math.abs(spot.x - ant.x) <= 2.65 && Math.abs(spot.y - ant.y) <= 3.0) {
-                    placeX = spot.x;
-                    placeY = spot.y;
+                  const spotZ = clamp(spot.z ?? dropZ, zLim.minZ, zLim.maxZ);
+                  const spotEval =
+                    Math.abs(spot.x - ant.x) <= 2.65 && Math.abs(spotZ - antZ) <= 0.35
+                      ? evalDrop(spot.x, spotZ)
+                      : null;
+                  if (spotEval && spotEval.noRise) {
+                    placeX = spotEval.x;
+                    placeZ = spotEval.z;
+                    targetSup = spotEval.sup;
                   } else {
-                    // Physically walk over to the open spot carrying the piece in her jaws!
+                    const standPose = this._getChamberStandPoseForSpot(ant, world, spot, destChamber);
                     ant._retargetDropCount = (ant._retargetDropCount || 0) + 1;
                     ant._depositSpotX = spot.x;
-                    if (Number.isFinite(spot.z)) ant._depositSpotZ = spot.z;
-                    const standX = this._standXForSpot(world, spot.x, spot.floorY, destChamber);
-                    this._setDestination(ant, standX, spot.floorY - WORKER_FOOT_MM, world);
+                    ant._depositSpotZ = standPose.z;
+                    ant._approachDepositZ = standPose.z;
+                    this._setDestination(ant, standPose.x, standPose.y, world);
                     break;
+                  }
+                } else {
+                  const nearZCands = [];
+                  for (const off of [0, -0.18, 0.18, -0.32, 0.32]) {
+                    const cz = clamp(dropZ + off, zLim.minZ, zLim.maxZ);
+                    if (!nearZCands.some((v) => Math.abs(v - cz) < 0.05)) nearZCands.push(cz);
+                  }
+                  const wideZCands = [];
+                  for (const off of [-0.5, 0.5, -1.0, 1.0]) {
+                    const cz = clamp(dropZ + off, zLim.minZ, zLim.maxZ);
+                    if (
+                      !nearZCands.some((v) => Math.abs(v - cz) < 0.05) &&
+                      !wideZCands.some((v) => Math.abs(v - cz) < 0.05)
+                    ) {
+                      wideZCands.push(cz);
+                    }
+                  }
+                  const searchWithZCands = (zList) => {
+                    let bestT1 = null;
+                    let bestT1D = Infinity;
+                    let bestT2 = null;
+                    let bestT2D = Infinity;
+                    let bestT3 = null;
+                    let bestT3D = Infinity;
+                    let bestT3Q = -1;
+                    let bestT3Z = Infinity;
+                    let bestT3X = Infinity;
+                    for (const dx of [0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5]) {
+                      const cx = clamp(ant.x + dx, cMinX, cMaxX);
+                      for (const cz of zList) {
+                        const ev = evalDrop(cx, cz);
+                        if (!ev || !ev.noRise) continue;
+                        const d = Math.hypot(cx - jawX, cz - antZ);
+                        if (ev.stable && ev.clearOfQueen && d < bestT1D) {
+                          bestT1D = d;
+                          bestT1 = ev;
+                        }
+                        if (ev.clearOfQueen && d < bestT2D) {
+                          bestT2D = d;
+                          bestT2 = ev;
+                        }
+                        if (queenInDest && queen) {
+                          const dQ = Math.abs(cx - queen.x);
+                          const dZ = Math.abs(cz - antZ);
+                          const dX = Math.abs(cx - jawX);
+                          if (
+                            dQ > bestT3Q + 1e-4 ||
+                            (Math.abs(dQ - bestT3Q) <= 1e-4 &&
+                              (dZ < bestT3Z - 1e-4 || (Math.abs(dZ - bestT3Z) <= 1e-4 && dX < bestT3X)))
+                          ) {
+                            bestT3Q = dQ;
+                            bestT3Z = dZ;
+                            bestT3X = dX;
+                            bestT3 = ev;
+                          }
+                        } else if (d < bestT3D) {
+                          bestT3D = d;
+                          bestT3 = ev;
+                        }
+                      }
+                    }
+                    return bestT1 || bestT2 || bestT3;
+                  };
+                  const picked = searchWithZCands(nearZCands) || searchWithZCands(wideZCands);
+                  if (picked) {
+                    placeX = picked.x;
+                    placeZ = picked.z;
+                    targetSup = picked.sup;
+                  } else {
+                    placeX = clamp(ant.x, cMinX, cMaxX);
+                    placeZ = dropZ;
+                    targetSup = null;
                   }
                 }
 
-                f.carriedBy = null;
                 f.stored = Boolean(destChamber || underground);
-                f.x = placeX;
-                f.y = placeY;
-                const zLim = getFoodZLimits(f);
-                f.z = clamp(ant.z ?? 1.75, zLim.minZ, zLim.maxZ);
-                if (
-                  this.food.some(
-                    (o) =>
-                      o.id !== f.id &&
-                      o.stored &&
-                      o.carriedBy === null &&
-                      o.type !== FOOD_TYPE.WATER &&
-                      foodPiecesOverlap(f, o, 0.01)
-                  )
-                ) {
-                  for (const off of [0.12, 0.24, 0.35, -0.12]) {
-                    const candX = clamp(placeX + Math.cos(ant.angle || 0) * off, cMinX, cMaxX);
-                    if (Math.abs(candX - ant.x) > 2.80) continue;
-                    const candY = world.getChamberFloorYMM(destChamber, candX) - restOff;
-                    if (world.isSolidMM(candX, candY)) continue;
-                    const origX = f.x;
-                    const origY = f.y;
-                    f.x = candX;
-                    f.y = candY;
-                    const hits = this.food.some(
-                      (o) =>
-                        o.id !== f.id &&
-                        o.stored &&
-                        o.carriedBy === null &&
-                        o.type !== FOOD_TYPE.WATER &&
-                        foodPiecesOverlap(f, o, 0.01)
-                    );
-                    if (!hits) {
-                      placeX = candX;
-                      placeY = candY;
-                      break;
-                    }
-                    f.x = origX;
-                    f.y = origY;
-                  }
-                }
-                resolveFoodCollisions(this, world, {
-                  settleIds: new Set([f.id]),
-                  maxRollSteps: 8,
+                this._applyGravityRelease(ant, f, releasePose, placeX, placeZ, targetSup, world, {
                   maxHorizontalDrift: Math.max(0, Math.min(2.0, 2.86 - Math.abs(placeX - ant.x))),
                   maxZDrift: 0.25,
                 });
@@ -6036,42 +6476,29 @@ export class Colony {
                 ant.pauseTimer = 0.44;
                 ant.speed = 0;
               } else {
-                f.carriedBy = null;
                 f.stored = Boolean(underground);
-                f.x = this._getMandibleDropX(
+                let dropX = this._getMandibleDropX(
                   ant,
                   world,
                   WORLD.WALL_MARGIN_MM + 2,
                   WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2,
                   !underground
                 );
-                if (!underground && world.isOverOpenShaft(world.mmToCellX(f.x))) {
+                if (!underground && world.isOverOpenShaft(world.mmToCellX(dropX))) {
                   if (!world.isOverOpenShaft(world.mmToCellX(ant.x))) {
-                    f.x = ant.x;
+                    dropX = ant.x;
                   } else {
                     const outDir = ant.x >= world.entranceX ? 1 : -1;
-                    f.x = clamp(
+                    dropX = clamp(
                       world.entranceX + outDir * 6.5,
                       WORLD.WALL_MARGIN_MM + 2,
                       WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2
                     );
                   }
                 }
-                f.z = clamp(ant.z ?? 0, -3.2, 3.2);
-                if (underground) {
-                  const floorY = world.findFloorYMM(f.x, ant.y, 12);
-                  f.y = floorY !== null ? floorY - restOff : ant.y;
-                  if (world.isSolidMM(f.x, f.y)) {
-                    f.x = ant.x;
-                    const fbFloorY = world.findFloorYMM(ant.x, ant.y, 12);
-                    f.y = fbFloorY !== null && !world.isSolidMM(ant.x, fbFloorY - restOff) ? fbFloorY - restOff : ant.y;
-                  }
-                } else {
-                  f.y = world.getSurfaceYMM(f.x) - restOff;
-                }
-                resolveFoodCollisions(this, world, {
-                  settleIds: new Set([f.id]),
-                  maxRollSteps: 8,
+                this._placeReleasedFood(ant, f, world, {
+                  onSurface: !underground,
+                  dropX,
                   maxHorizontalDrift: 2.0,
                   maxZDrift: 0.25,
                 });
@@ -6092,6 +6519,7 @@ export class Colony {
             ant._depositSpotZ = null;
             ant._approachDepositZ = null;
             ant._retargetDropCount = 0;
+            ant._returnChamberId = null;
           } else {
             // Share liquid crop via trophallaxis
             if (queen && dist(ant.x, ant.y, queen.x, queen.y) < 12) {
@@ -6558,13 +6986,15 @@ export class Colony {
                   WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2,
                   true
                 );
-                sf.carriedBy = null;
                 sf.stored = false;
                 sf.onMidden = true;
                 sf.middenAgeSec = 0;
-                sf.x = aheadX;
-                sf.y = world.getSurfaceYMM(aheadX) - this._foodRestOffsetMM(sf.type);
-                sf.z = clamp(ant.z ?? 0, -3.2, 3.2);
+                this._placeReleasedFood(ant, sf, world, {
+                  onSurface: true,
+                  dropX: aheadX,
+                  maxHorizontalDrift: 2.0,
+                  maxZDrift: 0.25,
+                });
                 if (sf.type === FOOD_TYPE.CHAFF) {
                   this.stats.chaffCleared = (this.stats.chaffCleared || 0) + 1;
                   this._pruneMiddenChaff();
@@ -8309,6 +8739,7 @@ export class Colony {
 
   _moveAnt(ant, moveDt, world, rng, env = null, solidObjects = null) {
     ant._uTurnCooldown = Math.max(0, (ant._uTurnCooldown || 0) - moveDt);
+    ant._pileStepOffTimer = Math.max(0, (ant._pileStepOffTimer || 0) - moveDt);
     ant._avoidZLockTimer = Math.max(0, (ant._avoidZLockTimer || 0) - moveDt);
     ant._glassAvoidTimer = Math.max(0, (ant._glassAvoidTimer || 0) - moveDt);
     ant._mouthPaneTimer = Math.max(0, (ant._mouthPaneTimer || 0) - moveDt);
@@ -8333,16 +8764,24 @@ export class Colony {
         tgt._yieldBumpAccum = Math.min(3.0, (tgt._yieldBumpAccum || 0) + cue.bumpDt);
       }
     };
+    const dampTravelDirZ = () => {
+      if (ant._travelDirZ) {
+        ant._travelDirZ *= Math.max(0, 1 - moveDt * 8.0);
+        if (Math.abs(ant._travelDirZ) < 0.005) ant._travelDirZ = 0;
+      }
+    };
     if (ant.state === ANT_STATE.DEAD) {
       ant.speed = 0;
       ant.turnProgress = -1;
       ant.pauseTimer = 0;
       ant.pauseKind = 0;
+      ant._travelDirZ = 0;
       return;
     }
     if (ant.turnProgress >= 0) {
       ant.pauseTimer = 0;
       ant.pauseKind = 0;
+      ant._travelDirZ = 0;
       this._stepPivotTurn(ant, moveDt, world, solidObjects);
       this._stepLoopDetector(ant, moveDt, world, rng, dist(ant.x, ant.y, ant.targetX, ant.targetY));
       return;
@@ -8354,6 +8793,7 @@ export class Colony {
       ant.speed = 0;
       ant.pauseTimer = 0;
       ant.pauseKind = 0;
+      dampTravelDirZ();
       return;
     }
 
@@ -8368,6 +8808,7 @@ export class Colony {
 
     // Active stop-and-go scan pause, brief nestmate greeting, or mid-patrol grooming
     if ((ant.pauseTimer || 0) > 0) {
+      dampTravelDirZ();
       if ((ant.alarmTimer || 0) > 0.1) {
         ant.pauseTimer = 0;
         ant.pauseKind = 0;
@@ -8594,21 +9035,26 @@ export class Colony {
       floorHere !== null &&
       Math.abs(gx - ant.x) < stopXRadius &&
       !onGlassDescendingToFloor &&
-      ((Math.abs(gy - (floorHere - clearance)) < 2.0 &&
+      (((Math.abs(gy - (floorHere - clearance)) < 2.0 ||
+          (effectiveStandHereY !== null && Math.abs(gy - effectiveStandHereY) < 2.0)) &&
         (onGlassStop
           ? workerNearFloor || Math.abs(ant.y - gy) < 1.2
           : allowRestLevelingEarly
           ? Math.abs(ant.y - gy) < 5.5
           : Math.abs(ant.y - gy) < 2.2)) ||
         (allowRestLevelingEarly &&
-          Math.abs(gy - (floorHere - clearance)) < 3.0 &&
-          (onGlassStop ? workerNearFloor : Math.abs(ant.y - (floorHere - clearance)) < 1.2)));
+          (Math.abs(gy - (floorHere - clearance)) < 3.0 ||
+            (effectiveStandHereY !== null && Math.abs(gy - effectiveStandHereY) < 3.0)) &&
+          (onGlassStop
+            ? workerNearFloor
+            : Math.abs(ant.y - (floorHere - clearance)) < 1.2 ||
+              (effectiveStandHereY !== null && Math.abs(ant.y - effectiveStandHereY) < 1.2))));
 
     const hasIntermediateStep = usingDetour || (ant.waypointIds && ant.waypointIds.length > 0);
     const dGoal = dist(ant.x, ant.y, gx, gy);
     const effStopGoalRadius = onGlassDescendingToFloor ? Math.min(stopGoalRadius, 0.45) : stopGoalRadius;
-    const tryRelocateYieldingRest = (onSurf, floorRef) => {
-      const bumpThresh = (ant.surfacePlane || 0) !== 0 ? 0.35 : 0.60;
+    const tryRelocateYieldingRest = (onSurf, floorRef, onPileStop = false) => {
+      const bumpThresh = onPileStop ? 0.10 : (ant.surfacePlane || 0) !== 0 ? 0.35 : 0.60;
       if (isQueen || ant.state !== ANT_STATE.REST || (ant._yieldBumpAccum || 0) < bumpThresh) {
         return false;
       }
@@ -8657,15 +9103,38 @@ export class Colony {
           ant.targetZ = bestZ;
         }
       } else {
-        const shiftDist = rng ? rng.range(4.5, 6.5) : 5.5;
-        for (const sgn of [awayDir, -awayDir]) {
-          const cx = clamp(ant.x + sgn * shiftDist, 4, WORLD.WIDTH_MM - 4);
-          const cy = floorRef !== null ? floorRef - WORKER_FOOT_MM : ant.y;
-          if (!world.isSolidMM(cx, cy) && world.hasClearLine(ant.x, ant.y, cx, cy)) {
-            relocX = cx;
-            relocY = cy;
-            break;
+        const shiftDists = onPileStop
+          ? [rng ? rng.range(7.5, 9.5) : 8.5, rng ? rng.range(4.5, 6.5) : 5.5]
+          : [rng ? rng.range(4.5, 6.5) : 5.5];
+        for (const shiftDist of shiftDists) {
+          for (const sgn of [awayDir, -awayDir]) {
+            const cx = clamp(ant.x + sgn * shiftDist, 4, WORLD.WIDTH_MM - 4);
+            const cFloor = onPileStop ? world.findFloorYMM(cx, ant.y, 10.0) ?? floorRef : floorRef;
+            const cy = cFloor !== null ? cFloor - WORKER_FOOT_MM : ant.y;
+            if (!world.isSolidMM(cx, cy) && world.hasClearLine(ant.x, ant.y, cx, cy)) {
+              relocX = cx;
+              relocY = cy;
+              break;
+            }
           }
+          if (relocX !== null) break;
+        }
+        if (onPileStop && relocX !== null) {
+          let bestZ = ant.targetZ ?? (ant.z ?? 0);
+          let bestZScore = Infinity;
+          for (const cz of [-2.8, -1.6, 1.6, 2.8]) {
+            let pen = 0;
+            for (const o of this.ants) {
+              if (o.id === ant.id || o.state === ANT_STATE.DEAD) continue;
+              if (Math.abs(o.x - relocX) < 5.5 && Math.abs((o.z ?? 0) - cz) < 1.6) pen++;
+            }
+            const zSc = pen * 10 + Math.abs(cz - (ant.z ?? 0)) * 0.25;
+            if (zSc < bestZScore) {
+              bestZScore = zSc;
+              bestZ = cz;
+            }
+          }
+          ant.targetZ = bestZ;
         }
       }
       if (relocX !== null && relocY !== null) {
@@ -8689,6 +9158,7 @@ export class Colony {
       tryRelocateYieldingRest(true, null);
     }
     if ((!hasIntermediateStep && dGoal < effStopGoalRadius) || settledOverFloorGoal) {
+      dampTravelDirZ();
       ant.speed *= 0.4;
       if (!isQueen && (ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE)) {
         ant._groomTimer = (ant._groomTimer ?? rng.range(16, 42)) - moveDt;
@@ -8829,11 +9299,16 @@ export class Colony {
             const fRear = world.findFloorYMM(rx, ant.y, isQueen ? 16.0 : 9.0);
             const validF = fFront !== null && Math.abs(fFront - floorY) <= 3.5 ? fFront : floorY;
             const validR = fRear !== null && Math.abs(fRear - floorY) <= 3.5 ? fRear : floorY;
-            const rawSlope = Math.atan2(validF - validR, fx - rx || dir * 0.01);
+            const stopRadZ = getAntBodyRadiusZ(ant);
+            const stopZ = ant.z ?? 0;
+            const surfF = isQueen ? validF : getClimbableSurfaceYAt(fx, stopZ, validF, solidObjects, ant.id, stopRadZ, world);
+            const surfR = isQueen ? validR : getClimbableSurfaceYAt(rx, stopZ, validR, solidObjects, ant.id, stopRadZ, world);
+            const rawSlope = Math.atan2(surfF - surfR, fx - rx || dir * 0.01);
             const maxTilt = isQueen ? 0.24 : 0.40;
             const baseHoriz = dir === 1 ? 0 : Math.PI;
             const targetRestAngle = wrapAngle(baseHoriz + clamp(angleDiff(baseHoriz, rawSlope), -maxTilt, maxTilt));
-            const groundRef = Math.max(floorY - 0.35, Math.min(floorY, (validF + validR) * 0.5));
+            const surfMidStop = isQueen ? floorY : getClimbableSurfaceYAt(ant.x, stopZ, floorY, solidObjects, ant.id, stopRadZ, world);
+            const groundRef = Math.max(surfMidStop - 0.35, Math.min(surfMidStop, (surfF + surfR) * 0.5));
             const effClearance = clearance / Math.max(0.65, Math.abs(Math.cos(targetRestAngle)));
             const climbStandY = getAntClimbableStandY(ant, ant.x, ant.z ?? 0, groundRef, solidObjects, world);
             let standY = Math.min(groundRef - effClearance, climbStandY);
@@ -9082,7 +9557,17 @@ export class Colony {
         ant.state !== ANT_STATE.TROPHALLAXIS
       ) {
         const activeSolids = solidObjects || this._stepSolidObjects;
-        if ((ant.surfacePlane || 0) === 0 && (ant._yieldDirZ || 0) !== 0) {
+        const stopClimbTop =
+          !onSurfStop && floorHere !== null
+            ? getClimbableSurfaceYAt(ant.x, ant.z ?? 0, floorHere, activeSolids, ant.id, getAntBodyRadiusZ(ant), world)
+            : null;
+        const onPileStop =
+          !onSurfStop &&
+          ant.state !== ANT_STATE.NURSE &&
+          (ant.surfacePlane || 0) === 0 &&
+          ((stopClimbTop !== null && stopClimbTop < floorHere - 0.15) ||
+            hasSolidObjectFootSupport(ant, activeSolids, clearance));
+        if (!onPileStop && (ant.surfacePlane || 0) === 0 && (ant._yieldDirZ || 0) !== 0) {
           const yLim = onSurfStop ? 4.10 : 3.55;
           const cz = ant.z ?? 0;
           const candZ = clamp(cz + ant._yieldDirZ * 2.6 * moveDt, -yLim, yLim);
@@ -9096,8 +9581,10 @@ export class Colony {
             ant.targetZ = candZ;
             ant._feelerActive = true;
           }
+        } else if (onPileStop) {
+          ant._feelerActive = true;
         }
-        tryRelocateYieldingRest(onSurfStop, floorHere);
+        tryRelocateYieldingRest(onSurfStop, floorHere, onPileStop);
       }
       return;
     }
@@ -10087,6 +10574,7 @@ export class Colony {
         ant.y - prevY,
         approachingOpenMouth || activeSidestepZ || (avoid && !avoid.holdOnly) ? ant.z - prevZ : 0
       );
+      dampTravelDirZ();
       ant.speed = Math.min(ant.speed, movedDist / Math.max(moveDt, 0.001));
       ant.legPhase += movedDist * legRate;
       if ((ant.state === ANT_STATE.RETURN_FOOD || ant.state === ANT_STATE.PATROL) && moveDt >= 0.05) {
@@ -10138,18 +10626,57 @@ export class Colony {
         }
       }
 
+      const rawUgFloorY = world.findFloorYMM(ant.x, ant.y, 9.0);
+      const antRadZUg = getAntBodyRadiusZ(ant);
+      const activeUgZ = ant.z ?? 0;
+      const climbTopHere =
+        !isQueen && rawUgFloorY !== null
+          ? getClimbableSurfaceYAt(ant.x, activeUgZ, rawUgFloorY, solidObjects, ant.id, antRadZUg, world)
+          : rawUgFloorY;
+      const hasPileUnder = !isQueen && rawUgFloorY !== null && climbTopHere < rawUgFloorY - 0.15;
+      const onFoodPileNow = !isQueen && (hasPileUnder || hasSolidObjectFootSupport(ant, solidObjects, clearance));
+      if (onFoodPileNow && ant.state !== ANT_STATE.NURSE) {
+        ant._pileStepOffTimer = 0.40;
+      }
+      const nearFoodPileNow =
+        onFoodPileNow ||
+        (!isQueen &&
+          ant.state !== ANT_STATE.NURSE &&
+          (ant._pileStepOffTimer || 0) > 0 &&
+          rawUgFloorY !== null &&
+          rawUgFloorY - ant.y <= 5.5);
+      const foodCacheWalk =
+        onFoodPileNow && !isQueen && (ant.surfacePlane || 0) === 0 && ant.state !== ANT_STATE.NURSE;
       const aheadX = clamp(ant.x + dirX * 4.5, 3, WORLD.WIDTH_MM - 3);
       const aheadY = clamp(ant.y + dirY * 4.5, 4, WORLD.HEIGHT_MM - 4);
       const farAheadX = clamp(ant.x + dirX * 7.5, 3, WORLD.WIDTH_MM - 3);
       const farAheadY = clamp(ant.y + dirY * 7.5, 4, WORLD.HEIGHT_MM - 4);
+      const hasWalkableAhead = (px, py, distAhead = 4.5) => {
+        if (world.hasSoilFootSupport(px, py, ant.angle, ant.facingLeft, clearance, s)) return true;
+        if (hasSolidObjectFootSupport({ ...ant, x: px, y: py }, solidObjects, clearance)) return true;
+        if (nearFoodPileNow && Math.abs(dirY) < 0.78) {
+          const maxDrop = distAhead <= 2.5 ? 3.5 : Math.max(4.0, distAhead * 0.85);
+          const fAhead = world.findFloorYMM(px, py, 12.0);
+          if (fAhead !== null) {
+            const cAhead = getAntClimbableStandY(ant, px, ant.z ?? 0, fAhead, solidObjects, world);
+            if (cAhead - py <= maxDrop) {
+              const midX = (ant.x + px) * 0.5;
+              const midY = (ant.y + py) * 0.5;
+              const fMid = world.findFloorYMM(midX, midY, 12.0);
+              if (fMid !== null) {
+                const cMid = getAntClimbableStandY(ant, midX, ant.z ?? 0, fMid, solidObjects, world);
+                if (cMid - ant.y <= maxDrop * 0.90) return true;
+              }
+            }
+          }
+        }
+        return false;
+      };
       const approachingVoid =
         (ant.surfacePlane || 0) === 0 &&
         !world.isSolidMM(aheadX, aheadY) &&
-        ((!world.hasSoilFootSupport(aheadX, aheadY, ant.angle, ant.facingLeft, clearance, s) &&
-          !hasSolidObjectFootSupport({ ...ant, x: aheadX, y: aheadY }, solidObjects, clearance)) ||
-          (!world.isSolidMM(farAheadX, farAheadY) &&
-            !world.hasSoilFootSupport(farAheadX, farAheadY, ant.angle, ant.facingLeft, clearance, s) &&
-            !hasSolidObjectFootSupport({ ...ant, x: farAheadX, y: farAheadY }, solidObjects, clearance)));
+        (!hasWalkableAhead(aheadX, aheadY, 4.5) ||
+          (!world.isSolidMM(farAheadX, farAheadY) && !hasWalkableAhead(farAheadX, farAheadY, 7.5)));
       const zLim =
         (ant.surfacePlane || 0) !== 0 || approachingVoid || Math.abs(ant.targetZ || 0) > 3.5
           ? 4.4
@@ -10242,26 +10769,40 @@ export class Colony {
         }
       }
       if (needsYield && !glassAvoid) {
-        const localLen = Math.min(gLen, 5.5);
-        const off = 1.5;
-        const clearDist = 2.2;
-        const baseX = ant.x + dirX * localLen;
-        const baseY = ant.y + dirY * localLen;
-        const plusOpen =
-          !world.isSolidMM(ant.x + perpX * clearDist, ant.y + perpY * clearDist) &&
-          !world.isSolidMM(baseX + perpX * off, baseY + perpY * off);
-        const minusOpen =
-          !world.isSolidMM(ant.x - perpX * clearDist, ant.y - perpY * clearDist) &&
-          !world.isSolidMM(baseX - perpX * off, baseY - perpY * off);
-        if (plusOpen && (!minusOpen || ant.id % 2 === 0)) {
-          steerTargetX = baseX + perpX * off;
-          steerTargetY = baseY + perpY * off;
-        } else if (minusOpen) {
-          steerTargetX = baseX - perpX * off;
-          steerTargetY = baseY - perpY * off;
-        } else if (yieldPriorityBackoff) {
-          ant.targetZ = yieldOtherOnBackGlass ? 3.6 : -3.6;
+        if (foodCacheWalk && Math.abs(dirY) < 0.65) {
           maxSpeed *= 0.45;
+          if (yieldPriorityBackoff) {
+            ant.targetZ = yieldOtherOnBackGlass ? 3.2 : -3.2;
+          } else if (ugAvoid && ugAvoid.closestAnt) {
+            const cdz = ugAvoid.closestAnt.dz || 0;
+            if ((ant._avoidZLockTimer || 0) <= 0 || !ant._pileYieldZSign) {
+              ant._pileYieldZSign = Math.abs(cdz) > 0.30 ? (cdz > 0 ? -1 : 1) : (ant.id % 2 === 0 ? 1 : -1);
+              ant._avoidZLockTimer = 0.55;
+            }
+            ant.targetZ = clamp((ant.z ?? 0) + ant._pileYieldZSign * 1.4, -3.2, 3.2);
+          }
+        } else {
+          const localLen = Math.min(gLen, 5.5);
+          const off = 1.5;
+          const clearDist = 2.2;
+          const baseX = ant.x + dirX * localLen;
+          const baseY = ant.y + dirY * localLen;
+          const plusOpen =
+            !world.isSolidMM(ant.x + perpX * clearDist, ant.y + perpY * clearDist) &&
+            !world.isSolidMM(baseX + perpX * off, baseY + perpY * off);
+          const minusOpen =
+            !world.isSolidMM(ant.x - perpX * clearDist, ant.y - perpY * clearDist) &&
+            !world.isSolidMM(baseX - perpX * off, baseY - perpY * off);
+          if (plusOpen && (!minusOpen || ant.id % 2 === 0)) {
+            steerTargetX = baseX + perpX * off;
+            steerTargetY = baseY + perpY * off;
+          } else if (minusOpen) {
+            steerTargetX = baseX - perpX * off;
+            steerTargetY = baseY - perpY * off;
+          } else if (yieldPriorityBackoff) {
+            ant.targetZ = yieldOtherOnBackGlass ? 3.6 : -3.6;
+            maxSpeed *= 0.45;
+          }
         }
       }
 
@@ -10273,39 +10814,87 @@ export class Colony {
 
       let floorStandY = null;
       let verticalWallTargetX = null;
+      const ugFloorY =
+        !reachingDigFace && !glassAvoid && rawUgFloorY !== null && (hasPileUnder || rawUgFloorY - ant.y <= 7.5)
+          ? rawUgFloorY
+          : null;
+      const climbingToGoal = steerTargetY < ant.y - 0.55 || (usingDetour && gy < ant.y - 0.35);
+      let effClearanceUg = clearance;
       if (!reachingDigFace && !glassAvoid) {
-        if (Math.abs(Math.sin(baseDesired)) < 0.55) {
-          // Horizontal / sloped tunnel & chamber floor-hugging
-          const climbingToGoal = steerTargetY < ant.y - 0.55 || (usingDetour && gy < ant.y - 0.35);
-          const floorY = world.findFloorYMM(ant.x, ant.y, 7.5);
-          if (floorY !== null) {
-            const hDir = steerTargetX >= ant.x ? 1 : -1;
-            const fx = clamp(ant.x + hDir * (0.52 * s), 2, WORLD.WIDTH_MM - 2);
-            const rx = clamp(ant.x - hDir * (0.52 * s), 2, WORLD.WIDTH_MM - 2);
-            const fFront = world.findFloorYMM(fx, ant.y, 7.5);
-            const fRear = world.findFloorYMM(rx, ant.y, 7.5);
-            const validF = fFront !== null && Math.abs(fFront - floorY) <= 3.5 ? fFront : floorY;
-            const validR = fRear !== null && Math.abs(fRear - floorY) <= 3.5 ? fRear : floorY;
-            const floorSlope = Math.atan2(validF - validR, fx - rx || hDir * 0.01);
-            const effClearance = clearance / Math.max(0.58, Math.abs(Math.cos(floorSlope)));
-            const groundRef = Math.max(floorY - 0.35, Math.min(floorY, (validF + validR) * 0.5));
-            const ceilY = world.findCeilingYMM(ant.x, ant.y, 7.5);
-            const climbStandY = getAntClimbableStandY(ant, ant.x, ant.z ?? 0, groundRef, solidObjects, world);
-            let standY = Math.min(groundRef - effClearance, climbStandY);
-            if (ceilY !== null && standY < ceilY + clearance) {
-              standY = Math.max(ceilY + 0.5, (ceilY + groundRef) * 0.5);
-            }
-            const aheadFloorBlocked =
-              world.isSolidMM(ant.x + hDir * (0.45 * s), standY) ||
-              world.isSolidMM(ant.x + hDir * (0.78 * s), standY) ||
-              world.isSolidMM(ant.x + hDir * (0.78 * s), standY + 0.35);
-            if (
-              !climbingToGoal &&
-              !aheadFloorBlocked &&
-              !world.isSolidMM(ant.x, standY) &&
-              Math.abs(standY - gy) < 4.5
-            ) {
-              floorStandY = standY;
+        const onHorizFloorOrPile =
+          ugFloorY !== null &&
+          (Math.abs(Math.sin(baseDesired)) < 0.55 ||
+            (hasPileUnder &&
+              Math.abs(steerTargetX - ant.x) > (ant.state === ANT_STATE.NURSE ? 0.5 : 0.08) &&
+              steerTargetY >= ugFloorY - 5.5 &&
+              steerTargetY <= ugFloorY + 2.5));
+        if (onHorizFloorOrPile) {
+          // Horizontal / sloped tunnel, chamber floor & climbable food-pile contour following
+          const hDir = steerTargetX >= ant.x ? 1 : -1;
+          const fx = clamp(ant.x + hDir * (0.52 * s), 2, WORLD.WIDTH_MM - 2);
+          const rx = clamp(ant.x - hDir * (0.52 * s), 2, WORLD.WIDTH_MM - 2);
+          const floorSearchD = hasPileUnder ? 9.0 : 7.5;
+          const fFront = world.findFloorYMM(fx, ant.y, floorSearchD);
+          const fRear = world.findFloorYMM(rx, ant.y, floorSearchD);
+          const validF = fFront !== null && Math.abs(fFront - ugFloorY) <= 3.5 ? fFront : ugFloorY;
+          const validR = fRear !== null && Math.abs(fRear - ugFloorY) <= 3.5 ? fRear : ugFloorY;
+          const surfMid = isQueen ? ugFloorY : climbTopHere;
+          const surfFront = isQueen
+            ? validF
+            : getClimbableSurfaceYAt(fx, activeUgZ, validF, solidObjects, ant.id, antRadZUg, world);
+          const surfRear = isQueen
+            ? validR
+            : getClimbableSurfaceYAt(rx, activeUgZ, validR, solidObjects, ant.id, antRadZUg, world);
+          const baseHorizUg = hDir > 0 ? 0 : Math.PI;
+          const rawSlope = Math.atan2(surfFront - surfRear, fx - rx || hDir * 0.01);
+          const clampedSlope = wrapAngle(baseHorizUg + clamp(angleDiff(baseHorizUg, rawSlope), -0.78, 0.78));
+          const effClearance = hasPileUnder
+            ? clearance / Math.max(0.65, Math.abs(Math.cos(clampedSlope)))
+            : clearance / Math.max(0.58, Math.abs(Math.cos(rawSlope)));
+          effClearanceUg = effClearance;
+          const groundRef = Math.max(
+            surfMid - (hasPileUnder ? 0.25 : 0.35),
+            Math.min(surfMid, (surfFront + surfRear) * 0.5)
+          );
+          const ceilY = world.findCeilingYMM(ant.x, ant.y, 7.5);
+          const climbStandY = getAntClimbableStandY(
+            ant,
+            ant.x,
+            activeUgZ,
+            hasPileUnder ? ugFloorY : groundRef,
+            solidObjects,
+            world
+          );
+          let standY = Math.min(groundRef - effClearance, climbStandY);
+          if (ceilY !== null && standY < ceilY + clearance) {
+            standY = Math.max(ceilY + 0.5, (ceilY + groundRef) * 0.5);
+          }
+          const lookX = clamp(ant.x + hDir * Math.min(Math.abs(steerTargetX - ant.x), 2.5), 2, WORLD.WIDTH_MM - 2);
+          const lookFloorY = world.findFloorYMM(lookX, ant.y, 9.0) ?? ugFloorY;
+          let lookStandY = isQueen
+            ? lookFloorY - clearance
+            : getAntClimbableStandY(ant, lookX, activeUgZ, lookFloorY, solidObjects, world);
+          const lookCeilY = world.findCeilingYMM(lookX, ant.y, 7.5);
+          if (lookCeilY !== null && lookStandY < lookCeilY + clearance) {
+            lookStandY = Math.max(lookCeilY + 0.5, (lookCeilY + lookFloorY) * 0.5);
+          }
+          const aheadFloorBlocked =
+            world.isSolidMM(ant.x + hDir * (0.45 * s), standY) ||
+            world.isSolidMM(ant.x + hDir * (0.78 * s), standY) ||
+            world.isSolidMM(ant.x + hDir * (0.78 * s), standY + 0.35);
+          if (
+            (!climbingToGoal || (hasPileUnder && steerTargetY > standY - 0.15)) &&
+            !aheadFloorBlocked &&
+            !world.isSolidMM(ant.x, standY) &&
+            (Math.abs(standY - gy) < 4.5 || hasPileUnder)
+          ) {
+            floorStandY = standY;
+            if (hasPileUnder && steerTargetY >= ugFloorY - 5.5 && steerTargetY <= ugFloorY + 2.5) {
+              const maxPitchDy = Math.abs(steerTargetX - ant.x) * 0.45;
+              steerTargetY = clamp(lookStandY, ant.y - maxPitchDy, ant.y + maxPitchDy);
+            } else if (hasPileUnder || (!isQueen && lookStandY < lookFloorY - clearance - 0.1 && lookStandY < steerTargetY - 0.15)) {
+              steerTargetY = Math.min(steerTargetY, lookStandY);
+            } else {
               steerTargetY = steerTargetY * 0.5 + standY * 0.5;
             }
           }
@@ -10346,8 +10935,13 @@ export class Colony {
       }
 
       // Ground ants crossing wide open cavities onto the recessed back soil wall
+      const supportedOnPile =
+        !isQueen &&
+        (ant.surfacePlane || 0) === 0 &&
+        (hasPileUnder || hasSolidObjectFootSupport(ant, solidObjects, clearance));
       if (
         floorStandY === null &&
+        !supportedOnPile &&
         !ugAvoid &&
         !approachingVoid &&
         (ant._avoidZLockTimer || 0) <= 0 &&
@@ -10433,10 +11027,15 @@ export class Colony {
         Math.abs(Math.cos(steer)) > 0.35 &&
         (Math.cos(steer) < 0) !== ant.facingLeft &&
         steerMatchesDesired;
+      const pileCommitFlip =
+        foodCacheWalk &&
+        horizFlipNeeded &&
+        Math.abs(gx - ant.x) > 1.5;
+      const uTurnReady = (ant._uTurnCooldown || 0) <= (pileCommitFlip ? 0.85 : 0);
       if (
         steerMatchesDesired &&
         ((Math.abs(turnNeeded) > 1.75 && Math.abs(desiredTurn) > 1.55) || horizFlipNeeded) &&
-        (ant._uTurnCooldown || 0) <= 0
+        uTurnReady
       ) {
         const revA = wrapAngle(steer);
         const revAheadOpen = !world.isSolidMM(ant.x + Math.cos(revA) * 2.4, ant.y + Math.sin(revA) * 2.4);
@@ -10451,7 +11050,12 @@ export class Colony {
             ant.speed = Math.max(0, ant.speed - decel * moveDt);
             const brakeStep = ant.speed * moveDt;
             const bx = ant.x + Math.cos(ant.angle) * brakeStep;
-            const by = ant.y + Math.sin(ant.angle) * brakeStep;
+            const by =
+              foodCacheWalk
+                ? floorStandY !== null
+                  ? ant.y + clamp(floorStandY - ant.y, -4.0 * moveDt, 4.0 * moveDt)
+                  : ant.y
+                : ant.y + Math.sin(ant.angle) * brakeStep;
             if (!world.isSolidMM(bx, by)) {
               ant.x = clamp(bx, 3, WORLD.WIDTH_MM - 3);
               ant.y = clamp(by, 4, WORLD.HEIGHT_MM - 4);
@@ -10467,10 +11071,16 @@ export class Colony {
         }
       }
 
+      const blockInPlaneHorizFlip =
+        foodCacheWalk &&
+        horizFlipNeeded &&
+        Math.abs(turnNeeded) > 1.35;
       const prevHead = ant.headAngle ?? ant.angle;
       const prevGaster = ant.gasterAngle ?? ant.angle;
-      const candHead = wrapAngle(prevHead + clamp(angleDiff(prevHead, steer), -maxTurn * 1.4, maxTurn * 1.4));
-      const candAng = wrapAngle(ant.angle + clamp(turnNeeded, -maxTurn, maxTurn));
+      const effectiveSteer = blockInPlaneHorizFlip ? (ant.facingLeft ? Math.PI : 0) : steer;
+      const effectiveTurn = blockInPlaneHorizFlip ? angleDiff(ant.angle, effectiveSteer) : turnNeeded;
+      const candHead = wrapAngle(prevHead + clamp(angleDiff(prevHead, effectiveSteer), -maxTurn * 1.4, maxTurn * 1.4));
+      const candAng = wrapAngle(ant.angle + clamp(effectiveTurn, -maxTurn, maxTurn));
       const candGaster = wrapAngle(prevGaster + clamp(angleDiff(prevGaster, candAng), -maxTurn * 0.8, maxTurn * 0.8));
       const glassMoveRotBlocked =
         !isQueen &&
@@ -10510,15 +11120,39 @@ export class Colony {
       const turnSlowdown = Math.max(0.32, 1 - Math.abs(turnNeeded) * 0.55);
       const sinAng = Math.sin(ant.angle);
       const climbFactor = sinAng < 0 ? 1 + 0.45 * sinAng : 1 - 0.25 * sinAng;
-      const targetSpeed = maxSpeed * turnSlowdown * climbFactor;
+      const targetSpeed = blockInPlaneHorizFlip ? 0 : maxSpeed * turnSlowdown * climbFactor;
       ant.speed = clamp(targetSpeed, ant.speed - decel * moveDt, ant.speed + accel * moveDt);
       const step = Math.min(dGoal, ant.speed * moveDt);
       let nx = ant.x + Math.cos(ant.angle) * step;
       let ny = ant.y + Math.sin(ant.angle) * step;
-      if (floorStandY !== null && !(floorStandY > ant.y && steerTargetY < ant.y - 0.25)) {
-        const yGlideCap = Math.min(0.28 * step, 1.0 * moveDt);
-        const glideY = ny + clamp(floorStandY - ny, -yGlideCap, yGlideCap);
-        if (!world.isSolidMM(nx, glideY)) ny = glideY;
+      if (floorStandY !== null) {
+        if (!isQueen) {
+          const nxFloorY = world.findFloorYMM(nx, ant.y, hasPileUnder || onFoodPileNow ? 9.0 : 7.5) ?? ugFloorY;
+          const nxSurfY = getClimbableSurfaceYAt(nx, activeUgZ, nxFloorY, solidObjects, ant.id, antRadZUg, world);
+          const hasPileAtNx = nxSurfY < nxFloorY - 0.15;
+          if (hasPileUnder || onFoodPileNow || hasPileAtNx) {
+            let nxStandY = Math.min(
+              nxSurfY - effClearanceUg,
+              getAntClimbableStandY(ant, nx, activeUgZ, nxFloorY, solidObjects, world)
+            );
+            const nxCeilY = world.findCeilingYMM(nx, ant.y, 7.5);
+            if (nxCeilY !== null && nxStandY < nxCeilY + clearance) {
+              nxStandY = Math.max(nxCeilY + 0.5, (nxCeilY + nxFloorY) * 0.5);
+            }
+            if (!(nxStandY > ant.y && !hasPileUnder && steerTargetY < ant.y - 0.25)) {
+              const glideY = ant.y + clamp(nxStandY - ant.y, -6.2 * moveDt, 5.5 * moveDt);
+              if (!world.isSolidMM(nx, glideY)) ny = glideY;
+            }
+          } else if (!(floorStandY > ant.y && steerTargetY < ant.y - 0.25)) {
+            const yGlideCap = Math.min(0.28 * step, 1.0 * moveDt);
+            const glideY = ny + clamp(floorStandY - ny, -yGlideCap, yGlideCap);
+            if (!world.isSolidMM(nx, glideY)) ny = glideY;
+          }
+        } else if (!(floorStandY > ant.y && steerTargetY < ant.y - 0.25)) {
+          const yGlideCap = Math.min(0.28 * step, 1.0 * moveDt);
+          const glideY = ny + clamp(floorStandY - ny, -yGlideCap, yGlideCap);
+          if (!world.isSolidMM(nx, glideY)) ny = glideY;
+        }
       } else if (verticalWallTargetX !== null) {
         const xGlideCap = Math.min(0.22 * step, 0.75 * moveDt);
         const glideX = nx + clamp(verticalWallTargetX - nx, -xGlideCap, xGlideCap);
@@ -10532,23 +11166,34 @@ export class Colony {
           ? Math.min(0.45, Math.min(ugZDriftRate * moveDt, Math.max(step * 0.85, 3.2 * moveDt)))
           : urgentUgZ
           ? Math.min(ugZDriftRate * moveDt, Math.max(step * 0.78, 1.6 * moveDt))
+          : onFoodPileNow
+          ? step < 0.03
+            ? 0
+            : Math.min(ugZDriftRate * moveDt, step * 0.32)
           : Math.min(ugZDriftRate * moveDt, Math.max(0.05 * moveDt, step * 0.45));
       if (ugAvoid && !ugAvoid.holdOnly && ugAvoid.blockedForward && Math.abs(ugAvoid.avoidZ - curUgZ) > 0.28) {
-        if (ugAvoid.closestAnt && ugAvoid.closestAnt.fwd < 5.2) {
-          const sidestepScale = clamp(1 - Math.abs(ugAvoid.avoidZ - curUgZ) * 0.16, 0.50, 0.88);
+        const gentlePileSidestep =
+          onFoodPileNow && (!ugAvoid.closestAnt || ugAvoid.closestAnt.fwd >= 1.8);
+        if (gentlePileSidestep) {
+          const sidestepScale = clamp(1 - Math.abs(ugAvoid.avoidZ - curUgZ) * 0.10, 0.72, 0.92);
           const sdStep = Math.min(dGoal, Math.max(step, maxSpeed * 0.55 * moveDt) * sidestepScale);
           nx = ant.x + Math.cos(ant.angle) * sdStep;
           ny = ant.y + Math.sin(ant.angle) * sdStep;
+          maxUgDz = Math.min(0.45, Math.min(Math.max(ugZDriftRate, 5.2) * moveDt, Math.max(sdStep * 0.68, 0.12)));
+        } else {
+          if (ugAvoid.closestAnt && ugAvoid.closestAnt.fwd < 5.2) {
+            const sidestepScale = clamp(1 - Math.abs(ugAvoid.avoidZ - curUgZ) * 0.16, 0.50, 0.88);
+            const sdStep = Math.min(dGoal, Math.max(step, maxSpeed * 0.55 * moveDt) * sidestepScale);
+            nx = ant.x + Math.cos(ant.angle) * sdStep;
+            ny = ant.y + Math.sin(ant.angle) * sdStep;
+          }
+          maxUgDz = Math.min(0.45, Math.min(Math.max(ugZDriftRate, 6.2) * moveDt, maxSpeed * moveDt * 0.90));
         }
-        maxUgDz = Math.min(0.45, Math.min(Math.max(ugZDriftRate, 6.2) * moveDt, maxSpeed * moveDt * 0.90));
       }
       if (approachingVoid && (ant.surfacePlane || 0) === 0 && Math.abs(tgtUgZ - curUgZ) > 0.35) {
         const nearAx = clamp(ant.x + Math.cos(ant.angle) * 2.2, 3, WORLD.WIDTH_MM - 3);
         const nearAy = clamp(ant.y + Math.sin(ant.angle) * 2.2, 4, WORLD.HEIGHT_MM - 4);
-        const nearVoid =
-          !world.isSolidMM(nearAx, nearAy) &&
-          !world.hasSoilFootSupport(nearAx, nearAy, ant.angle, ant.facingLeft, clearance, s) &&
-          !hasSolidObjectFootSupport({ ...ant, x: nearAx, y: nearAy }, solidObjects, clearance);
+        const nearVoid = !world.isSolidMM(nearAx, nearAy) && !hasWalkableAhead(nearAx, nearAy, 2.2);
         if (nearVoid) {
           const xyScale = Math.max(0.28, 1 - Math.abs(tgtUgZ - curUgZ) * 0.22);
           nx = ant.x + (nx - ant.x) * xyScale;
@@ -10566,15 +11211,51 @@ export class Colony {
             world.hasSoilFootSupport(nx, ny, ant.angle, ant.facingLeft, clearance, s) ||
             hasSolidObjectFootSupport({ ...ant, x: nx, y: ny, z: nextUgZ }, solidObjects, clearance);
           if (!candSupported) {
-            const edgePane = chooseBestGlassPane(ant, dirX, dirY, this.ants, world, senseProfile);
-            const glassZ = edgePane === 1 ? -4.4 : 4.4;
-            const approachStep = Math.min(Math.max(maxSpeed * moveDt * 0.95, 0.35), 0.55);
-            const slideZ = clamp(curUgZ + clamp(glassZ - curUgZ, -approachStep, approachStep), -4.4, 4.4);
-            if (curHasSoil || hasSolidObjectFootSupport({ ...ant, z: slideZ }, solidObjects, clearance)) {
-              ant.targetZ = glassZ;
-              nx = ant.x;
-              ny = ant.y;
-              nextUgZ = slideZ;
+            let steppedDown = false;
+            const onFoodPile = curHasObj || hasPileUnder;
+            const allowStepDown = onFoodPile
+              ? Math.sin(ant.angle) >= (ant.state === ANT_STATE.NURSE ? -0.35 : -0.52)
+              : ant.state === ANT_STATE.RETURN_FOOD &&
+                !approachingVoid &&
+                Math.abs(ant.targetZ ?? 0) < 3.95 &&
+                Array.isArray(ant.waypointIds) &&
+                ant.waypointIds.length > 0 &&
+                Math.sin(ant.angle) >= -0.28;
+            if (allowStepDown) {
+              const stepDownFloor = world.findFloorYMM(nx, ny, onFoodPile ? 7.5 : 4.0);
+              if (stepDownFloor !== null) {
+                const stepDownStandY = getAntClimbableStandY(ant, nx, nextUgZ, stepDownFloor, solidObjects, world);
+                const maxStepDrop = onFoodPile
+                  ? ant.state !== ANT_STATE.NURSE && Math.sin(ant.angle) < -0.35
+                    ? 0.55
+                    : 3.8
+                  : 1.8;
+                if (stepDownStandY > ny && stepDownStandY - ny <= maxStepDrop) {
+                  const candNy = Math.min(stepDownStandY, ny + Math.min(6.0 * moveDt, stepDownStandY - ny));
+                  if (
+                    !world.isSolidMM(nx, candNy) &&
+                    (onFoodPile ||
+                      stepDownStandY - candNy <= 1.1 ||
+                      world.hasSoilFootSupport(nx, candNy, ant.angle, ant.facingLeft, clearance, s) ||
+                      hasSolidObjectFootSupport({ ...ant, x: nx, y: candNy, z: nextUgZ }, solidObjects, clearance))
+                  ) {
+                    ny = candNy;
+                    steppedDown = true;
+                  }
+                }
+              }
+            }
+            if (!steppedDown) {
+              const edgePane = chooseBestGlassPane(ant, dirX, dirY, this.ants, world, senseProfile);
+              const glassZ = edgePane === 1 ? -4.4 : 4.4;
+              const approachStep = Math.min(Math.max(maxSpeed * moveDt * 0.95, 0.35), 0.55);
+              const slideZ = clamp(curUgZ + clamp(glassZ - curUgZ, -approachStep, approachStep), -4.4, 4.4);
+              if (curHasSoil || hasSolidObjectFootSupport({ ...ant, z: slideZ }, solidObjects, clearance)) {
+                ant.targetZ = glassZ;
+                nx = ant.x;
+                ny = ant.y;
+                nextUgZ = slideZ;
+              }
             }
           }
         }
@@ -10644,10 +11325,24 @@ export class Colony {
             ant._glassBlockSec = 0;
           }
         }
+        const preUgX = ant.x;
+        const preUgY = ant.y;
         const moved = Math.hypot(clamped.x - ant.x, clamped.y - ant.y, clamped.z - curUgZ);
         ant.x = clamped.x;
         ant.y = clamped.y;
         ant.z = clamped.z;
+        if (nearFoodPileNow && (ant.surfacePlane || 0) === 0 && Math.abs(ant.z ?? 0) < 3.15) {
+          const fwdXY = (ant.x - preUgX) * Math.cos(ant.angle) + (ant.y - preUgY) * Math.sin(ant.angle);
+          const dzMoved = (ant.z ?? 0) - curUgZ;
+          if (fwdXY > 0.03 || (fwdXY >= -0.02 && Math.abs(dzMoved) > 0.04)) {
+            const rawDirZ = clamp(dzMoved / Math.max(0.06, Math.abs(fwdXY)), -0.55, 0.55);
+            ant._travelDirZ = (ant._travelDirZ || 0) + (rawDirZ - (ant._travelDirZ || 0)) * Math.min(1, moveDt * 14.0);
+          } else {
+            dampTravelDirZ();
+          }
+        } else {
+          dampTravelDirZ();
+        }
         ant.speed = moved / Math.max(moveDt, 0.001);
         ant.legPhase += moved * legRate;
       } else {
@@ -10666,6 +11361,18 @@ export class Colony {
         }
         if (Math.abs(nextUgZ - curUgZ) > 1e-4 && !wouldAntOverlapAt(ant, ant.x, ant.y, nextUgZ, solidObjects, this.ants, getWaterDishBox(world))) {
           ant.z = nextUgZ;
+        }
+        if (nearFoodPileNow && (ant.surfacePlane || 0) === 0 && Math.abs(ant.z ?? 0) < 3.15) {
+          const fwdXY = (ant.x - prevX) * Math.cos(ant.angle) + (ant.y - prevY) * Math.sin(ant.angle);
+          const dzMoved = (ant.z ?? 0) - curUgZ;
+          if (fwdXY > 0.03 || (fwdXY >= -0.02 && Math.abs(dzMoved) > 0.04)) {
+            const rawDirZ = clamp(dzMoved / Math.max(0.06, Math.abs(fwdXY)), -0.55, 0.55);
+            ant._travelDirZ = (ant._travelDirZ || 0) + (rawDirZ - (ant._travelDirZ || 0)) * Math.min(1, moveDt * 14.0);
+          } else {
+            dampTravelDirZ();
+          }
+        } else {
+          dampTravelDirZ();
         }
         const wallMoved = Math.hypot(ant.x - prevX, ant.y - prevY, (ant.z ?? 0) - curUgZ);
         ant.legPhase += wallMoved * legRate;
@@ -10862,13 +11569,21 @@ export class Colony {
           (c) => c.type !== 'royal' && dist(c.x, c.y, ant.targetX, ant.targetY) > c.rx + 4
         );
         const altCh =
-          altCandidates.find((c) => c.type === 'granary') || altCandidates[0] || null;
+          altCandidates.find((c) => c.type === 'granary') ||
+          altCandidates[0] ||
+          (ant._pathUnreachable
+            ? world.chambers.find(
+                (c) => c.type === 'royal' && dist(c.x, c.y, ant.targetX, ant.targetY) > c.rx + 4
+              ) || null
+            : null);
         if (altCh) {
           const foodType = this._carryToFoodType(ant.carrying) || FOOD_TYPE.PROTEIN;
           const spot = this._findChamberStorageSpot(world, altCh, foodType, rng, ant.carryingId);
-          const standX = this._standXForSpot(world, spot.x, spot.floorY, altCh);
+          const standPose = this._getChamberStandPoseForSpot(ant, world, spot, altCh);
           ant._depositSpotX = spot.x;
-          this._setDestination(ant, standX, spot.floorY - WORKER_FOOT_MM, world, true);
+          ant._depositSpotZ = standPose.z;
+          ant._returnChamberId = altCh.id;
+          this._setDestination(ant, standPose.x, standPose.y, world, true);
           return;
         }
       } else if (ant.state === ANT_STATE.CARRY_SPOIL) {
@@ -11897,11 +12612,19 @@ export class Colony {
     const pt = rotateVecFromTo(prevFr.fx, prevFr.fy, prevFr.fz, prevFr.nx, prevFr.ny, prevFr.nz, newNx, newNy, newNz);
     const desX = Math.cos(ant.angle || 0);
     const desY = Math.sin(ant.angle || 0);
-    const desZ = 0;
-    const gn = desX * newNx + desY * newNy + desZ * newNz;
-    const tanLen = Math.hypot(desX - newNx * gn, desY - newNy * gn, desZ - newNz * gn);
-    const fr =
-      (!isPostCollision || emergencyGlassSnap) && tanLen >= 0.15
+    const rawDesZ =
+      !isQueen &&
+      ant.surfacePlane === 0 &&
+      Math.abs(newNz) < 0.20 &&
+      Math.abs(curZ) < 3.15 &&
+      Number.isFinite(ant._travelDirZ) &&
+      Math.abs(ant._travelDirZ) > 0.01
+        ? clamp(ant._travelDirZ, -0.55, 0.55)
+        : 0;
+    const computeFr = (desZ) => {
+      const gn = desX * newNx + desY * newNy + desZ * newNz;
+      const tanLen = Math.hypot(desX - newNx * gn, desY - newNy * gn, desZ - newNz * gn);
+      return (!isPostCollision || emergencyGlassSnap) && tanLen >= 0.15
         ? (() => {
             const st = steerForwardToward(
               pt.x,
@@ -11918,6 +12641,18 @@ export class Colony {
             return orthonormalizeFrame(newNx, newNy, newNz, st.fx, st.fy, st.fz);
           })()
         : orthonormalizeFrame(newNx, newNy, newNz, pt.x, pt.y, pt.z);
+    };
+    let fr = computeFr(rawDesZ);
+    if (
+      rawDesZ !== 0 &&
+      isAntGasterSoilBlocked(ant, world, undefined, undefined, null, {
+        frame: fr,
+        gasterPitch: Number.isFinite(ant.gasterPitch) ? ant.gasterPitch : 0,
+        gasterYaw: 0,
+      })
+    ) {
+      fr = computeFr(0);
+    }
 
     ant.nx = fr.nx;
     ant.ny = fr.ny;
@@ -12170,6 +12905,28 @@ export class Colony {
             ant.z = saved.z;
             ant.surfacePlane = saved.sf;
             ant._needsGlassZLock = saved.lock;
+          }
+        }
+        const dropTowardFloor =
+          !isQueen &&
+          ant.state !== ANT_STATE.NURSE &&
+          Math.abs(curZ) < 3.6 &&
+          Math.abs(Math.sin(ant.angle)) < 0.55 &&
+          world.findFloorYMM(ant.x, ant.y, 4.0) !== null;
+        if (dropTowardFloor) {
+          for (const dropStep of [0.45, 0.25]) {
+            const dropY = ant.y + dropStep;
+            if (
+              !world.isSolidMM(ant.x, dropY) &&
+              world.hasClearLine(ant.x, ant.y, ant.x, dropY) &&
+              hasAllSpheresClearOfSoil(ant, world, ant.x, dropY, curZ) &&
+              !wouldAntOverlapAt(ant, ant.x, dropY, curZ, solidObjects, this.ants, dishBox)
+            ) {
+              ant.y = dropY;
+              ant._approachingGlass = true;
+              ant._needsGlassZLock = false;
+              return;
+            }
           }
         }
         const stepZ = clamp(curZ + clamp(prefZ - curZ, -0.50, 0.50), -4.4, 4.4);
@@ -12916,6 +13673,7 @@ export class Colony {
   }
 
   sanitizeLoadedState(world) {
+    this._lastWorld = world;
     world.repairNavigationNodes();
     this._reconcileChamberRoles(world);
 

@@ -615,17 +615,37 @@ export function syncAntFrameOnManifold(ant, world, solidObjects = null) {
   const ang = wrapAngle(ant.angle || 0);
   const desX = Math.cos(ang);
   const desY = Math.sin(ang);
-  let fr;
-  if (Number.isFinite(oldNx) && Number.isFinite(oldFx) && oldSf === curSf) {
-    const pt = rotateVecFromTo(oldFx, oldFy, oldFz, oldNx, oldNy, oldNz, tNx, tNy, tNz);
-    const gn = desX * tNx + desY * tNy;
-    const tanLen = Math.hypot(desX - tNx * gn, desY - tNy * gn, -tNz * gn);
-    fr =
-      tanLen >= 0.15
-        ? orthonormalizeFrame(tNx, tNy, tNz, desX, desY, 0)
+  const rawDesZ =
+    !isQueen &&
+    curSf === 0 &&
+    Math.abs(tNz) < 0.20 &&
+    Math.abs(curZ) < 3.15 &&
+    Number.isFinite(ant._travelDirZ) &&
+    Math.abs(ant._travelDirZ) > 0.01
+      ? clamp(ant._travelDirZ, -0.55, 0.55)
+      : 0;
+  const computeFrame = (desZ) => {
+    if (Number.isFinite(oldNx) && Number.isFinite(oldFx) && oldSf === curSf) {
+      const pt = rotateVecFromTo(oldFx, oldFy, oldFz, oldNx, oldNy, oldNz, tNx, tNy, tNz);
+      const gn = desX * tNx + desY * tNy + desZ * tNz;
+      const tanLen = Math.hypot(desX - tNx * gn, desY - tNy * gn, desZ - tNz * gn);
+      return tanLen >= 0.15
+        ? orthonormalizeFrame(tNx, tNy, tNz, desX, desY, desZ)
         : orthonormalizeFrame(tNx, tNy, tNz, pt.x, pt.y, pt.z);
-  } else {
-    fr = orthonormalizeFrame(tNx, tNy, tNz, desX, desY, 0);
+    }
+    return orthonormalizeFrame(tNx, tNy, tNz, desX, desY, desZ);
+  };
+  let fr = computeFrame(rawDesZ);
+  if (
+    rawDesZ !== 0 &&
+    world &&
+    isAntGasterSoilBlocked(ant, world, undefined, undefined, null, {
+      frame: fr,
+      gasterPitch: Number.isFinite(ant.gasterPitch) ? ant.gasterPitch : 0,
+      gasterYaw: 0,
+    })
+  ) {
+    fr = computeFrame(0);
   }
 
   ant.nx = fr.nx;
@@ -1754,8 +1774,10 @@ export function settleFoodGrainOnPile(
     (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.5
   );
 
+  const maxRollSteps = opts.maxRollSteps ?? 48;
+  const maxRiseCy = Number.isFinite(opts.maxRiseCy) ? opts.maxRiseCy : null;
   let cur = computeFoodSupportAt(item, itemBounds, startX, startZ, refY, ceilY, localSup, world, dishBox, opts);
-  if (!cur) {
+  if (!cur || (maxRiseCy !== null && cur.cy < maxRiseCy)) {
     let best = null;
     let bestDist = Infinity;
     for (const dr of [0.6, 1.2, 1.8, 2.5, 3.5, 5.0, 7.0]) {
@@ -1777,6 +1799,7 @@ export function settleFoodGrainOnPile(
           opts
         );
         if (!cand) continue;
+        if (maxRiseCy !== null && cand.cy < maxRiseCy) continue;
         const d = Math.hypot(cx - startX, cz - startZ);
         if (!best || cand.cy > best.cy + 1e-4 || (Math.abs(cand.cy - best.cy) <= 1e-4 && d < bestDist)) {
           best = cand;
@@ -1793,7 +1816,6 @@ export function settleFoodGrainOnPile(
     );
   }
 
-  const maxRollSteps = opts.maxRollSteps ?? 48;
   const maxSeatSteps = 6;
   if (cur.supportedBy === null || cur.supportedByFalling || maxRollSteps === 0) {
     return cur;
@@ -1953,10 +1975,11 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
   const movedXs = [];
   for (const e of solidEntries) {
     const overlapsAny = settledBounds.some((o) => ellipsoidEllipsoidOverlap(e.bounds, o, 0));
+    const isAirborneFalling = Boolean(e.item._falling) && !(settleIds && settleIds.has(e.item.id));
     const mustSettle =
       overlapsAny ||
       Boolean(settleIds && settleIds.has(e.item.id)) ||
-      movedXs.some((mx) => Math.abs(e.bounds.x - mx) <= 5.0);
+      (!isAirborneFalling && movedXs.some((mx) => Math.abs(e.bounds.x - mx) <= 5.0));
     if (mustSettle) {
       const onClosedSurface = world
         ? !e.item.stored && !world.isOpenShaftMouthAt(e.item.x) && e.bounds.bottomY <= world.getSurfaceYMM(e.item.x) + 2.5
@@ -1970,6 +1993,14 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
       const prevY = e.item.y;
       const prevZ = e.bounds.z;
       const applyDriftBounds = !settleIds || settleIds.has(e.item.id);
+      const itemMaxRiseCy =
+        Number.isFinite(opts.maxRiseCy) && (!settleIds || settleIds.has(e.item.id))
+          ? opts.maxRiseCy
+          : Number.isFinite(e.item._noRiseCy)
+          ? e.item._noRiseCy
+          : isAirborneFalling
+          ? e.bounds.y - 0.15
+          : undefined;
       const res = settleFoodGrainOnPile(
         e.item,
         e.bounds,
@@ -1983,6 +2014,7 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
           forceSurfaceFloor: onClosedSurface,
           maxHorizontalDrift: applyDriftBounds ? opts.maxHorizontalDrift : undefined,
           maxZDrift: applyDriftBounds ? opts.maxZDrift : undefined,
+          maxRiseCy: itemMaxRiseCy,
         }
       );
       let itemMoved = false;
@@ -2016,7 +2048,9 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
         if (czNeg >= zLimits.minZ) candidates.push({ x: e.bounds.x, cy: e.bounds.y, z: czNeg, cost: hit.zClearNeg });
         candidates.push({ x: e.bounds.x + hit.xClearPos + eps, cy: e.bounds.y, z: e.bounds.z, cost: hit.xClearPos });
         candidates.push({ x: e.bounds.x - hit.xClearNeg - eps, cy: e.bounds.y, z: e.bounds.z, cost: hit.xClearNeg });
-        candidates.push({ x: e.bounds.x, cy: e.bounds.y - (hit.yClearUp + eps), z: e.bounds.z, cost: hit.yClearUp + 2.5 });
+        const upCy = e.bounds.y - (hit.yClearUp + eps);
+        const upPenalty = Number.isFinite(itemMaxRiseCy) && upCy < itemMaxRiseCy ? 100 : 2.5;
+        candidates.push({ x: e.bounds.x, cy: upCy, z: e.bounds.z, cost: hit.yClearUp + upPenalty });
         candidates.sort((u, v) => u.cost - v.cost);
 
         let movedSep = false;
@@ -2048,7 +2082,13 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
             WORLD.WALL_MARGIN_MM + 2,
             WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 2
           );
-          const pushCy = Math.max(3.0 + e.bounds.ry, e.bounds.y + Math.min(0, hit.ny) * (hit.pen + eps));
+          const rawPushCy = e.bounds.y + Math.min(0, hit.ny) * (hit.pen + eps);
+          const pushCy = Math.max(
+            3.0 + e.bounds.ry,
+            Number.isFinite(itemMaxRiseCy) && Math.hypot(hit.nx, hit.nz) > 0.15
+              ? Math.max(itemMaxRiseCy, rawPushCy)
+              : rawPushCy
+          );
           const pushZ = clamp(e.bounds.z + hit.nz * (hit.pen + eps), zLimits.minZ, zLimits.maxZ);
           applyFoodPos(e.item, e.bounds, pushX, pushCy, pushZ);
           anyMoved = true;
@@ -4187,25 +4227,28 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
               if (!antOverlapsObject(ant, obj, 0)) resolved = true;
             }
           } else {
+            const glassRolledUg = !onSurf && Math.abs(antZ) > 3.25 && Math.abs(ant.nz || 0) > 0.55;
+            const glassZDelta = glassRolledUg
+              ? zChoices.find((d) => Math.sign(d) === Math.sign(antZ) && Math.abs(d) <= 1.2)
+              : undefined;
+            const glassTowardZ = glassZDelta !== undefined;
             const liftPreferred =
               iter >= 4 ||
               (onSurf
                 ? Math.abs(yUpDelta) < Math.min(minZCost, 1.35)
-                : Math.abs(yUpDelta) < minZCost - 0.15);
+                : !glassTowardZ && Math.abs(yUpDelta) <= 1.25);
 
             if (canLift && liftPreferred) {
               ant.y = clamp(ant.y + yUpDelta, 2, WORLD.HEIGHT_MM - 4);
               movedXY.add(ant);
               if (!antOverlapsObject(ant, obj, 0)) resolved = true;
-            } else if (zChoices.length > 0 && Math.abs(zChoices[0]) <= 2.4) {
-              const dz = zChoices[0];
+            } else if (zChoices.length > 0 && (glassTowardZ || Math.abs(zChoices[0]) <= 2.4)) {
+              const dz = glassTowardZ ? glassZDelta : zChoices[0];
+              const largeUgZ = !allowTeleportRepair && !onSurf && !glassTowardZ && iter < 6 && Math.abs(dz) > 0.45;
               const zPathBlocked =
-                !allowTeleportRepair &&
-                !onSurf &&
-                iter < 6 &&
-                Math.abs(dz) > 0.55 &&
+                largeUgZ &&
                 !isZPathClear(ant, antZ, antZ + dz, world, ants, null, dishBox, { includeEnd: true });
-              if (zPathBlocked) {
+              if (largeUgZ) {
                 const xOrderTry = [xPosDelta, xNegDelta].sort((a, b) => Math.abs(a) - Math.abs(b));
                 for (const dx of xOrderTry) {
                   if (Math.abs(dx) <= 1.2 && moveAntXYIfClear(ant, world, dx, 0)) {

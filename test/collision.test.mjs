@@ -5,6 +5,9 @@ import { Mulberry32 } from '../src/sim/prng.mjs';
 import { World } from '../src/sim/world.mjs';
 import { Colony } from '../src/sim/colony.mjs';
 import { DAY_SEC } from '../src/sim/biology.mjs';
+import { SimulationEngine } from '../src/sim/engine.mjs';
+import { PersistenceManager } from '../src/persistence.mjs';
+import { quatToThreeBasis } from '../src/sim/frame3d.mjs';
 import { FOOD_REST_OFFSET_MM } from '../public/js/food-visuals.js';
 import {
   getAntBodySpheres,
@@ -15,6 +18,7 @@ import {
   getWaterDishBox,
   collectSolidObjects,
   sphereSphereOverlap,
+  isAntGasterSoilBlocked,
   antOverlapsObject,
   antsOverlap,
   antOverlapsWaterDish,
@@ -1655,5 +1659,484 @@ test('Zero swept Z-tunneling in live multi-seed sweep', () => {
       prev = new Map(live.map((a) => [a.id, { ...a }]));
     }
     assert.equal(zTunnels, 0, `seed ${seed} had ${zTunnels} swept Z-tunneling events`);
+  }
+});
+
+test('Underground granary tall-pile traversal and gravity-respecting seed deposits', () => {
+  const fixedDate = new Date('2025-06-15T12:00:00Z');
+  const engine = new SimulationEngine({ seed: 202620 });
+  engine.initNewColony(202620);
+  const { rng, world, colony } = engine;
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.4, rng, false);
+  const granary = world.carveChamber('granary', entX + 20, entY + 34, 14.5, 6.2, false);
+  world._carveTunnelSegment(entX, entY + 34, granary.x - granary.rx * 0.5, entY + 34, 4.4, rng, false);
+  world.shaftNodes = [
+    { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+    { id: 'shaft_junc', x: entX, y: entY + 34, parentId: 'surface_entry' },
+    { id: 'node_ch_1', x: granary.x, y: granary.y, parentId: 'shaft_junc' },
+  ];
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+
+  // Build a dense 48-seed multi-layer pile spanning the granary floor (3-4 mm tall, ample headroom)
+  colony.food = [];
+  for (let i = 0; i < 48; i++) {
+    const fx = granary.x - 9.0 + ((i * 2.3) % 18.0);
+    const fy = world.getChamberFloorYMM(granary, fx) - FOOD_REST_OFFSET_MM.seeds;
+    const fz = -2.0 + ((i * 0.87) % 4.2);
+    colony.food.push({
+      id: colony._nextFoodId++,
+      type: FOOD_TYPE.SEEDS,
+      x: fx,
+      y: fy,
+      z: fz,
+      mass: 1.0,
+      maxMass: 1.0,
+      carbs: 1.0,
+      protein: 0.35,
+      water: 0.05,
+      ageSec: 0,
+      spoilSec: 21 * DAY_SEC,
+      evapSec: null,
+      spoiled: false,
+      stored: true,
+      onMidden: false,
+      portable: true,
+      carriedBy: null,
+    });
+    resolveFoodCollisions(colony, world, {
+      settleIds: new Set([colony.food[colony.food.length - 1].id]),
+      maxRollSteps: 28,
+    });
+  }
+
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const carriers = workers.slice(0, 5);
+  parkUnused(colony, world, carriers.map((c) => c.id));
+  const carriedSeeds = [];
+
+  carriers.forEach((w, i) => {
+    const seed = {
+      id: colony._nextFoodId++,
+      type: FOOD_TYPE.SEEDS,
+      x: entX + 1.5,
+      y: granary.y,
+      z: (i - 2) * 0.6,
+      mass: 1.0,
+      maxMass: 1.0,
+      carbs: 1.0,
+      protein: 0.35,
+      water: 0.05,
+      ageSec: 0,
+      spoilSec: 21 * DAY_SEC,
+      evapSec: null,
+      spoiled: false,
+      stored: false,
+      onMidden: false,
+      portable: true,
+      carriedBy: w.id,
+    };
+    colony.food.push(seed);
+    carriedSeeds.push(seed);
+    w.x = granary.x - granary.rx - 2.0 + i * 0.8;
+    const fl = world.findFloorYMM(w.x, granary.y, 10) ?? granary.floorY;
+    w.y = fl - 0.8;
+    w.z = (i - 2) * 0.6;
+    w.angle = 0;
+    w.headAngle = 0;
+    w.gasterAngle = 0;
+    w.facingLeft = false;
+    w.surfacePlane = 0;
+    w.turnProgress = -1;
+    w.pauseTimer = 0;
+    w.pauseKind = 0;
+    w.carrying = CARRY.SEED;
+    w.carryingId = seed.id;
+    w.carryingMeta = 1;
+    colony._routeReturnFoodToChamber(w, world, granary, rng, null);
+  });
+
+  const droppedReleaseCy = new Map();
+  const latStreaks = new Map();
+  let prevPos = new Map(carriers.map((a) => [a.id, { x: a.x, y: a.y, z: a.z ?? 0 }]));
+
+  for (let t = 0; t < 350; t++) {
+    const preCarried = new Map();
+    for (const s of carriedSeeds) {
+      if (s.carriedBy !== null) {
+        const carrier = carriers.find((c) => c.id === s.carriedBy);
+        if (carrier) {
+          preCarried.set(s.id, { relCy: colony._getFoodReleasePose(carrier, s).cy });
+        }
+      }
+    }
+
+    engine.step(0.05, fixedDate);
+    const err = checkAllOverlaps(colony, world, t, 'granary-tall-pile');
+    assert.equal(err, null, err || '');
+
+    for (const a of carriers) {
+      assert.equal(world.isSolidMM(a.x, a.y), false, `t=${t}: ant #${a.id} center in solid soil`);
+      assert.equal(
+        isAntGasterSoilBlocked(a, world, undefined, undefined, null, { useLiveFrame: true }),
+        false,
+        `t=${t}: ant #${a.id} gaster pierced soil`
+      );
+      if (
+        Math.abs(a.x - granary.x) <= granary.rx - 2.0 &&
+        Math.abs(a.y - granary.y) <= granary.ry + 2.0 &&
+        (a.surfacePlane || 0) === 0 &&
+        (a.turnProgress ?? -1) < 0
+      ) {
+        const prev = prevPos.get(a.id);
+        const dx = a.x - prev.x;
+        const dy = a.y - prev.y;
+        const dz = (a.z ?? 0) - prev.z;
+        const d3 = Math.hypot(dx, dy, dz);
+        if (d3 > 0.06 && (a.pauseTimer || 0) <= 0) {
+          assert.equal(
+            Math.abs(Math.sin(a.angle)) > 0.65 && (Math.abs(dx) > 2.0 * Math.abs(dy) || Math.sin(a.angle) * dy < -0.04),
+            false,
+            `t=${t}: ant #${a.id} pitched nose-down sliding horizontally (ang=${a.angle.toFixed(2)}, dx=${dx.toFixed(2)}, dy=${dy.toFixed(2)})`
+          );
+          if (Math.hypot(dx, dz) > 0.03) {
+            const p = engine._packAnt(a);
+            const b = quatToThreeBasis(p.q);
+            const lat = Math.abs(dx * b.rx + dy * b.ry + dz * b.rz);
+            const streak = lat > 0.55 * d3 ? (latStreaks.get(a.id) || 0) + 1 : 0;
+            latStreaks.set(a.id, streak);
+            assert.ok(
+              streak < 4,
+              `t=${t}: ant #${a.id} sustained lateral crab-walk streak=${streak} (d=[${dx.toFixed(2)},${dy.toFixed(2)},${dz.toFixed(2)}], lat=${lat.toFixed(2)})`
+            );
+          } else {
+            latStreaks.set(a.id, 0);
+          }
+        } else {
+          latStreaks.set(a.id, 0);
+        }
+      } else {
+        latStreaks.set(a.id, 0);
+      }
+      prevPos.set(a.id, { x: a.x, y: a.y, z: a.z ?? 0 });
+    }
+
+    for (const [sid, info] of preCarried) {
+      const s = carriedSeeds.find((it) => it.id === sid);
+      if (s && s.carriedBy === null) {
+        droppedReleaseCy.set(sid, info.relCy);
+      }
+    }
+    for (const [sid, relCy] of droppedReleaseCy) {
+      const s = carriedSeeds.find((it) => it.id === sid);
+      const sb = getFoodBounds(s);
+      assert.ok(sb, `t=${t}: missing bounds for dropped seed #${sid}`);
+      assert.ok(
+        sb.y >= relCy - 0.20,
+        `t=${t}: dropped seed #${sid} rose above mandible release pose (cy=${sb.y.toFixed(2)} < relCy=${relCy.toFixed(2)})`
+      );
+    }
+  }
+
+  for (const s of carriedSeeds) {
+    assert.equal(s.carriedBy, null, `seed #${s.id} was never deposited in granary`);
+    assert.equal(s.stored, true, `seed #${s.id} should be marked stored`);
+  }
+});
+
+test('Gravity drop from pile edge falls monotonically and _dropCarriedObject never rises onto adjacent higher pile', () => {
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const { rng, world, colony } = makeStarter(202621);
+  const entX = world.entranceX;
+  const entY = world.getNaturalSurfaceYMM(entX);
+  world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.4, rng, false);
+  const granary = world.carveChamber('granary', entX + 20, entY + 34, 15.0, 6.5, false);
+  world.recomputeSurfaceProfile();
+  colony.digTips = [];
+  const floorY = world.getChamberFloorYMM(granary, granary.x);
+
+  // Build a ~3.5 mm tall compact mound on the left half of the chamber (open lower pocket on the right)
+  colony.food = [];
+  for (let i = 0; i < 28; i++) {
+    const fx = granary.x - 5.5 + ((i * 1.15) % 4.5);
+    const fz = -1.6 + ((i * 0.93) % 3.2);
+    colony.food.push({
+      id: colony._nextFoodId++,
+      type: FOOD_TYPE.SEEDS,
+      x: fx,
+      y: floorY - FOOD_REST_OFFSET_MM.seeds,
+      z: fz,
+      mass: 1.0,
+      maxMass: 1.0,
+      carbs: 1.0,
+      protein: 0.35,
+      water: 0.05,
+      ageSec: 0,
+      spoilSec: 21 * DAY_SEC,
+      evapSec: null,
+      spoiled: false,
+      stored: true,
+      onMidden: false,
+      portable: true,
+      carriedBy: null,
+    });
+    resolveFoodCollisions(colony, world, {
+      settleIds: new Set([colony.food[colony.food.length - 1].id]),
+      maxRollSteps: 20,
+    });
+  }
+  const moundTopY = Math.min(...colony.food.map((f) => getFoodBounds(f).topY));
+  assert.ok(floorY - moundTopY >= 2.2, `expected mound height >= 2.2 mm, got ${(floorY - moundTopY).toFixed(2)}`);
+
+  const [edgeWorker, floorWorker] = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  parkUnused(colony, world, [edgeWorker.id, floorWorker.id]);
+
+  // 1. Worker standing on top of the mound releases a seed over the open lower pocket on the right
+  const edgeSeed = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: granary.x + 1.0,
+    y: moundTopY - 0.8,
+    z: 0,
+    mass: 1.0,
+    maxMass: 1.0,
+    carbs: 1.0,
+    protein: 0.35,
+    water: 0.05,
+    ageSec: 0,
+    spoilSec: 21 * DAY_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored: true,
+    onMidden: false,
+    portable: true,
+    carriedBy: edgeWorker.id,
+  };
+  colony.food.push(edgeSeed);
+  edgeWorker.x = granary.x - 1.2;
+  edgeWorker.y = moundTopY - 0.8;
+  edgeWorker.z = 0;
+  edgeWorker.angle = 0;
+  edgeWorker.headAngle = 0;
+  edgeWorker.gasterAngle = 0;
+  edgeWorker.facingLeft = false;
+  edgeWorker.surfacePlane = 0;
+  edgeWorker.turnProgress = -1;
+  edgeWorker.carrying = CARRY.SEED;
+  edgeWorker.carryingId = edgeSeed.id;
+  edgeWorker.carryingMeta = 1;
+  colony._dropCarriedObject(edgeWorker, world);
+  assert.equal(edgeSeed._falling, true, 'expected seed released over open lower pocket to start falling');
+  const yTrace = [edgeSeed.y];
+  for (let t = 0; t < 30; t++) {
+    colony.step(world, 0.05, rng, env);
+    assert.equal(checkAllOverlaps(colony, world, t, 'edge-drop'), null);
+    yTrace.push(edgeSeed.y);
+  }
+  for (let i = 1; i < yTrace.length; i++) {
+    assert.ok(yTrace[i] >= yTrace[i - 1] - 1e-4, `falling seed moved upward at step ${i}: ${yTrace[i - 1].toFixed(2)} -> ${yTrace[i].toFixed(2)}`);
+  }
+  assert.ok(
+    edgeSeed.y >= floorY - FOOD_REST_OFFSET_MM.seeds - 0.25,
+    `expected edge-dropped seed to land near floor (${(floorY - FOOD_REST_OFFSET_MM.seeds).toFixed(2)}), got ${edgeSeed.y.toFixed(2)}`
+  );
+
+  // 2. Worker standing LOW on the floor right beside the tall pile drops food via _dropCarriedObject
+  const lowSeed = {
+    id: colony._nextFoodId++,
+    type: FOOD_TYPE.SEEDS,
+    x: granary.x - 0.5,
+    y: floorY - 0.8,
+    z: 0,
+    mass: 1.0,
+    maxMass: 1.0,
+    carbs: 1.0,
+    protein: 0.35,
+    water: 0.05,
+    ageSec: 0,
+    spoilSec: 21 * DAY_SEC,
+    evapSec: null,
+    spoiled: false,
+    stored: true,
+    onMidden: false,
+    portable: true,
+    carriedBy: floorWorker.id,
+  };
+  colony.food.push(lowSeed);
+  floorWorker.x = granary.x + 1.0;
+  floorWorker.y = floorY - 0.8;
+  floorWorker.z = 0;
+  floorWorker.angle = Math.PI;
+  floorWorker.headAngle = Math.PI;
+  floorWorker.gasterAngle = Math.PI;
+  floorWorker.facingLeft = true;
+  floorWorker.surfacePlane = 0;
+  floorWorker.turnProgress = -1;
+  floorWorker.carrying = CARRY.SEED;
+  floorWorker.carryingId = lowSeed.id;
+  floorWorker.carryingMeta = 1;
+  const lowRelCy = colony._getFoodReleasePose(floorWorker, lowSeed).cy;
+  colony._dropCarriedObject(floorWorker, world);
+  const lowBounds0 = getFoodBounds(lowSeed);
+  assert.ok(
+    lowBounds0.y >= lowRelCy - 0.20,
+    `low drop jumped upward onto adjacent pile (cy=${lowBounds0.y.toFixed(2)} < relCy=${lowRelCy.toFixed(2)})`
+  );
+  for (let t = 0; t < 20; t++) {
+    colony.step(world, 0.05, rng, env);
+    assert.equal(checkAllOverlaps(colony, world, t, 'low-drop'), null);
+    const lb = getFoodBounds(lowSeed);
+    assert.ok(
+      lb.y >= lowRelCy - 0.20,
+      `t=${t}: low drop rose above release pose (cy=${lb.y.toFixed(2)} < relCy=${lowRelCy.toFixed(2)})`
+    );
+  }
+});
+
+test('Real saved checkpoint (read-only) granary deposit and traversal has zero rising drops and clean motion', async (t) => {
+  const pm = new PersistenceManager('./data');
+  const loaded = await pm.loadLatest();
+  if (!loaded) {
+    t.skip('No checkpoint in ./data');
+    return;
+  }
+  const engine = new SimulationEngine();
+  engine.importSnapshot(loaded.snapshot, loaded.generation);
+  const { world, colony, rng } = engine;
+  const granary = world.chambers.find((c) => c.type === 'granary');
+  if (!granary) {
+    t.skip('Checkpoint has no granary chamber');
+    return;
+  }
+  const fixedDate = new Date('2025-06-15T12:00:00Z');
+  const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+  const carriers = workers.slice(0, 3);
+  let slot = 0;
+  for (const a of colony.ants) {
+    if (carriers.includes(a)) continue;
+    const x = 16 + (slot % 18) * 5.2;
+    a.x = x;
+    a.y = world.getSurfaceYMM(x) - (a.caste === CASTE.QUEEN ? 0.95 : 0.80);
+    a.z = slot < 18 ? -2.4 : 2.4;
+    a.surfacePlane = 0;
+    a.angle = 0;
+    a.headAngle = 0;
+    a.gasterAngle = 0;
+    a.facingLeft = false;
+    a.state = ANT_STATE.REST;
+    a.stateTimer = 9999;
+    a.greetCooldown = 9999;
+    a.pauseTimer = 0;
+    a.turnProgress = -1;
+    a.targetX = a.x;
+    a.targetY = a.y;
+    a.waypointIds = null;
+    a.detourPoints = null;
+    delete a._frameSync;
+    slot++;
+  }
+  const carriedSeeds = [];
+  carriers.forEach((w, i) => {
+    const seed = {
+      id: colony._nextFoodId++,
+      type: FOOD_TYPE.SEEDS,
+      x: 162 - i * 2,
+      y: 67,
+      z: 0,
+      mass: 1.0,
+      maxMass: 1.0,
+      carbs: 1.0,
+      protein: 0.35,
+      water: 0.05,
+      ageSec: 0,
+      spoilSec: 21 * DAY_SEC,
+      evapSec: null,
+      spoiled: false,
+      stored: false,
+      onMidden: false,
+      portable: true,
+      carriedBy: w.id,
+    };
+    colony.food.push(seed);
+    carriedSeeds.push(seed);
+    w.x = 165.3 - i * 1.5;
+    const fl = world.findFloorYMM(w.x, 67.0, 12);
+    w.y = fl ? fl - 0.8 : 67.0;
+    if (world.isSolidMM(w.x, w.y)) {
+      w.x = 165.3;
+      w.y = 67.0;
+    }
+    w.z = (i - 1) * 0.9;
+    w.angle = 0;
+    w.headAngle = 0;
+    w.gasterAngle = 0;
+    w.facingLeft = false;
+    w.surfacePlane = 0;
+    w.turnProgress = -1;
+    w.pauseTimer = 0;
+    w.pauseKind = 0;
+    w.carrying = CARRY.SEED;
+    w.carryingId = seed.id;
+    w.carryingMeta = 1;
+    colony._routeReturnFoodToChamber(w, world, granary, rng, colony.getQueen());
+  });
+
+  const droppedReleaseCy = new Map();
+  const latStreaks = new Map();
+  let prevPos = new Map(carriers.map((a) => [a.id, { x: a.x, y: a.y, z: a.z ?? 0 }]));
+
+  for (let tick = 0; tick < 300; tick++) {
+    const preCarried = new Map();
+    for (const s of carriedSeeds) {
+      if (s.carriedBy !== null) {
+        const carrier = carriers.find((c) => c.id === s.carriedBy);
+        if (carrier) preCarried.set(s.id, { relCy: colony._getFoodReleasePose(carrier, s).cy });
+      }
+    }
+    engine.step(0.05, fixedDate);
+    const err = checkAllOverlaps(colony, world, tick, 'real-checkpoint-granary');
+    assert.equal(err, null, err || '');
+
+    for (const a of carriers) {
+      assert.equal(world.isSolidMM(a.x, a.y), false, `tick=${tick}: ant #${a.id} center in solid soil`);
+      if (Math.hypot(a.x - granary.x, a.y - granary.y) <= granary.rx + 4 && (a.turnProgress ?? -1) < 0) {
+        const prev = prevPos.get(a.id);
+        const dx = a.x - prev.x;
+        const dy = a.y - prev.y;
+        const dz = (a.z ?? 0) - prev.z;
+        const d3 = Math.hypot(dx, dy, dz);
+        if (d3 > 0.06 && (a.pauseTimer || 0) <= 0) {
+          assert.equal(
+            Math.abs(Math.sin(a.angle)) > 0.65 && (Math.abs(dx) > 2.0 * Math.abs(dy) || Math.sin(a.angle) * dy < -0.04),
+            false,
+            `tick=${tick}: ant #${a.id} pitched nose-down sliding horizontally`
+          );
+          const p = engine._packAnt(a);
+          const b = quatToThreeBasis(p.q);
+          const lat = Math.abs(dx * b.rx + dy * b.ry + dz * b.rz);
+          const streak = lat > 0.55 * d3 ? (latStreaks.get(a.id) || 0) + 1 : 0;
+          latStreaks.set(a.id, streak);
+          assert.ok(streak < 4, `tick=${tick}: ant #${a.id} sustained lateral streak=${streak}`);
+        } else {
+          latStreaks.set(a.id, 0);
+        }
+      }
+      prevPos.set(a.id, { x: a.x, y: a.y, z: a.z ?? 0 });
+    }
+
+    for (const [sid, info] of preCarried) {
+      const s = carriedSeeds.find((it) => it.id === sid);
+      if (s && s.carriedBy === null) droppedReleaseCy.set(sid, info.relCy);
+    }
+    for (const [sid, relCy] of droppedReleaseCy) {
+      const s = carriedSeeds.find((it) => it.id === sid);
+      const sb = getFoodBounds(s);
+      assert.ok(sb && sb.y >= relCy - 0.20, `tick=${tick}: seed #${sid} rose above release pose (${sb?.y.toFixed(2)} < ${relCy.toFixed(2)})`);
+    }
+  }
+  for (const s of carriedSeeds) {
+    assert.equal(s.carriedBy, null, `seed #${s.id} was not deposited`);
   }
 });
