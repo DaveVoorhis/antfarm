@@ -5,9 +5,11 @@ import { Mulberry32 } from '../src/sim/prng.mjs';
 import { World } from '../src/sim/world.mjs';
 import { Colony } from '../src/sim/colony.mjs';
 import { SimulationEngine } from '../src/sim/engine.mjs';
+import { PersistenceManager } from '../src/persistence.mjs';
 import { BIO, DAY_SEC, thermalScale } from '../src/sim/biology.mjs';
 import {
   getAntBodySpheres,
+  getAntMouthPos,
   getFoodBounds,
   antsOverlap,
   antOverlapsObject,
@@ -3006,34 +3008,63 @@ test('Tactile communication: antennation, queen-scent relay, tactile alarm, allo
   assert.ok(colony.stats.broodGroomCount >= 1, 'expected nurse to groom nearby brood');
   assert.ok(dryEgg.drySec < 1200, `expected brood grooming to reduce drySec, got ${dryEgg.drySec}`);
 
-  // 5. Liquid crop (CARRY.NONE) routes to thirsty queen & hydrates her; solid wall blocks through-wall trophallaxis
-  queen.x = royal.x + 6;
-  queen.y = floorY - 0.95;
+  // 5. Liquid crop (CARRY.NONE) routes in front of thirsty queen & hydrates her progressively via jaw contact; solid wall blocks through-wall trophallaxis
+  queen.x = royal.x - 2;
+  queen.y = world.getChamberFloorYMM(royal, queen.x) - 0.95;
   queen.z = 2.0;
+  queen.targetX = queen.x;
+  queen.targetY = queen.y;
+  queen.targetZ = queen.z;
+  queen.angle = 0;
+  queen.headAngle = 0;
+  queen.gasterAngle = 0;
+  queen.facingLeft = false;
   queen.hydration = 0.42;
   queen.state = ANT_STATE.REST;
   queen.turnProgress = -1;
+  queen.speed = 0;
+  queen.pauseTimer = 0;
   retW.carrying = CARRY.NONE;
   retW.carryingId = null;
   retW.hydration = 0.96;
-  retW.x = queen.x + 2.8;
-  retW.y = floorY - 0.8;
+  retW.x = queen.x + 6.5;
+  retW.y = world.getChamberFloorYMM(royal, retW.x) - 0.8;
   retW.z = 2.0;
+  retW.angle = Math.PI;
+  retW.headAngle = Math.PI;
+  retW.gasterAngle = Math.PI;
+  retW.facingLeft = true;
+  retW.speed = 0;
+  retW.pauseTimer = 0;
+  retW.greetCooldown = 999;
+  retW._trophCooldown = 0;
   retW.state = ANT_STATE.RETURN_FOOD;
   retW.turnProgress = -1;
   colony._routeReturnFoodToChamber(retW, world, null, rng, queen);
-  colony.step(world, 0.1, rng, env);
-  assert.ok(queen.hydration > 0.55, `expected liquid carrier to hydrate thirsty queen via trophallaxis, got ${queen.hydration}`);
+  colony.step(world, 0.05, rng, env);
+  assert.equal(queen.hydration < 0.45, true, `expected hydration not to jump before mouth contact, got ${queen.hydration}`);
+  for (let i = 0; i < 120; i++) {
+    colony.step(world, 0.05, rng, env);
+    if (queen.hydration > 0.55 && queen.state !== ANT_STATE.TROPHALLAXIS) break;
+  }
+  assert.ok(queen.hydration > 0.55, `expected liquid carrier to hydrate thirsty queen via gradual trophallaxis, got ${queen.hydration}`);
 
-  // Solid stone barrier between worker and queen blocks _findTrophallaxisPartner
-  const wallX = Math.round(queen.x - 2.0);
+  // Solid stone barrier between worker and queen blocks _findTrophallaxisPartner and _canEngageTrophallaxis
+  const wallX = Math.round(queen.x + 2.5);
   for (let gy = world.mmToCellY(floorY - 4); gy <= world.mmToCellY(floorY + 1); gy++) {
     world._setCell(world.mmToCellX(wallX), gy, SOIL.STONE, 100, false);
   }
   queen.state = ANT_STATE.REST;
   queen.hydration = 0.40;
-  retW.x = wallX - 1.5;
-  retW.y = floorY - 0.8;
+  queen.angle = 0;
+  queen.facingLeft = false;
+  queen.turnProgress = -1;
+  retW.state = ANT_STATE.REST;
+  retW.x = queen.x + 5.28;
+  retW.y = world.getChamberFloorYMM(royal, retW.x) - 0.8;
+  retW.z = queen.z;
+  retW.angle = Math.PI;
+  retW.facingLeft = true;
   retW.hydration = 0.95;
   retW.turnProgress = -1;
   assert.equal(
@@ -3124,7 +3155,10 @@ test('Queen tending: royal retinue grooms/antennates, feeds proactively, places 
   feeder.turnProgress = -1;
   feeder.stateTimer = 0;
   colony.step(world, 0.1, rng, env);
-  assert.ok(Math.abs(feeder.targetX - queen.x) < 5.0, `expected feeder already holding protein to head to queen, targetX=${feeder.targetX.toFixed(1)}, qx=${queen.x.toFixed(1)}`);
+  assert.ok(
+    Math.abs(feeder.targetX - queen.x) <= 6.0 && (feeder.targetX - queen.x) > 4.0,
+    `expected feeder already holding protein to target in front of queen, targetX=${feeder.targetX.toFixed(2)}, qx=${queen.x.toFixed(2)}`
+  );
 
   // 3. Fresh egg spawns near queen's gaster tip and emits brood pheromone immediately
   world.pheromoneBrood.fill(0);
@@ -5279,5 +5313,320 @@ test('Nighttime resting stays calm with minimal retargeting and migrates older w
       olderTargetedOutside > olderWorkers.length * 0.5,
       `expected majority of older workers to target living/nursery during dark rest, got ${olderTargetedOutside}/${olderWorkers.length}`
     );
+  }
+});
+
+test('Physically realistic trophallaxis: strict mandible-contact gating, behind-to-front approach, gradual mass-conserving transfer, abort safety, and read-only checkpoint sweep', async () => {
+  const env = { light: 0.9, phase: 'day', tempC: 22.0 };
+  const dt = 0.05;
+
+  const setupRoyal = (seed) => {
+    const { rng, world, colony } = makeStarter(seed);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 34, 15.0, 6.2, false);
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+    ];
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+    world.moisture.fill(0.72);
+    const queen = colony.getQueen();
+    queen.x = royal.x - 2.0;
+    queen.y = world.getChamberFloorYMM(royal, queen.x) - 0.95;
+    queen.z = 2.45;
+    queen.targetX = queen.x;
+    queen.targetY = queen.y;
+    queen.targetZ = queen.z;
+    queen.angle = 0;
+    queen.headAngle = 0;
+    queen.gasterAngle = 0;
+    queen.facingLeft = false;
+    queen.speed = 0;
+    queen.surfacePlane = 0;
+    queen.turnProgress = -1;
+    queen.pauseTimer = 0;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 999;
+    queen.energy = 0.55;
+    queen.cropCarbs = 0.25;
+    queen.cropProtein = 0.30;
+    queen.hydration = 0.50;
+    const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    for (const w of workers.slice(1)) {
+      w.x = entX + 75;
+      w.y = world.getSurfaceYMM(entX + 75) - 0.80;
+      w.z = (w.id % 5) * 0.6 - 1.2;
+      w.state = ANT_STATE.REST;
+      w.stateTimer = 999;
+    }
+    const giver = workers[0];
+    giver.carrying = CARRY.NONE;
+    giver.carryingId = null;
+    giver.cropCarbs = 0.80;
+    giver.cropProtein = 0.70;
+    giver.hydration = 0.95;
+    giver.surfacePlane = 0;
+    giver.turnProgress = -1;
+    giver.pauseTimer = 0;
+    giver.greetCooldown = 999;
+    giver._trophCooldown = 0;
+    return { rng, world, colony, royal, queen, giver };
+  };
+
+  // 1. Strict rejection of physically impossible transfers
+  {
+    const { rng, world, colony, royal, queen, giver } = setupRoyal(9401);
+    const invalidCases = [
+      { label: 'behind queen', x: queen.x - 5.28, z: queen.z, fl: false, sf: 0 },
+      { label: 'facing away', x: queen.x + 5.28, z: queen.z, fl: false, sf: 0 },
+      { label: 'off-Z (1.5 mm)', x: queen.x + 5.28, z: queen.z - 1.5, fl: true, sf: 0 },
+      { label: 'on glass plane', x: queen.x + 5.28, z: queen.z, fl: true, sf: -1 },
+      { label: 'too far (7.0 mm)', x: queen.x + 7.0, z: queen.z, fl: true, sf: 0 },
+    ];
+    for (const c of invalidCases) {
+      giver.x = c.x;
+      giver.y = world.getChamberFloorYMM(royal, giver.x) - 0.80;
+      giver.z = c.z;
+      giver.facingLeft = c.fl;
+      giver.angle = c.fl ? Math.PI : 0;
+      giver.headAngle = giver.angle;
+      giver.gasterAngle = giver.angle;
+      giver.surfacePlane = c.sf;
+      giver.state = ANT_STATE.REST;
+      giver._frameSync = undefined;
+      assert.equal(colony._canEngageTrophallaxis(giver, queen, world), false, `must reject ${c.label}`);
+      const qP0 = queen.cropProtein;
+      assert.equal(colony._performTrophallaxis(giver, queen, world, rng), false, `_performTrophallaxis must reject ${c.label}`);
+      assert.equal(queen.cropProtein, qP0, `must transfer zero protein for ${c.label}`);
+      assert.notEqual(queen.state, ANT_STATE.TROPHALLAXIS, `must not enter TROPHALLAXIS for ${c.label}`);
+    }
+  }
+
+  // 2. Full behind-to-front approach, 3D pivot U-turn, Z alignment, and gradual mass-conserving jaw-to-jaw transfer
+  {
+    const engine = new SimulationEngine({ seed: 9402 });
+    const { rng, world, colony } = engine;
+    world.generateInitialTerrain(rng);
+    colony.initStarterColony(world, rng, 1_700_000_000_000);
+    const entX = world.entranceX;
+    const entY = world.getNaturalSurfaceYMM(entX);
+    world._carveTunnelSegment(entX, entY - 0.5, entX, entY + 34, 4.0, rng, false);
+    const royal = world.carveChamber('royal', entX, entY + 34, 15.0, 6.2, false);
+    world.shaftNodes = [
+      { id: 'surface_entry', x: entX, y: entY - 0.8, parentId: null },
+      { id: 'node_ch_1', x: royal.x, y: royal.y, parentId: 'surface_entry' },
+    ];
+    world.recomputeSurfaceProfile();
+    colony.digTips = [];
+    world.moisture.fill(0.72);
+    const queen = colony.getQueen();
+    queen.x = royal.x - 2.0;
+    queen.y = world.getChamberFloorYMM(royal, queen.x) - 0.95;
+    queen.z = 2.45;
+    queen.targetX = queen.x;
+    queen.targetY = queen.y;
+    queen.targetZ = queen.z;
+    queen.angle = 0;
+    queen.headAngle = 0;
+    queen.gasterAngle = 0;
+    queen.facingLeft = false;
+    queen.speed = 0;
+    queen.surfacePlane = 0;
+    queen.turnProgress = -1;
+    queen.pauseTimer = 0;
+    queen.state = ANT_STATE.REST;
+    queen.stateTimer = 999;
+    queen.energy = 0.55;
+    queen.cropCarbs = 0.25;
+    queen.cropProtein = 0.30;
+    queen.hydration = 0.50;
+    const workers = colony.ants.filter((a) => a.caste === CASTE.WORKER);
+    for (const w of workers.slice(1)) {
+      w.x = entX + 75;
+      w.y = world.getSurfaceYMM(entX + 75) - 0.80;
+      w.z = (w.id % 5) * 0.6 - 1.2;
+      w.state = ANT_STATE.REST;
+      w.stateTimer = 999;
+    }
+    const giver = workers[0];
+    giver.x = queen.x - 6.0;
+    giver.y = world.getChamberFloorYMM(royal, giver.x) - 0.80;
+    giver.z = -1.2;
+    giver.angle = 0;
+    giver.headAngle = 0;
+    giver.gasterAngle = 0;
+    giver.facingLeft = false;
+    giver.carrying = CARRY.NONE;
+    giver.cropCarbs = 0.80;
+    giver.cropProtein = 0.70;
+    giver.hydration = 0.95;
+    giver.surfacePlane = 0;
+    giver.turnProgress = -1;
+    giver.pauseTimer = 0;
+    giver.greetCooldown = 999;
+    giver._trophCooldown = 0;
+    giver.state = ANT_STATE.RETURN_FOOD;
+    colony._routeReturnFoodToChamber(giver, world, null, rng, queen);
+
+    const startQProt = queen.cropProtein;
+    const startQCarb = queen.cropCarbs;
+    const startQHyd = queen.hydration;
+    let sawTroph = false;
+    let sawMidTransfer = false;
+    let completed = false;
+    let prevTfp = -1;
+    let sumStartCarbs = null;
+    let sumStartProt = null;
+
+    for (let t = 0; t < 260; t++) {
+      colony.step(world, dt, rng, env, 1_700_000_000_000 + t * 50);
+      assert.equal(antsOverlap(giver, queen), false, `tick ${t}: giver and queen overlapped during approach/feeding`);
+      if (queen.state === ANT_STATE.TROPHALLAXIS) {
+        const { giverPitch, receiverPitch } = colony._getTrophallaxisHeadPitches(giver, queen);
+        const mG = getAntMouthPos(giver, { headPitch: giverPitch, headYaw: 0 });
+        const mQ = getAntMouthPos(queen, { headPitch: receiverPitch, headYaw: 0 });
+        const mDist = Math.hypot(mG.x - mQ.x, mG.y - mQ.y, mG.z - mQ.z);
+        const dz = Math.abs((giver.z ?? 0) - (queen.z ?? 0));
+        const pG = engine._packAnt(giver);
+        const pQ = engine._packAnt(queen);
+        assert.equal(pG.tfr, 1, `tick ${t}: giver packed tfr must be 1`);
+        assert.equal(pQ.tfr, 2, `tick ${t}: queen packed tfr must be 2`);
+        assert.ok(pG.tfp >= prevTfp - 1e-4, `tick ${t}: packed tfp must be monotonic (${prevTfp} -> ${pG.tfp})`);
+        prevTfp = pG.tfp;
+        if (!sawTroph) {
+          sawTroph = true;
+          sumStartCarbs = giver.cropCarbs + queen.cropCarbs;
+          sumStartProt = giver.cropProtein + queen.cropProtein;
+          assert.ok(mDist <= 0.90, `start tick ${t}: mouthDist3D=${mDist.toFixed(3)} > 0.90`);
+          assert.ok(dz <= 0.50, `start tick ${t}: |dz|=${dz.toFixed(3)} > 0.50`);
+          assert.ok((giver.x - queen.x) > 4.4, `start tick ${t}: giver must be in front of queen`);
+          assert.equal(giver.facingLeft, true, `start tick ${t}: giver must face queen`);
+        } else {
+          assert.ok(mDist <= 1.20, `tick ${t}: mouthDist3D=${mDist.toFixed(3)} > 1.20`);
+          assert.ok(dz <= 0.70, `tick ${t}: |dz|=${dz.toFixed(3)} > 0.70`);
+          const curProtDelta = queen.cropProtein - startQProt;
+          if (pG.tfp > 0.25 && pG.tfp < 0.75 && curProtDelta > 0.01 && curProtDelta < 0.45) {
+            sawMidTransfer = true;
+          }
+          // Account for tiny basal metabolic burn (~1e-5/s)
+          assert.ok(Math.abs((giver.cropCarbs + queen.cropCarbs) - sumStartCarbs) < 0.02, `tick ${t}: carbs mass conserved`);
+          assert.ok(Math.abs((giver.cropProtein + queen.cropProtein) - sumStartProt) < 0.02, `tick ${t}: protein mass conserved`);
+        }
+      } else if (sawTroph) {
+        completed = true;
+        break;
+      }
+    }
+    assert.equal(sawTroph, true, 'worker behind queen at different Z should pass, turn, align Z, and feed her');
+    assert.equal(sawMidTransfer, true, 'transfer must be gradual over ~3s, not instantaneous on tick 0');
+    assert.equal(completed, true, 'both ants should exit TROPHALLAXIS cleanly when transfer completes');
+    assert.ok(queen.cropProtein > startQProt + 0.35, `queen protein should rise significantly (${startQProt.toFixed(2)} -> ${queen.cropProtein.toFixed(2)})`);
+    assert.ok(queen.cropCarbs > startQCarb + 0.20, `queen carbs should rise significantly (${startQCarb.toFixed(2)} -> ${queen.cropCarbs.toFixed(2)})`);
+    assert.ok(queen.hydration > startQHyd + 0.15, `queen hydration should rise significantly (${startQHyd.toFixed(2)} -> ${queen.hydration.toFixed(2)})`);
+  }
+
+  // 3. Contact-break abort (alarm or displacement) preserves partial transfer & clears state cleanly
+  {
+    const { rng, world, colony, royal, queen, giver } = setupRoyal(9403);
+    giver.x = queen.x + 5.28;
+    giver.y = world.getChamberFloorYMM(royal, giver.x) - 0.80;
+    giver.z = queen.z;
+    giver.angle = Math.PI;
+    giver.headAngle = Math.PI;
+    giver.gasterAngle = Math.PI;
+    giver.facingLeft = true;
+    giver.state = ANT_STATE.REST;
+    giver._frameSync = undefined;
+    assert.equal(colony._performTrophallaxis(giver, queen, world, rng), true);
+    const startProt = queen.cropProtein;
+    for (let t = 0; t < 25; t++) colony.step(world, dt, rng, env);
+    assert.equal(queen.state, ANT_STATE.TROPHALLAXIS);
+    const midProt = queen.cropProtein;
+    assert.ok(midProt > startProt + 0.05 && midProt < startProt + 0.48, `expected partial protein transfer mid-bout, got ${midProt}`);
+
+    giver.alarmTimer = 2.0;
+    colony.step(world, dt, rng, env);
+    assert.notEqual(queen.state, ANT_STATE.TROPHALLAXIS, 'alarm should abort active trophallaxis cleanly');
+    assert.notEqual(giver.state, ANT_STATE.TROPHALLAXIS, 'giver should exit TROPHALLAXIS on abort');
+    assert.equal(queen.partnerId, null);
+    assert.equal(giver.partnerId, null);
+    assert.ok(queen.cropProtein >= midProt - 0.01, 'aborted transfer must preserve already-delivered nutrients');
+
+    // Displacement abort
+    giver.alarmTimer = 0;
+    giver._trophCooldown = 0;
+    giver.cropProtein = 0.70;
+    giver.x = queen.x + 5.28;
+    giver.y = world.getChamberFloorYMM(royal, giver.x) - 0.80;
+    giver.z = queen.z;
+    giver.angle = Math.PI;
+    giver.facingLeft = true;
+    giver._frameSync = undefined;
+    assert.equal(colony._performTrophallaxis(giver, queen, world, rng), true);
+    giver.x += 2.5;
+    giver._frameSync = undefined;
+    colony.step(world, dt, rng, env);
+    assert.notEqual(queen.state, ANT_STATE.TROPHALLAXIS, 'displacement out of mandible contact must abort trophallaxis');
+    assert.notEqual(giver.state, ANT_STATE.TROPHALLAXIS, 'displaced giver must exit TROPHALLAXIS');
+  }
+
+  // 4. Real saved checkpoint (read-only) sweep: queen trophallaxis is 100% physically valid
+  {
+    const pm = new PersistenceManager('./data');
+    const loaded = await pm.loadLatest();
+    if (loaded) {
+      const eng = new SimulationEngine();
+      eng.importSnapshot(loaded.snapshot, loaded.generation);
+      const q = eng.colony.getQueen();
+      if (q && eng.world.chambers.length > 0) {
+        const startQProt = 0.40;
+        const startQHyd = 0.55;
+        q.energy = 0.60;
+        q.cropProtein = startQProt;
+        q.hydration = startQHyd;
+        let qTrophTicks = 0;
+        let completedQ = false;
+        const prevTrophCount = eng.colony.stats.trophallaxisCount;
+        const fixedDate = new Date('2026-06-15T13:00:00Z');
+        for (let t = 0; t < 1200; t++) {
+          eng.step(dt, fixedDate);
+          if (q.state === ANT_STATE.TROPHALLAXIS) {
+            qTrophTicks++;
+            const partner = eng.colony.ants.find((a) => a.id === q.partnerId);
+            assert.ok(partner, `checkpoint tick ${t}: queen in TROPHALLAXIS has live partner`);
+            assert.equal(q.surfacePlane || 0, 0, `checkpoint tick ${t}: queen must be on soil`);
+            assert.equal(partner.surfacePlane || 0, 0, `checkpoint tick ${t}: feeder must be on soil`);
+            assert.equal(antsOverlap(partner, q), false, `checkpoint tick ${t}: zero overlap during queen trophallaxis`);
+            const qDir = q.facingLeft ? -1 : 1;
+            const pDir = partner.facingLeft ? -1 : 1;
+            assert.ok((partner.x - q.x) * qDir > 4.0, `checkpoint tick ${t}: feeder must be in front of queen`);
+            assert.ok((q.x - partner.x) * pDir > 4.0, `checkpoint tick ${t}: feeder must face queen`);
+            const dz = Math.abs((partner.z ?? 0) - (q.z ?? 0));
+            assert.ok(dz <= 0.70, `checkpoint tick ${t}: |dz|=${dz.toFixed(3)} > 0.70`);
+            const { giverPitch, receiverPitch } =
+              partner._trophRole === 1
+                ? eng.colony._getTrophallaxisHeadPitches(partner, q)
+                : eng.colony._getTrophallaxisHeadPitches(q, partner);
+            const mP = getAntMouthPos(partner, { headPitch: partner._trophRole === 1 ? giverPitch : receiverPitch, headYaw: 0 });
+            const mQ = getAntMouthPos(q, { headPitch: partner._trophRole === 1 ? receiverPitch : giverPitch, headYaw: 0 });
+            const mDist = Math.hypot(mP.x - mQ.x, mP.y - mQ.y, mP.z - mQ.z);
+            assert.ok(mDist <= 1.20, `checkpoint tick ${t}: mouthDist3D=${mDist.toFixed(3)} > 1.20`);
+          } else if (qTrophTicks > 0) {
+            completedQ = true;
+          }
+        }
+        assert.ok(
+          eng.colony.stats.trophallaxisCount > prevTrophCount && qTrophTicks > 0 && completedQ,
+          `expected >= 1 completed queen trophallaxis event on saved checkpoint (ticks=${qTrophTicks}, completed=${completedQ})`
+        );
+        assert.ok(
+          q.cropProtein > startQProt || q.hydration > startQHyd,
+          `expected checkpoint queen to receive food/water (prot=${q.cropProtein.toFixed(3)}, hyd=${q.hydration.toFixed(3)})`
+        );
+      }
+    }
   }
 });

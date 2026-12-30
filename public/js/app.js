@@ -693,6 +693,15 @@ function getInterpolatedAnt(curr, alpha) {
       out[k] = prev[k] + (curr[k] - prev[k]) * alpha;
     }
   }
+  if (
+    prev.st === 'TROPHALLAXIS' &&
+    curr.st === 'TROPHALLAXIS' &&
+    prev.pid === curr.pid &&
+    Number.isFinite(prev.tfp) &&
+    Number.isFinite(curr.tfp)
+  ) {
+    out.tfp = prev.tfp + (curr.tfp - prev.tfp) * alpha;
+  }
   if (tp >= 0) {
     out.td = td;
     out.tf = tf;

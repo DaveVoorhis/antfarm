@@ -3,6 +3,7 @@ import { getFoodDimensionsMM, FOOD_REST_OFFSET_MM } from '../../public/js/food-v
 import { getWorldSDF, GLASS_STAND_Z } from './world-sdf.mjs';
 import {
   hasValidSyncedFrame,
+  getAntFrameReadOnly,
   orthonormalizeFrame,
   rotateVecFromTo,
   legacyPoseToFrame,
@@ -993,6 +994,59 @@ export function getAntBodySpheres(ant, overridePos = null) {
     { part: 'gaster', x: gasterX, y: gasterY, z: baseZ + sf * gDorsalMM, r: gasterR },
     { part: 'gasterTip', x: gtX, y: gtY, z: baseZ + sf * gTipDorsalMM, r: g.tipR },
   ];
+}
+
+export function getAntMouthPos(ant, opts = null) {
+  const isQueen = ant?.caste === CASTE.QUEEN;
+  const s = isQueen ? 4.45 : 2.75;
+  const fr = opts?.frame || getAntFrameReadOnly(ant);
+  const thoraxY = isQueen ? 0.1265 : 0;
+  const hX0 = isQueen ? 0.18 : 0.15;
+  const hY0 = isQueen ? 0.03 : 0.01;
+  const hRx = isQueen ? 0.225 : 0.21;
+  const hRy = isQueen ? 0.228 : 0.205;
+  const cranTilt = isQueen ? -0.40 : -0.34;
+  const cLocalX = hRx * 1.24;
+  const cLocalY = -hRy * 0.56;
+  const cosT = Math.cos(cranTilt);
+  const sinT = Math.sin(cranTilt);
+  const px = hX0 + cLocalX * cosT - cLocalY * sinT;
+  const py = hY0 + cLocalX * sinT + cLocalY * cosT;
+  const angle = wrapAngle(ant?.angle || 0);
+  const ha = wrapAngle(ant?.headAngle ?? angle);
+  const flip = ant?.facingLeft ? -1 : 1;
+  const headBend = clamp(
+    opts?.headPitch ??
+      (Number.isFinite(ant?.headPitch)
+        ? ant.headPitch
+        : (ant?.surfacePlane || 0) !== 0
+        ? 0
+        : angleDiff(angle, ha) * flip),
+    -0.62,
+    0.62
+  );
+  const headYaw = clamp(
+    opts?.headYaw ?? (Number.isFinite(ant?.headYaw) ? ant.headYaw : 0),
+    -0.58,
+    0.58
+  );
+  const cosB = Math.cos(-headBend);
+  const sinB = Math.sin(-headBend);
+  const rx0 = px * cosB - py * sinB;
+  const ry0 = px * sinB + py * cosB;
+  const cosY = Math.cos(headYaw);
+  const sinY = Math.sin(headYaw);
+  const lx = s * (0.34 + rx0 * cosY);
+  const ly = s * (0.07 + thoraxY + ry0);
+  const lz = s * (-rx0 * sinY);
+  const bx = opts?.x ?? ant.x;
+  const by = opts?.y ?? ant.y;
+  const bz = opts?.z ?? (ant.z ?? 0);
+  return {
+    x: bx + lx * fr.fx + ly * fr.nx + lz * fr.rx,
+    y: by + lx * fr.fy + ly * fr.ny + lz * fr.ry,
+    z: bz + lx * fr.fz + ly * fr.nz + lz * fr.rz,
+  };
 }
 
 export function getFoodBounds(f) {
@@ -2402,6 +2456,7 @@ export function computeObstacleAvoidanceZ(
   const feelerBlockers = [];
 
   for (const p of perceived) {
+    if (opts?.ignoreAntId != null && p.other.id === opts.ignoreAntId) continue;
     if (Math.abs(p.lat) > antRadXY + p.oRad + 0.55) continue;
     const relevant =
       p.oncoming ||

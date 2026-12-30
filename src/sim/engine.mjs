@@ -206,6 +206,13 @@ export class SimulationEngine {
     if (a._feelerActive && (a.pauseKind || 0) === 0 && a.state !== 'EXCAVATE_DIG' && a.state !== 'TROPHALLAXIS') {
       packed.fe = 1;
     }
+    if (a.state === 'TROPHALLAXIS') {
+      if (a._trophRole === 1 || a._trophRole === 2) packed.tfr = a._trophRole;
+      if (Number.isFinite(a._trophProgress)) {
+        packed.tfp = Math.round(Math.max(0, Math.min(1, a._trophProgress)) * 1000) / 1000;
+      }
+      if (a._trophKind === 1 || a._trophKind === 2) packed.tfk = a._trophKind;
+    }
     const fr = getAntFrameReadOnly(a);
     const q = frameToThreeQuat(fr.fx, fr.fy, fr.fz, fr.nx, fr.ny, fr.nz);
     packed.q = [

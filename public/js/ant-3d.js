@@ -1101,7 +1101,12 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     craniumGroup.getWorldQuaternion(outQuat);
   }
 
-  function update(ant, timeSec, hasExternalFoodCargo = false, carriedFoodDims = null) {
+  function getMouthWorldPos(outPos) {
+    root.updateMatrixWorld(true);
+    return cargoGroup.getWorldPosition(outPos);
+  }
+
+  function update(ant, timeSec, hasExternalFoodCargo = false, carriedFoodDims = null, suppressOwnDroplet = false) {
     const dt = lastTimeSec === null ? 0.016 : clamp(timeSec - lastTimeSec, 0.001, 0.1);
     lastTimeSec = timeSec;
     const angle = ant.a || 0;
@@ -1339,8 +1344,19 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         }
         vis.travelYaw = (vis.travelYaw ?? 0) + (targetTravelYaw - (vis.travelYaw ?? 0)) * Math.min(1, dt * 8.0);
 
-        const scanAmp = pa === 1 ? 0.42 : pa === 2 ? (isQueen ? 0.04 : 0.08) : !moving && !isDead ? 0.06 : 0;
-        const scanRate = pa === 1 ? 4.2 : pa === 2 ? (isQueen ? 3.5 : 7.5) : 1.05;
+        const scanAmp =
+          ant.st === 'TROPHALLAXIS'
+            ? 0.012
+            : pa === 1
+            ? 0.42
+            : pa === 2
+            ? isQueen
+              ? 0.04
+              : 0.08
+            : !moving && !isDead
+            ? 0.06
+            : 0;
+        const scanRate = ant.st === 'TROPHALLAXIS' ? 3.5 : pa === 1 ? 4.2 : pa === 2 ? (isQueen ? 3.5 : 7.5) : 1.05;
         const idleScan = !isDead && scanAmp > 0 ? Math.sin(timeSec * scanRate + ant.id * 1.9) * scanAmp : 0;
         const thoraxScan = !isDead && pa === 1 ? Math.sin(timeSec * 2.1 + ant.id * 1.9) * 0.08 : 0;
         yawThorax = vis.yaw + thoraxScan + (isDead ? 0 : vis.travelYaw);
@@ -1357,8 +1373,19 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     const bodyBob = !isDead && isMoving && !activeTurning ? Math.abs(Math.sin(gaitFreq)) * 0.014 : 0;
 
     if (useQuat) {
-      const scanAmp = pa === 1 ? 0.42 : pa === 2 ? (isQueen ? 0.04 : 0.08) : !moving ? 0.06 : 0;
-      const scanRate = pa === 1 ? 4.2 : pa === 2 ? (isQueen ? 3.5 : 7.5) : 1.05;
+      const scanAmp =
+        ant.st === 'TROPHALLAXIS'
+          ? 0.012
+          : pa === 1
+          ? 0.42
+          : pa === 2
+          ? isQueen
+            ? 0.04
+            : 0.08
+          : !moving
+          ? 0.06
+          : 0;
+      const scanRate = ant.st === 'TROPHALLAXIS' ? 3.5 : pa === 1 ? 4.2 : pa === 2 ? (isQueen ? 3.5 : 7.5) : 1.05;
       const idleScan = scanAmp > 0 ? Math.sin(timeSec * scanRate + ant.id * 1.9) * scanAmp : 0;
       const thoraxScan = pa === 1 ? Math.sin(timeSec * 2.1 + ant.id * 1.9) * 0.08 : 0;
       const headRelYaw = Number.isFinite(ant.hy) ? ant.hy : isTurning ? turnYawDir * headLead : 0;
@@ -1485,6 +1512,11 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         // Seed husking & ant-bread milling: dipped head with subtle lateral kneading
         headBend = clamp(headBend * 0.35 + 0.24 + Math.sin(timeSec * 6.5 + ant.id) * 0.05, -0.45, 0.42);
         yawHead += Math.sin(timeSec * 8.2 + ant.id) * 0.10;
+      } else if (ant.st === 'TROPHALLAXIS') {
+        const tfp = Number.isFinite(ant.tfp) ? clamp(ant.tfp, 0, 1) : 0.5;
+        const pulseEnv = tfp > 0.15 && tfp < 0.88 ? 1 : 0;
+        const pulse = pulseEnv * Math.sin(timeSec * 8.5 + (ant.tfr === 2 ? 0.8 : 0)) * 0.022;
+        headBend = clamp(headBend + pulse, -0.62, 0.62);
       } else if (ant.st === 'HARVEST' || ant.st === 'DRINK') {
         headBend = clamp(headBend + Math.sin(timeSec * 3.8 + ant.id) * 0.06 + 0.12, -0.62, 0.62);
       } else if (pa === 1) {
@@ -1610,7 +1642,22 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         : ant.ca !== CARRY.NONE
         ? -0.34
         : ant.st === 'TROPHALLAXIS'
-        ? -0.28
+        ? (() => {
+            const tfp = Number.isFinite(ant.tfp) ? clamp(ant.tfp, 0, 1) : 0.5;
+            if (ant.tfr === 2) {
+              if (tfp < 0.12) return 0.04;
+              if (tfp < 0.88) return -0.26 + Math.sin(timeSec * 9.0) * 0.04;
+              const u = smoothstep((tfp - 0.88) / 0.12);
+              return -0.26 + (0.04 - (-0.26)) * u;
+            }
+            if (tfp < 0.22) {
+              const u = smoothstep(tfp / 0.22);
+              return 0.04 + (-0.30 - 0.04) * u;
+            }
+            if (tfp < 0.88) return -0.30 + Math.sin(timeSec * 7.5) * 0.02;
+            const u = smoothstep((tfp - 0.88) / 0.12);
+            return -0.30 + (0.04 - (-0.30)) * u;
+          })()
         : pa === 8
         ? -0.22 + Math.sin(timeSec * 18.0 + ant.id) * 0.24
         : pa === 6
@@ -1726,12 +1773,12 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
         cargoSoilMat.color.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
       }
     }
-    dropletMesh.visible = !isDead && ant.st === 'TROPHALLAXIS';
+    dropletMesh.visible = !isDead && !suppressOwnDroplet && ant.st === 'TROPHALLAXIS' && ant.tfr !== 2;
   }
 
   function dispose() {
     cargoSoilMat.dispose();
   }
 
-  return { root, update, getMandibleCarryPose, setDetailLevel, dispose };
+  return { root, update, getMandibleCarryPose, getMouthWorldPos, setDetailLevel, dispose };
 }

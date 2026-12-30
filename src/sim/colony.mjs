@@ -8,6 +8,7 @@ import {
   getCorpseZ,
   getAntBodyRadiusZ,
   getAntBodySpheres,
+  getAntMouthPos,
   getAntGasterSoilProbes,
   isAntGasterSoilBlocked,
   computeGasterSoilPushInfo,
@@ -400,6 +401,16 @@ export class Colony {
       queenContactAgeSec: isQueen ? 0 : rng.range(60, 300),
       allogroomCooldown: rng.range(10, 26),
       queenTendCooldown: rng.range(4, 12),
+      _trophRole: 0,
+      _trophDuration: 0,
+      _trophProgress: 0,
+      _trophRemCarbs: 0,
+      _trophRemProtein: 0,
+      _trophRemWater: 0,
+      _trophKind: 1,
+      _trophCooldown: 0,
+      _approachQueenFeed: false,
+      _approachQueenZ: null,
       _trailFollowDir: 0,
       _trailSearchTimer: 0,
       _trailEndSearchX: null,
@@ -1146,14 +1157,15 @@ export class Colony {
         world.chambers[0] ||
         null;
       if (queen && (queenNeeds || !royalCh)) {
-        const qHeadX = queen.x + Math.cos(queen.angle || 0) * 4.7;
-        const tx = royalCh
-          ? clamp(qHeadX, royalCh.x - royalCh.rx * 0.65, royalCh.x + royalCh.rx * 0.65)
-          : clamp(qHeadX, WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
-        const ty = royalCh ? world.getChamberFloorYMM(royalCh, tx) - WORKER_FOOT_MM : queen.y;
-        ant.targetZ = clamp((queen.z ?? 0) + (ant.id % 2 === 0 ? 0.35 : -0.35), -3.2, 3.2);
-        this._setDestination(ant, tx, ty, world);
-      } else if (royalCh) {
+        const feedStatus = this._routeWorkerToFeedQueen(ant, queen, world, rng);
+        if (feedStatus !== 'unreachable') {
+          ant.stateTimer = 120;
+          return;
+        }
+      }
+      ant._approachQueenFeed = false;
+      ant._approachQueenZ = null;
+      if (royalCh) {
         this._setDestination(ant, royalCh.x, world.getChamberFloorYMM(royalCh, royalCh.x) - WORKER_FOOT_MM, world);
       } else {
         const deepest = this._deepestNode(world);
@@ -1166,6 +1178,8 @@ export class Colony {
       ant.stateTimer = 120;
       return;
     }
+    ant._approachQueenFeed = false;
+    ant._approachQueenZ = null;
     if (destChamber) {
       const foodType = this._carryToFoodType(ant.carrying) || FOOD_TYPE.PROTEIN;
       const spot = this._findChamberStorageSpot(world, destChamber, foodType, rng, ant.carryingId);
@@ -2057,6 +2071,7 @@ export class Colony {
       ant.alarmTimer = Math.max(0, (ant.alarmTimer || 0) - dtSec);
       ant.allogroomCooldown = Math.max(0, (ant.allogroomCooldown || 0) - dtSec);
       ant.queenTendCooldown = Math.max(0, (ant.queenTendCooldown || 0) - dtSec);
+      ant._trophCooldown = Math.max(0, (ant._trophCooldown || 0) - dtSec);
       if (ant.caste === CASTE.QUEEN) {
         ant.queenContactAgeSec = 0;
       } else {
@@ -2073,7 +2088,7 @@ export class Colony {
 
       // Queen egg laying
       if (ant.caste === CASTE.QUEEN) {
-        this._stepQueen(ant, world, dtSec, rng, wallMs);
+        this._stepQueen(ant, world, dtSec, rng, wallMs, moveDt, env, avgEnergy);
       } else {
         this._stepWorkerBehavior(ant, world, dtSec, moveDt, rng, queen, avgEnergy, hasEdibleFood, env, wallMs);
       }
@@ -2633,6 +2648,41 @@ export class Colony {
       ) {
         ant.state = ANT_STATE.EXCAVATE_SEEK;
         ant.stateTimer = Math.min(ant.stateTimer || 4, 4);
+      }
+    }
+
+    // Cancel TROPHALLAXIS cleanly if collision separation broke mandible-to-mandible contact or pairing
+    for (const ant of this.ants) {
+      if (ant.state !== ANT_STATE.TROPHALLAXIS) continue;
+      if (ant._trophRole === 1) {
+        const partner =
+          ant.partnerId != null
+            ? this.ants.find(
+                (o) =>
+                  o.id === ant.partnerId &&
+                  o.state === ANT_STATE.TROPHALLAXIS &&
+                  o.partnerId === ant.id
+              )
+            : null;
+        if (!partner || !this._canEngageTrophallaxis(ant, partner, world, { maintain: true })) {
+          this._endTrophallaxisPair(ant, partner, rng, world, env, avgEnergy);
+        }
+      } else if (ant._trophRole === 2) {
+        const giver =
+          ant.partnerId != null
+            ? this.ants.find(
+                (o) =>
+                  o.id === ant.partnerId &&
+                  o.state === ANT_STATE.TROPHALLAXIS &&
+                  o._trophRole === 1 &&
+                  o.partnerId === ant.id
+              )
+            : null;
+        if (!giver) {
+          this._endTrophallaxisPair(null, ant, rng, world, env, avgEnergy);
+        }
+      } else {
+        this._endTrophallaxisPair(null, ant, rng, world, env, avgEnergy);
       }
     }
 
@@ -3597,6 +3647,7 @@ export class Colony {
 
     // 2. Worker-to-Queen tactile antennation (resets queenContactAgeSec; never turns queen.angle)
     if (
+      !ant._approachQueenFeed &&
       queen &&
       queen.state !== ANT_STATE.TROPHALLAXIS &&
       queen.turnProgress < 0 &&
@@ -4400,6 +4451,10 @@ export class Colony {
         world.isSolidMM(tx + 3.5, floorY - 4.0) ||
         world.isSolidMM(tx - 3.5, floorY - 4.0);
       let marginPenalty = sideBlocked ? 8.0 : 0;
+      const curQDir = ant.facingLeft ? -1 : 1;
+      if (world.isSolidMM(tx + curQDir * 7.8, standY)) {
+        marginPenalty += 3.5;
+      }
       const preferredFacingLeft =
         clearRight && !clearLeft ? false : clearLeft && !clearRight ? true : null;
       if (preferredFacingLeft !== null) {
@@ -4452,25 +4507,32 @@ export class Colony {
     };
   }
 
-  _stepQueen(ant, world, dtSec, rng, wallMs) {
+  _stepQueen(ant, world, dtSec, rng, wallMs, moveDt = Math.min(dtSec, 0.5), env = null, avgEnergy = 0.8) {
     const royal = world.chambers.find((c) => c.type === 'royal') || world.chambers[0] || null;
     const entX = world.entranceX;
     const entY = world.getNaturalSurfaceYMM(entX);
 
     if (ant.state === ANT_STATE.TROPHALLAXIS) {
       ant._queenLodgedTimer = 0;
-      ant.stateTimer -= dtSec;
       ant.speed = 0;
-      const cz = ant.z ?? 0;
-      const qStepDt = Math.min(dtSec, 0.5);
-      const candZ = clamp(cz + clamp((ant.targetZ ?? cz) - cz, -1.4 * qStepDt, 1.4 * qStepDt), -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT);
-      if (Math.abs(candZ - cz) > 1e-4 && !wouldAntOverlapAt(ant, ant.x, ant.y, candZ, this._stepSolidObjects, this.ants, getWaterDishBox(world))) {
-        ant.z = candZ;
-      }
-      if (ant.stateTimer <= 0) {
-        ant.state = ANT_STATE.REST;
-        ant.partnerId = null;
-        ant.stateTimer = rng.range(20, 45);
+      if (ant._trophRole === 1) {
+        this._stepActiveTrophallaxis(ant, world, dtSec, moveDt, rng, env, avgEnergy);
+      } else if (ant._trophRole === 2) {
+        const giver =
+          ant.partnerId != null
+            ? this.ants.find(
+                (o) =>
+                  o.id === ant.partnerId &&
+                  o.state === ANT_STATE.TROPHALLAXIS &&
+                  o._trophRole === 1 &&
+                  o.partnerId === ant.id
+              )
+            : null;
+        if (!giver) {
+          this._endTrophallaxisPair(null, ant, rng, world, env, avgEnergy);
+        }
+      } else {
+        this._endTrophallaxisPair(null, ant, rng, world, env, avgEnergy);
       }
     } else if (royal) {
       const royalCenterFloor = world.getChamberFloorYMM(royal, royal.x);
@@ -4735,27 +4797,39 @@ export class Colony {
       (!world.waterDish || world.waterDish.level < 0.05) &&
       avgEnergy > 0.45;
 
-    // 1. Handle active trophallaxis pause
+    // 1. Handle active trophallaxis pause (driven strictly by giver role=1)
     if (ant.state === ANT_STATE.TROPHALLAXIS) {
       ant.speed = 0;
-      const cz = ant.z ?? 0;
-      const candZ = clamp(cz + clamp((ant.targetZ ?? cz) - cz, -1.4 * moveDt, 1.4 * moveDt), -3.4, 3.4);
-      if (Math.abs(candZ - cz) > 1e-4 && !wouldAntOverlapAt(ant, ant.x, ant.y, candZ, this._stepSolidObjects, this.ants, getWaterDishBox(world))) {
-        ant.z = candZ;
-      }
-      if (ant.stateTimer <= 0) {
-        ant.partnerId = null;
-        ant.state = this._defaultRoleState(ant, rng, world, env, avgEnergy);
-        ant.stateTimer = rng.range(5, 16);
+      if (ant._trophRole === 1) {
+        this._stepActiveTrophallaxis(ant, world, dtSec, moveDt, rng, env, avgEnergy);
+      } else if (ant._trophRole === 2) {
+        const giver =
+          ant.partnerId != null
+            ? this.ants.find(
+                (o) =>
+                  o.id === ant.partnerId &&
+                  o.state === ANT_STATE.TROPHALLAXIS &&
+                  o._trophRole === 1 &&
+                  o.partnerId === ant.id
+              )
+            : null;
+        if (!giver) {
+          this._endTrophallaxisPair(null, ant, rng, world, env, avgEnergy);
+        }
+      } else {
+        this._endTrophallaxisPair(null, ant, rng, world, env, avgEnergy);
       }
       return;
     }
 
     // 2. Opportunistic trophallaxis (prioritize queen & hungry/thirsty nestmates)
-    if (ant.carrying === CARRY.NONE && (ant.cropCarbs > 0.25 || ant.cropProtein > 0.2 || ant.hydration > 0.72)) {
+    if (
+      ant.carrying === CARRY.NONE &&
+      (ant._trophCooldown || 0) <= 0 &&
+      (ant.cropCarbs > 0.25 || ant.cropProtein > 0.2 || ant.hydration > 0.72)
+    ) {
       const partner = this._findTrophallaxisPartner(ant, queen, world);
-      if (partner) {
-        this._performTrophallaxis(ant, partner, world, rng);
+      if (partner && this._performTrophallaxis(ant, partner, world, rng)) {
         return;
       }
     }
@@ -5350,18 +5424,25 @@ export class Colony {
             (queen.energy < 0.72 && ant.cropCarbs > 0.20) ||
             (queen.hydration < 0.72 && ant.hydration > queen.hydration + 0.14);
           if (alreadyHasForQueen) {
-            const qCh = world.chambers.find((c) => dist(queen.x, queen.y, c.x, c.y) <= c.rx + 2) || null;
-            const qHeadX = queen.x + Math.cos(queen.angle || 0) * 4.7;
-            const tx = qCh
-              ? clamp(qHeadX, qCh.x - qCh.rx * 0.65, qCh.x + qCh.rx * 0.65)
-              : clamp(qHeadX, WORLD.WALL_MARGIN_MM + 4, WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4);
-            const ty = qCh ? world.getChamberFloorYMM(qCh, tx) - WORKER_FOOT_MM : queen.y;
-            ant.targetZ = clamp((queen.z ?? 0) + (ant.id % 2 === 0 ? 0.35 : -0.35), -3.2, 3.2);
-            if (dist(ant.targetX, ant.targetY, tx, ty) > 2.5 || ant.stateTimer <= 0) {
-              this._setDestination(ant, tx, ty, world);
-              ant.stateTimer = Math.max(18, dist(ant.x, ant.y, tx, ty) / 3.0 + 8);
+            const feedPose = this._getQueenFeedingPose(queen, world);
+            if (feedPose && !this._isQueenFeedStationBusy(ant, queen, feedPose)) {
+              const feedStatus = this._routeWorkerToFeedQueen(ant, queen, world, rng);
+              if (feedStatus === 'ready' && (ant._trophCooldown || 0) <= 0) {
+                if (this._performTrophallaxis(ant, queen, world, rng)) {
+                  break;
+                }
+              } else if (
+                feedStatus === 'approaching' ||
+                feedStatus === 'turning' ||
+                feedStatus === 'aligning'
+              ) {
+                ant.stateTimer = Math.max(ant.stateTimer, 18);
+                break;
+              }
+            } else {
+              ant._approachQueenFeed = false;
+              ant._approachQueenZ = null;
             }
-            break;
           }
           if ((queen.cropProtein < 0.62 || queen.energy < 0.72) && ant.cropProtein < 0.25) {
             const storedFood =
@@ -5405,7 +5486,7 @@ export class Colony {
                 if (storedFood.mass <= 0.05) {
                   this.food = this.food.filter((it) => it.id !== storedFood.id);
                 }
-                this._setDestination(ant, queen.x, queen.y, world);
+                this._routeWorkerToFeedQueen(ant, queen, world, rng);
                 ant.stateTimer = 24;
               } else if (ant.stateTimer <= 0 || dist(ant.targetX, ant.targetY, storedFood.x, storedFood.y) > 4) {
                 this._setDestination(ant, storedFood.x, storedFood.y, world);
@@ -6343,19 +6424,39 @@ export class Colony {
 
         // Liquid crop (honeydew or water): deliver via trophallaxis to queen or hungry/thirsty nestmate
         if (ant.carrying === CARRY.NONE) {
+          let activeQueenApproach = false;
           if (
             queen &&
             queen.state !== ANT_STATE.TROPHALLAXIS &&
             queen.turnProgress < 0 &&
-            ant.turnProgress < 0 &&
-            dist(ant.x, ant.y, queen.x, queen.y) < 8.0 &&
-            world.hasClearLine(ant.x, ant.y, queen.x, queen.y)
+            (ant._trophCooldown || 0) <= 0
           ) {
-            this._performTrophallaxis(ant, queen, world, rng);
-            ant._layFoodTrail = false;
-            ant._lastPatchRich = false;
-            ant._returnChamberId = null;
-            break;
+            const feedPose = this._getQueenFeedingPose(queen, world);
+            if (
+              feedPose &&
+              this._isQueenFeedStationBusy(ant, queen, feedPose) &&
+              dist(ant.x, ant.y, feedPose.x, feedPose.y) < 8.0
+            ) {
+              ant._approachQueenFeed = false;
+              ant._approachQueenZ = null;
+              activeQueenApproach = ant.stateTimer > 0;
+            } else {
+              const feedStatus = this._routeWorkerToFeedQueen(ant, queen, world, rng);
+              if (feedStatus === 'ready') {
+                if (this._performTrophallaxis(ant, queen, world, rng)) {
+                  ant._layFoodTrail = false;
+                  ant._lastPatchRich = false;
+                  ant._returnChamberId = null;
+                  break;
+                }
+              } else if (
+                feedStatus === 'approaching' ||
+                feedStatus === 'turning' ||
+                feedStatus === 'aligning'
+              ) {
+                activeQueenApproach = true;
+              }
+            }
           }
           const needyNurse = this.ants.find(
             (o) =>
@@ -6366,26 +6467,32 @@ export class Colony {
               o.carrying === CARRY.NONE &&
               o.turnProgress < 0 &&
               (o.energy < 0.65 || o.hydration < 0.62) &&
-              dist(ant.x, ant.y, o.x, o.y) < 8.0 &&
-              world.hasClearLine(ant.x, ant.y, o.x, o.y)
+              this._canEngageTrophallaxis(ant, o, world)
           );
-          if (needyNurse && dist(ant.x, ant.y, ant.targetX, ant.targetY) < 4.5) {
-            this._performTrophallaxis(ant, needyNurse, world, rng);
-            ant._layFoodTrail = false;
-            ant._lastPatchRich = false;
-            ant._returnChamberId = null;
-            break;
+          if (needyNurse && (ant._trophCooldown || 0) <= 0 && !activeQueenApproach) {
+            if (this._performTrophallaxis(ant, needyNurse, world, rng)) {
+              ant._layFoodTrail = false;
+              ant._lastPatchRich = false;
+              ant._returnChamberId = null;
+              ant._approachQueenFeed = false;
+              ant._approachQueenZ = null;
+              break;
+            }
           }
-          if (dist(ant.x, ant.y, ant.targetX, ant.targetY) < 3.0) {
+          if (!activeQueenApproach && dist(ant.x, ant.y, ant.targetX, ant.targetY) < 3.0) {
             ant._layFoodTrail = false;
             ant._lastPatchRich = false;
             ant._returnChamberId = null;
+            ant._approachQueenFeed = false;
+            ant._approachQueenZ = null;
             ant.state = this._defaultRoleState(ant, rng, world, env, avgEnergy);
             ant.stateTimer = rng.range(8, 18);
           } else if (ant.stateTimer <= 0) {
             ant._layFoodTrail = false;
             ant._lastPatchRich = false;
             ant._returnChamberId = null;
+            ant._approachQueenFeed = false;
+            ant._approachQueenZ = null;
             ant.targetX = ant.x;
             ant.targetY = ant.y;
             ant.waypointIds = null;
@@ -6729,12 +6836,21 @@ export class Colony {
             ant._retargetDropCount = 0;
             ant._returnChamberId = null;
           } else {
-            // Share liquid crop via trophallaxis
-            if (queen && dist(ant.x, ant.y, queen.x, queen.y) < 12) {
-              this._performTrophallaxis(ant, queen, world, rng);
-              ant._layFoodTrail = false;
-              ant._lastPatchRich = false;
-              break;
+            // Share liquid crop via trophallaxis only once physically jaw-to-jaw
+            if (queen && queen.state !== ANT_STATE.TROPHALLAXIS && (ant._trophCooldown || 0) <= 0) {
+              const feedStatus = this._routeWorkerToFeedQueen(ant, queen, world, rng);
+              if (feedStatus === 'ready' && this._performTrophallaxis(ant, queen, world, rng)) {
+                ant._layFoodTrail = false;
+                ant._lastPatchRich = false;
+                break;
+              }
+              if (
+                feedStatus === 'approaching' ||
+                feedStatus === 'turning' ||
+                feedStatus === 'aligning'
+              ) {
+                break;
+              }
             }
           }
           const shouldReForage =
@@ -7359,22 +7475,363 @@ export class Colony {
     return ANT_STATE.REST;
   }
 
+  _getTrophallaxisHeadPitches(giver, receiver) {
+    if (receiver?.caste === CASTE.QUEEN && giver?.caste !== CASTE.QUEEN) {
+      return { giverPitch: -0.36, receiverPitch: 0.14 };
+    }
+    if (giver?.caste === CASTE.QUEEN && receiver?.caste !== CASTE.QUEEN) {
+      return { giverPitch: 0.14, receiverPitch: -0.36 };
+    }
+    return { giverPitch: -0.05, receiverPitch: -0.05 };
+  }
+
+  _canEngageTrophallaxis(giver, receiver, world = null, opts = {}) {
+    const isMaintain = Boolean(opts?.maintain);
+    if (!giver || !receiver || giver.id === receiver.id) return false;
+    if (giver.state === ANT_STATE.DEAD || receiver.state === ANT_STATE.DEAD) return false;
+    if ((giver.turnProgress ?? -1) >= 0 || (receiver.turnProgress ?? -1) >= 0) return false;
+    if (giver.carrying !== CARRY.NONE || receiver.carrying !== CARRY.NONE) return false;
+
+    const gSf = giver.surfacePlane === 1 || giver.surfacePlane === -1 ? giver.surfacePlane : 0;
+    const rSf = receiver.surfacePlane === 1 || receiver.surfacePlane === -1 ? receiver.surfacePlane : 0;
+    if (gSf !== rSf) return false;
+
+    const involveQueen = giver.caste === CASTE.QUEEN || receiver.caste === CASTE.QUEEN;
+    if (involveQueen) {
+      if (gSf !== 0 || rSf !== 0) return false;
+      const qAnt = receiver.caste === CASTE.QUEEN ? receiver : giver;
+      if (Math.abs(Math.sin(qAnt.angle || 0)) > 0.45) return false;
+      if (!isMaintain && (qAnt.speed || 0) >= 0.45) return false;
+    }
+
+    const frG = getAntFrameReadOnly(giver);
+    const frR = getAntFrameReadOnly(receiver);
+    const dx = giver.x - receiver.x;
+    const dy = giver.y - receiver.y;
+    const dz = (giver.z ?? 0) - (receiver.z ?? 0);
+    const cDist = Math.hypot(dx, dy, dz);
+    const minDist = involveQueen ? 4.4 : 3.2;
+    const maxDist = involveQueen ? 6.6 : 5.2;
+    if (cDist < minDist || cDist > maxDist) return false;
+
+    const inFrontR = dx * frR.fx + dy * frR.fy + dz * frR.fz;
+    const inFrontG = -(dx * frG.fx + dy * frG.fy + dz * frG.fz);
+    if (inFrontR <= 0 || inFrontG <= 0) return false;
+
+    const minFaceCos = isMaintain ? 0.60 : 0.72;
+    const minOppCos = isMaintain ? 0.55 : 0.65;
+    if (inFrontR / cDist < minFaceCos || inFrontG / cDist < minFaceCos) return false;
+    const oppCos = -(frG.fx * frR.fx + frG.fy * frR.fy + frG.fz * frR.fz);
+    if (oppCos < minOppCos) return false;
+    if (Math.abs(dz) > (isMaintain ? 0.70 : 0.50)) return false;
+
+    const { giverPitch, receiverPitch } = this._getTrophallaxisHeadPitches(giver, receiver);
+    const mG = getAntMouthPos(giver, { frame: frG, headPitch: giverPitch, headYaw: 0 });
+    const mR = getAntMouthPos(receiver, { frame: frR, headPitch: receiverPitch, headYaw: 0 });
+    const mouthDz = Math.abs(mG.z - mR.z);
+    const mouthDy = Math.abs(mG.y - mR.y);
+    const mouthDist3D = Math.hypot(mG.x - mR.x, mG.y - mR.y, mG.z - mR.z);
+    if (mouthDist3D > (isMaintain ? 1.20 : 0.90)) return false;
+    if (mouthDz > (isMaintain ? 0.70 : 0.50)) return false;
+    if (mouthDy > (isMaintain ? 0.80 : 0.65)) return false;
+
+    if (world) {
+      if (!world.hasClearLine(giver.x, giver.y, receiver.x, receiver.y)) return false;
+      if (world.isSolidMM((mG.x + mR.x) * 0.5, (mG.y + mR.y) * 0.5)) return false;
+    }
+    return true;
+  }
+
+  _getQueenFeedingPose(queen, world) {
+    if (!queen || queen.state === ANT_STATE.DEAD) return null;
+    if ((queen.surfacePlane || 0) !== 0 || Math.abs(Math.sin(queen.angle || 0)) > 0.45) return null;
+    const qDir = queen.facingLeft ? -1 : 1;
+    const faceAngle = queen.facingLeft ? 0 : Math.PI;
+    const facingLeft = !queen.facingLeft;
+    const targetZ = clamp(queen.z ?? QUEEN_FORWARD_Z, -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT);
+    const qCh = world.chambers.find((c) => dist(queen.x, queen.y, c.x, c.y) <= c.rx + 2) || null;
+    const onSurface = !qCh && queen.y <= world.getSurfaceYMM(queen.x) + 2.8;
+    const minX = qCh ? qCh.x - qCh.rx * 0.84 : WORLD.WALL_MARGIN_MM + 4;
+    const maxX = qCh ? qCh.x + qCh.rx * 0.84 : WORLD.WIDTH_MM - WORLD.WALL_MARGIN_MM - 4;
+    const offsets = [5.28, 5.18, 5.40, 5.08, 5.55];
+    for (const off of offsets) {
+      const candX = clamp(queen.x + qDir * off, minX, maxX);
+      if (Math.abs((candX - queen.x) * qDir) < 4.95) continue;
+      if (onSurface) {
+        if (world.isOpenShaftMouthAt(candX)) continue;
+        if (world.waterDish && Math.abs(candX - world.waterDish.x) <= world.waterDish.widthMM * 0.5 + 1.6) {
+          continue;
+        }
+      }
+      const floorY = qCh
+        ? world.getChamberFloorYMM(qCh, candX)
+        : onSurface
+        ? world.getSurfaceYMM(candX)
+        : world.findFloorYMM(candX, queen.y - 1.0, 6.0);
+      if (floorY === null) continue;
+      const candY = floorY - WORKER_FOOT_MM;
+      if (world.isSolidMM(candX, candY)) continue;
+      if (Math.abs(candY - queen.y) > 1.2) continue;
+      if (!world.hasSoilFootSupport(candX, candY, faceAngle, facingLeft, WORKER_FOOT_MM, 2.75)) continue;
+      if (!world.hasClearLine(candX, candY, queen.x, queen.y)) continue;
+      const probe = {
+        caste: CASTE.WORKER,
+        x: candX,
+        y: candY,
+        z: targetZ,
+        angle: faceAngle,
+        headAngle: faceAngle,
+        gasterAngle: faceAngle,
+        facingLeft,
+        surfacePlane: 0,
+        turnProgress: -1,
+        cropCarbs: 0.5,
+        cropProtein: 0.5,
+      };
+      const probeFrame = legacyPoseToFrame(probe);
+      const gasterClear = [0, 0.15, 0.30, 0.45, 0.60].some(
+        (gp) =>
+          !isAntGasterSoilBlocked(probe, world, undefined, undefined, null, {
+            frame: probeFrame,
+            gasterPitch: gp,
+          })
+      );
+      if (!gasterClear) continue;
+      return { x: candX, y: candY, z: targetZ, faceAngle, facingLeft, qDir };
+    }
+    return null;
+  }
+
+  _isQueenFeedStationBusy(ant, queen, pose) {
+    if (!queen || !pose) return false;
+    if (queen.state === ANT_STATE.TROPHALLAXIS) return true;
+    const myD = Math.hypot(ant.x - pose.x, ant.y - pose.y, (ant.z ?? 0) - pose.z);
+    if (myD >= 8.0) return false;
+    for (const o of this.ants) {
+      if (o.id === ant.id || o.state === ANT_STATE.DEAD || !o._approachQueenFeed) continue;
+      if (o.state !== ANT_STATE.NURSE && o.state !== ANT_STATE.RETURN_FOOD) continue;
+      const oD = Math.hypot(o.x - pose.x, o.y - pose.y, (o.z ?? 0) - pose.z);
+      if (oD < 2.6 && (oD < myD - 0.25 || (Math.abs(oD - myD) <= 0.25 && o.id < ant.id))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _routeWorkerToFeedQueen(ant, queen, world, rng) {
+    const pose = this._getQueenFeedingPose(queen, world);
+    if (!pose) {
+      ant._approachQueenFeed = false;
+      ant._approachQueenZ = null;
+      return 'unreachable';
+    }
+    if (this._canEngageTrophallaxis(ant, queen, world)) {
+      ant._approachQueenFeed = false;
+      ant._approachQueenZ = null;
+      return 'ready';
+    }
+    ant._approachQueenFeed = true;
+    ant._approachQueenZ = pose.z;
+
+    if (
+      (ant.surfacePlane || 0) === 0 &&
+      Math.abs(ant.x - pose.x) <= 0.85 &&
+      Math.abs(ant.y - pose.y) <= 1.25
+    ) {
+      if (ant.facingLeft !== pose.facingLeft) {
+        if ((ant.turnProgress ?? -1) < 0) {
+          this._startPivotTurn(ant, pose.faceAngle, world, rng, {
+            toFacingLeft: pose.facingLeft,
+            targetZ: pose.z,
+          });
+        }
+        ant.targetX = pose.x;
+        ant.targetY = pose.y;
+        ant.targetZ = pose.z;
+        ant.waypointIds = null;
+        ant.detourPoints = null;
+        return 'turning';
+      }
+      ant.targetX = pose.x;
+      ant.targetY = pose.y;
+      ant.targetZ = pose.z;
+      ant.waypointIds = null;
+      ant.detourPoints = null;
+      return 'aligning';
+    }
+
+    if (
+      dist(ant.targetX, ant.targetY, pose.x, pose.y) > 0.9 ||
+      ((!ant.waypointIds || ant.waypointIds.length === 0) &&
+        (!ant.detourPoints || ant.detourPoints.length === 0) &&
+        dist(ant.x, ant.y, ant.targetX, ant.targetY) < 1.5)
+    ) {
+      this._setDestination(ant, pose.x, pose.y, world);
+    }
+    return 'approaching';
+  }
+
+  _applyTrophallaxisHeadPose(giver, receiver, world, blend) {
+    const b = clamp(blend, 0, 1);
+    const { giverPitch, receiverPitch } = this._getTrophallaxisHeadPitches(giver, receiver);
+    for (const [ant, targetPitch, other] of [
+      [giver, giverPitch, receiver],
+      [receiver, receiverPitch, giver],
+    ]) {
+      const flip = ant.facingLeft ? -1 : 1;
+      const desiredHeadAngle = wrapAngle(ant.angle + flip * targetPitch * b);
+      const candHead = wrapAngle(
+        (ant.headAngle ?? ant.angle) + clamp(angleDiff(ant.headAngle ?? ant.angle, desiredHeadAngle), -0.30, 0.30)
+      );
+      const pts = this.getAntSegmentPoints(ant, ant.angle, candHead, ant.gasterAngle);
+      if (!world || !world.isSolidMM(pts.headX, pts.headY)) {
+        ant.headAngle = candHead;
+      }
+      const fr = getAntFrameReadOnly(ant);
+      const mOwn = getAntMouthPos(ant, { frame: fr, headYaw: 0 });
+      const mOth = getAntMouthPos(other, { headYaw: 0 });
+      const dz = mOth.z - mOwn.z;
+      const s = ant.caste === CASTE.QUEEN ? 4.45 : 2.75;
+      ant._senseHeadYawTarget = clamp(-Math.atan2(dz * fr.rz, Math.max(0.8, s * 0.36)) * b, -0.26, 0.26);
+    }
+  }
+
+  _endTrophallaxisPair(giver, receiver, rng, world, env, avgEnergy) {
+    const resetCommon = (ant) => {
+      if (!ant) return;
+      ant.partnerId = null;
+      ant._trophRole = 0;
+      ant._trophDuration = 0;
+      ant._trophProgress = 0;
+      ant._trophRemCarbs = 0;
+      ant._trophRemProtein = 0;
+      ant._trophRemWater = 0;
+      ant._senseHeadYawTarget = 0;
+    };
+    if (giver && giver.state === ANT_STATE.TROPHALLAXIS) {
+      resetCommon(giver);
+      if (giver.caste === CASTE.QUEEN) {
+        giver.state = ANT_STATE.REST;
+        giver.stateTimer = rng ? rng.range(20, 45) : 30;
+      } else {
+        giver._trophCooldown = rng ? rng.range(3.5, 6.5) : 5.0;
+        giver.state = this._defaultRoleState(giver, rng, world, env, avgEnergy);
+        giver.stateTimer = rng ? rng.range(5, 16) : 10;
+      }
+    }
+    if (receiver && receiver.state === ANT_STATE.TROPHALLAXIS) {
+      resetCommon(receiver);
+      receiver.state = ANT_STATE.REST;
+      if (receiver.caste === CASTE.QUEEN) {
+        receiver.stateTimer = rng ? rng.range(20, 45) : 30;
+      } else {
+        receiver.stateTimer = rng ? rng.range(4, 12) : 8;
+      }
+    }
+  }
+
+  _stepActiveTrophallaxis(giver, world, dtSec, moveDt, rng, env, avgEnergy) {
+    const partner =
+      giver.partnerId != null
+        ? this.ants.find(
+            (o) =>
+              o.id === giver.partnerId &&
+              o.state === ANT_STATE.TROPHALLAXIS &&
+              o.partnerId === giver.id
+          )
+        : null;
+    if (
+      !partner ||
+      (giver.alarmTimer || 0) > 0.25 ||
+      (partner.alarmTimer || 0) > 0.25 ||
+      !this._canEngageTrophallaxis(giver, partner, world, { maintain: true })
+    ) {
+      this._endTrophallaxisPair(giver, partner, rng, world, env, avgEnergy);
+      return;
+    }
+
+    const dur = Math.max(0.5, giver._trophDuration || 3.0);
+    const prevU = clamp(giver._trophProgress || 0, 0, 1);
+    const nextU = clamp(prevU + dtSec / dur, 0, 1);
+
+    const prevFlow = clamp((prevU - 0.15) / 0.75, 0, 1);
+    const nextFlow = clamp((nextU - 0.15) / 0.75, 0, 1);
+    const stepFrac =
+      nextFlow >= 1
+        ? 1
+        : prevFlow < 1
+        ? clamp((nextFlow - prevFlow) / Math.max(1e-6, 1 - prevFlow), 0, 1)
+        : 0;
+
+    if (stepFrac > 0) {
+      const remC = Math.max(0, giver._trophRemCarbs || 0);
+      const remP = Math.max(0, giver._trophRemProtein || 0);
+      const remW = Math.max(0, giver._trophRemWater || 0);
+      const rawC = nextFlow >= 1 ? remC : remC * stepFrac;
+      const rawP = nextFlow >= 1 ? remP : remP * stepFrac;
+      const rawW = nextFlow >= 1 ? remW : remW * stepFrac;
+
+      const dC = Math.max(0, Math.min(rawC, giver.cropCarbs, 1.0 - partner.cropCarbs));
+      const dP = Math.max(0, Math.min(rawP, giver.cropProtein, 1.0 - partner.cropProtein));
+      const dW = Math.max(0, Math.min(rawW, Math.max(0, giver.hydration - 0.05), 1.0 - partner.hydration));
+
+      giver.cropCarbs -= dC;
+      partner.cropCarbs += dC;
+      giver.cropProtein -= dP;
+      partner.cropProtein += dP;
+      if (dW > 0) {
+        giver.hydration -= dW;
+        partner.hydration += dW;
+      }
+
+      giver._trophRemCarbs = Math.max(0, remC - rawC);
+      giver._trophRemProtein = Math.max(0, remP - rawP);
+      giver._trophRemWater = Math.max(0, remW - rawW);
+    }
+
+    giver._trophProgress = nextU;
+    partner._trophProgress = nextU;
+    const remTime = Math.max(0, (1 - nextU) * dur);
+    giver.stateTimer = remTime;
+    partner.stateTimer = remTime;
+
+    const headBlend =
+      nextU < 0.15 ? nextU / 0.15 : nextU > 0.88 ? Math.max(0, (1 - nextU) / 0.12) : 1.0;
+    this._applyTrophallaxisHeadPose(giver, partner, world, headBlend);
+
+    if (giver.caste !== CASTE.QUEEN && (giver.surfacePlane || 0) === 0 && Number.isFinite(giver.targetZ)) {
+      const cz = giver.z ?? 0;
+      if (Math.abs(giver.targetZ - cz) > 0.03) {
+        const candZ = clamp(cz + clamp(giver.targetZ - cz, -1.0 * moveDt, 1.0 * moveDt), -3.2, 3.2);
+        const solids = this._stepSolidObjects;
+        const dishBox = getWaterDishBox(world);
+        if (
+          Math.abs(candZ - cz) > 1e-4 &&
+          !wouldAntOverlapAt(giver, giver.x, giver.y, candZ, solids, this.ants, dishBox) &&
+          isZPathClear(giver, cz, candZ, world, this.ants, solids, dishBox, { includeEnd: true })
+        ) {
+          giver.z = candZ;
+        }
+      }
+    }
+
+    if (nextU >= 1) {
+      this._endTrophallaxisPair(giver, partner, rng, world, env, avgEnergy);
+    }
+  }
+
   _findTrophallaxisPartner(giver, queen, world = null) {
     if (giver.turnProgress >= 0) return null;
-    const gz = giver.z ?? 0;
 
     // Prioritize Queen first (carbs, protein, or water)
     if (
       queen &&
       queen.id !== giver.id &&
       queen.state !== ANT_STATE.TROPHALLAXIS &&
-      queen.turnProgress < 0 &&
-      Math.abs(gz - (queen.z ?? 0)) <= 3.8 &&
       ((queen.energy < 0.82 && giver.cropCarbs > 0.20) ||
         (queen.cropProtein < 0.72 && giver.cropProtein > 0.16) ||
         (queen.hydration < 0.75 && giver.hydration > queen.hydration + 0.12)) &&
-      dist(giver.x, giver.y, queen.x, queen.y) < BIO.QUEEN_TROPHALLAXIS_DIST_MM &&
-      (!world || world.hasClearLine(giver.x, giver.y, queen.x, queen.y))
+      this._canEngageTrophallaxis(giver, queen, world)
     ) {
       return queen;
     }
@@ -7384,16 +7841,12 @@ export class Colony {
     for (const other of this.ants) {
       if (other.id === giver.id || other.state === ANT_STATE.DEAD || other.state === ANT_STATE.TROPHALLAXIS) continue;
       if (other.carrying !== CARRY.NONE || other.turnProgress >= 0) continue;
-      if (Math.abs(gz - (other.z ?? 0)) > 3.8) continue;
       const hungryNeed = other.energy < 0.45 && (giver.cropCarbs > 0.25 || giver.cropProtein > 0.20);
       const liquidShare =
         (giver.cropCarbs > 0.45 && other.cropCarbs < 0.35) ||
         (giver.hydration > other.hydration + 0.22 && other.hydration < 0.65);
       if (!hungryNeed && !liquidShare) continue;
-      if (
-        dist(giver.x, giver.y, other.x, other.y) < BIO.TROPHALLAXIS_DIST_MM &&
-        (!world || world.hasClearLine(giver.x, giver.y, other.x, other.y))
-      ) {
+      if (this._canEngageTrophallaxis(giver, other, world)) {
         return other;
       }
     }
@@ -7401,62 +7854,67 @@ export class Colony {
   }
 
   _performTrophallaxis(giver, receiver, world, rng) {
-    const carbsTransfer = Math.max(0, Math.min(giver.cropCarbs * 0.45, 1.0 - receiver.cropCarbs));
-    const proteinTransfer =
+    if (!this._canEngageTrophallaxis(giver, receiver, world)) return false;
+
+    const totalCarbs = Math.max(0, Math.min(giver.cropCarbs * 0.45, 1.0 - receiver.cropCarbs));
+    const totalProtein =
       receiver.caste === CASTE.QUEEN
         ? Math.max(0, Math.min(giver.cropProtein * 0.75, 1.0 - receiver.cropProtein))
         : Math.max(0, Math.min(giver.cropProtein * 0.35, 1.0 - receiver.cropProtein));
 
-    giver.cropCarbs -= carbsTransfer;
-    receiver.cropCarbs += carbsTransfer;
-    giver.cropProtein -= proteinTransfer;
-    receiver.cropProtein += proteinTransfer;
-
-    // Equalize liquid water toward queen (55%) or nestmate (35%)
+    let totalWater = 0;
     if (giver.hydration > receiver.hydration + 0.10) {
       const share = receiver.caste === CASTE.QUEEN ? 0.55 : 0.35;
-      const h = (giver.hydration - receiver.hydration) * share;
-      giver.hydration -= h;
-      receiver.hydration += h;
+      totalWater = Math.max(
+        0,
+        Math.min((giver.hydration - receiver.hydration) * share, Math.max(0, giver.hydration - 0.05), 1.0 - receiver.hydration)
+      );
     }
 
-    const ang = wrapAngle(Math.atan2(receiver.y - giver.y, receiver.x - giver.x));
-    const opp = wrapAngle(ang + Math.PI);
-    const nudgeHorizToward = (ant, targetAng) => {
-      const diff = angleDiff(ant.angle, targetAng);
-      if (Math.abs(diff) > 1.15) return; // Never pitch across vertical / invert facingLeft!
-      const baseHoriz = ant.facingLeft ? Math.PI : 0;
-      const nextA = wrapAngle(ant.angle + clamp(diff, -0.28, 0.28));
-      if (Math.abs(Math.sin(ant.angle)) < 0.65) {
-        ant.angle = wrapAngle(baseHoriz + clamp(angleDiff(baseHoriz, nextA), -0.28, 0.28));
-      } else {
-        ant.angle = nextA;
-      }
-    };
-    nudgeHorizToward(giver, ang);
-    if (receiver.caste !== CASTE.QUEEN) {
-      nudgeHorizToward(receiver, opp);
-    }
-    this._aimHeadToward(giver, receiver.x, receiver.y, world, 0.45);
-    this._aimHeadToward(receiver, giver.x, giver.y, world, 0.45);
+    if (totalCarbs + totalProtein + totalWater < 0.01) return false;
 
-    const safeZ = this._computeSafeInteractZ(giver, receiver);
-    giver.targetZ = safeZ.zA;
-    if (receiver.caste !== CASTE.QUEEN) {
-      receiver.targetZ = safeZ.zB;
-    }
-    if (receiver.caste === CASTE.QUEEN) {
-      giver.queenContactAgeSec = 0;
-    }
+    const dur = rng.range(2.6, 3.8);
+    const kind = totalWater > (totalCarbs + totalProtein) * 1.4 ? 2 : 1;
 
-    const dur = rng.range(2.5, 4.0);
     giver.state = ANT_STATE.TROPHALLAXIS;
     giver.stateTimer = dur;
     giver.partnerId = receiver.id;
+    giver._trophRole = 1;
+    giver._trophDuration = dur;
+    giver._trophProgress = 0;
+    giver._trophRemCarbs = totalCarbs;
+    giver._trophRemProtein = totalProtein;
+    giver._trophRemWater = totalWater;
+    giver._trophKind = kind;
+    giver._approachQueenFeed = false;
+    giver._approachQueenZ = null;
+    giver.speed = 0;
+    giver.pauseTimer = 0;
+    giver.pauseKind = 0;
+
     receiver.state = ANT_STATE.TROPHALLAXIS;
     receiver.stateTimer = dur;
     receiver.partnerId = giver.id;
+    receiver._trophRole = 2;
+    receiver._trophDuration = dur;
+    receiver._trophProgress = 0;
+    receiver._trophKind = kind;
+    receiver.speed = 0;
+    receiver.pauseTimer = 0;
+    receiver.pauseKind = 0;
+
+    if (receiver.caste === CASTE.QUEEN) {
+      giver.targetZ = clamp(receiver.z ?? QUEEN_FORWARD_Z, -QUEEN_Z_LIMIT, QUEEN_Z_LIMIT);
+      giver.queenContactAgeSec = 0;
+    } else {
+      const midZ = clamp(((giver.z ?? 0) + (receiver.z ?? 0)) * 0.5, -3.2, 3.2);
+      giver.targetZ = midZ;
+      receiver.targetZ = midZ;
+    }
+
+    this._applyTrophallaxisHeadPose(giver, receiver, world, 0.25);
     this.stats.trophallaxisCount++;
+    return true;
   }
 
   _findBestFood(ant, world) {
@@ -8612,24 +9070,33 @@ export class Colony {
     let chosenDHeading = Math.PI;
     if (sf === 0) {
       // Choose turnDir (-1 swings head toward +Z viewer; +1 swings head toward -Z back wall)
-      if (curZ > 0.6) {
-        turnDir = 1;
-      } else if (curZ < -0.6) {
-        turnDir = -1;
+      const zEndLim = isQueen ? 2.95 : 3.65;
+      const desiredR = isQueen ? (curZ > 1.0 ? 2.15 : 1.95) : 2.00;
+      if (Number.isFinite(opts.targetZ) && Math.abs(opts.targetZ - curZ) >= 2.0) {
+        turnDir = opts.targetZ > curZ ? -1 : 1;
+        const zDir = -turnDir;
+        const availZ = zDir > 0 ? Math.max(0, zEndLim - curZ) : Math.max(0, curZ + zEndLim);
+        const wantR = Math.abs(opts.targetZ - curZ) * 0.5;
+        turnRadius = clamp(Math.min(availZ * 0.5, wantR), isQueen ? 1.35 : 1.30, desiredR);
       } else {
-        turnDir = rng
-          ? rng.chance(0.65)
-            ? -1
-            : 1
-          : Math.abs(Math.floor(ant.id * 7 + ant.x * 3 + ant.y * 5)) % 3 === 0
-          ? 1
-          : -1;
+        if (curZ > 0.6) {
+          turnDir = 1;
+        } else if (curZ < -0.6) {
+          turnDir = -1;
+        } else {
+          turnDir = rng
+            ? rng.chance(0.65)
+              ? -1
+              : 1
+            : Math.abs(Math.floor(ant.id * 7 + ant.x * 3 + ant.y * 5)) % 3 === 0
+            ? 1
+            : -1;
+        }
+        const zDir = -turnDir;
+        const availZ = zDir > 0 ? Math.max(0, zEndLim - curZ) : Math.max(0, curZ + zEndLim);
+        turnRadius = clamp(availZ * 0.5, isQueen ? 1.35 : 1.30, desiredR);
       }
       const zDir = -turnDir;
-      const zEndLim = isQueen ? 2.95 : 3.65;
-      const availZ = zDir > 0 ? Math.max(0, zEndLim - curZ) : Math.max(0, curZ + zEndLim);
-      const desiredR = isQueen ? (curZ > 1.0 ? 2.15 : 1.95) : 2.00;
-      turnRadius = clamp(availZ * 0.5, isQueen ? 1.35 : 1.30, desiredR);
       if (world) {
         const rawAhead = probeClearDist(Math.cos(fromA), Math.sin(fromA), turnRadius + headReach, onSurface);
         const clearAhead = Math.max(0, rawAhead - headReach);
@@ -8978,6 +9445,25 @@ export class Colony {
     ant.groomCooldown = Math.max(0, (ant.groomCooldown || 0) - moveDt);
     ant.surfaceHoldTimer = Math.max(0, (ant.surfaceHoldTimer || 0) - moveDt);
     ant.facingFlipCooldown = Math.max(0, (ant.facingFlipCooldown || 0) - moveDt);
+    if (
+      (ant.state !== ANT_STATE.RETURN_FOOD && ant.state !== ANT_STATE.NURSE) ||
+      ant.carrying !== CARRY.NONE
+    ) {
+      ant._approachQueenFeed = false;
+      ant._approachQueenZ = null;
+    }
+
+    const getApproachQueenIgnoreId = () => {
+      if (ant.caste === CASTE.QUEEN || !ant._approachQueenFeed) return null;
+      const q = this.getQueen();
+      if (!q || (q.surfacePlane || 0) !== 0) return null;
+      const qDir = q.facingLeft ? -1 : 1;
+      const frontProj = (ant.x - q.x) * qDir;
+      if (frontProj >= 4.0 && dist(ant.x, ant.y, q.x, q.y) <= 13.0) {
+        return q.id;
+      }
+      return null;
+    };
 
     const isDarkMove = this._getEffectiveLight(env) < BIO.DIURNAL_NIGHT_LIGHT;
     const moverRestingNearbyDark =
@@ -9242,8 +9728,9 @@ export class Colony {
       ant.state === ANT_STATE.RETURN_FOOD ||
       isQueen;
     const isDepositWalk = ant.state === ANT_STATE.RETURN_FOOD && Number.isFinite(ant._depositSpotX);
-    const stopXRadius = isDepositWalk ? 0.35 : 1.5;
-    const stopGoalRadius = isDepositWalk ? 0.35 : 1.2;
+    const isPrecisionWalk = isDepositWalk || Boolean(ant._approachQueenFeed);
+    const stopXRadius = isPrecisionWalk ? 0.35 : 1.5;
+    const stopGoalRadius = isPrecisionWalk ? 0.35 : 1.2;
     const onGlassStop =
       !isQueen && ((ant.surfacePlane || 0) !== 0 || (Math.abs(ant.z || 0) > 4.10 && Math.abs(ant.nz || 0) > 0.85));
     const onGlassDescendingToFloor =
@@ -9772,12 +10259,39 @@ export class Colony {
           ant.targetZ = curZ;
         }
       }
-      if ((ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE || isQueen) && !usingDetour && (!ant.waypointIds || ant.waypointIds.length === 0)) {
+      if ((ant.state === ANT_STATE.REST || ant.state === ANT_STATE.NURSE || isQueen) && !ant._approachQueenFeed && !usingDetour && (!ant.waypointIds || ant.waypointIds.length === 0)) {
         const queenSettled = !isQueen || (Math.abs(Math.sin(ant.angle)) < 0.30 && (ant.surfacePlane || 0) === 0);
         const settleDone = onSurfStop || (floorHere === null ? !isQueen : Math.abs(ant.y - effectiveFloorStandY) < 1.2 && queenSettled);
         if (settleDone) {
           ant.targetX = ant.x;
           ant.targetY = ant.y;
+        }
+      }
+      if (
+        !isQueen &&
+        ant._approachQueenFeed &&
+        Number.isFinite(ant._approachQueenZ) &&
+        (ant.surfacePlane || 0) === 0 &&
+        (ant.turnProgress ?? -1) < 0 &&
+        (ant.pauseTimer || 0) <= 0
+      ) {
+        const activeSolids = solidObjects || this._stepSolidObjects;
+        const cz = ant.z ?? 0;
+        if (Math.abs(ant._approachQueenZ - cz) > 0.06) {
+          const candZ = clamp(
+            cz + clamp(ant._approachQueenZ - cz, -2.4 * moveDt, 2.4 * moveDt),
+            -QUEEN_Z_LIMIT,
+            QUEEN_Z_LIMIT
+          );
+          if (
+            Math.abs(candZ - cz) > 1e-4 &&
+            !wouldAntOverlapAt(ant, ant.x, ant.y, candZ, activeSolids, this.ants, stopDishBox) &&
+            isZPathClear(ant, cz, candZ, world, this.ants, activeSolids, stopDishBox, { includeEnd: true }) &&
+            hasAllSpheresClearOfSoil(ant, world, ant.x, ant.y, candZ)
+          ) {
+            ant.z = candZ;
+            ant.targetZ = ant._approachQueenZ;
+          }
         }
       }
       if (
@@ -10325,6 +10839,7 @@ export class Colony {
         env,
         lightMode: this._lastLightMode,
         profile: senseProfile,
+        ignoreAntId: getApproachQueenIgnoreId(),
       });
       if (avoid?.feelerActive) {
         ant._feelerActive = true;
@@ -10466,6 +10981,9 @@ export class Colony {
         ant.targetZ = clamp(ant._approachFoodZ, -3.2, 3.2);
       } else if (ant.state === ANT_STATE.RETURN_FOOD && Number.isFinite(ant._approachDepositZ)) {
         ant.targetZ = clamp(ant._approachDepositZ, -2.8, 2.8);
+      } else if (ant._approachQueenFeed && Number.isFinite(ant._approachQueenZ)) {
+        ant.targetZ = clamp(ant._approachQueenZ, -zLim, zLim);
+        zDriftRate = 4.2;
       } else if (nearEntrance && !world.isOpenShaftMouthAt(world.entranceX)) {
         ant._approachFoodZ = null;
         ant.targetZ = clamp((ant.targetZ ?? 0) * 0.85, -1.2, 1.2);
@@ -10924,6 +11442,7 @@ export class Colony {
           env,
           lightMode: this._lastLightMode,
           profile: senseProfile,
+          ignoreAntId: getApproachQueenIgnoreId(),
         });
         if (ugAvoid?.feelerActive) {
           ant._feelerActive = true;
@@ -10987,6 +11506,9 @@ export class Colony {
         ant.targetZ = clamp(ant._approachFoodZ, -zLim, zLim);
       } else if (ant.state === ANT_STATE.RETURN_FOOD && Number.isFinite(ant._approachDepositZ)) {
         ant.targetZ = clamp(ant._approachDepositZ, -zLim, zLim);
+      } else if (ant._approachQueenFeed && Number.isFinite(ant._approachQueenZ)) {
+        ant.targetZ = clamp(ant._approachQueenZ, -zLim, zLim);
+        ugZDriftRate = 4.2;
       } else if (isQueen) {
         ant.targetZ = QUEEN_FORWARD_Z;
       } else if (ant.state === ANT_STATE.REST) {
@@ -13782,6 +14304,37 @@ export class Colony {
           typeof a.queenTendCooldown === 'number' && Number.isFinite(a.queenTendCooldown)
             ? Math.max(0, a.queenTendCooldown)
             : 8,
+        _trophRole: a._trophRole === 1 || a._trophRole === 2 ? a._trophRole : 0,
+        _trophDuration:
+          typeof a._trophDuration === 'number' && Number.isFinite(a._trophDuration)
+            ? Math.max(0, a._trophDuration)
+            : 0,
+        _trophProgress:
+          typeof a._trophProgress === 'number' && Number.isFinite(a._trophProgress)
+            ? clamp(a._trophProgress, 0, 1)
+            : 0,
+        _trophRemCarbs:
+          typeof a._trophRemCarbs === 'number' && Number.isFinite(a._trophRemCarbs)
+            ? Math.max(0, a._trophRemCarbs)
+            : 0,
+        _trophRemProtein:
+          typeof a._trophRemProtein === 'number' && Number.isFinite(a._trophRemProtein)
+            ? Math.max(0, a._trophRemProtein)
+            : 0,
+        _trophRemWater:
+          typeof a._trophRemWater === 'number' && Number.isFinite(a._trophRemWater)
+            ? Math.max(0, a._trophRemWater)
+            : 0,
+        _trophKind: a._trophKind === 1 || a._trophKind === 2 ? a._trophKind : 1,
+        _trophCooldown:
+          typeof a._trophCooldown === 'number' && Number.isFinite(a._trophCooldown)
+            ? Math.max(0, a._trophCooldown)
+            : 0,
+        _approachQueenFeed: Boolean(a._approachQueenFeed),
+        _approachQueenZ:
+          typeof a._approachQueenZ === 'number' && Number.isFinite(a._approachQueenZ)
+            ? clamp(a._approachQueenZ, -4.4, 4.4)
+            : null,
         _trailFollowDir:
           a._trailFollowDir === -1 || a._trailFollowDir === 1 ? a._trailFollowDir : 0,
         _relocateFoodId:
@@ -14367,6 +14920,42 @@ export class Colony {
         checkOverlaps: true,
       });
       stampFrameSync(ant);
+    }
+
+    // Cancel any legacy, unpaired, or geometrically invalid TROPHALLAXIS pairs after load
+    for (const ant of this.ants) {
+      if (ant.state !== ANT_STATE.TROPHALLAXIS) continue;
+      if (ant._trophRole === 1) {
+        const partner =
+          ant.partnerId != null
+            ? this.ants.find(
+                (o) =>
+                  o.id === ant.partnerId &&
+                  o.state === ANT_STATE.TROPHALLAXIS &&
+                  o._trophRole === 2 &&
+                  o.partnerId === ant.id
+              )
+            : null;
+        if (!partner || !this._canEngageTrophallaxis(ant, partner, world, { maintain: true })) {
+          this._endTrophallaxisPair(ant, partner, null, world, null, this._computeAvgEnergy());
+        }
+      } else if (ant._trophRole === 2) {
+        const giver =
+          ant.partnerId != null
+            ? this.ants.find(
+                (o) =>
+                  o.id === ant.partnerId &&
+                  o.state === ANT_STATE.TROPHALLAXIS &&
+                  o._trophRole === 1 &&
+                  o.partnerId === ant.id
+              )
+            : null;
+        if (!giver) {
+          this._endTrophallaxisPair(null, ant, null, world, null, this._computeAvgEnergy());
+        }
+      } else {
+        this._endTrophallaxisPair(null, ant, null, world, null, this._computeAvgEnergy());
+      }
     }
   }
 }

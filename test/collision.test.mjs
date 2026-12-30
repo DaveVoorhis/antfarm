@@ -468,6 +468,7 @@ test('Ant-vs-Ant non-penetration: head-on surface, vertical shaft, queen retinue
     const queen = colony.getQueen();
     queen.x = royal.x; queen.y = floorY - 0.95; queen.z = 2.0; queen.angle = 0; queen.facingLeft = false;
     queen.energy = 0.55; queen.cropProtein = 0.30; queen.hydration = 0.8; queen.state = ANT_STATE.REST; queen.stateTimer = 999;
+    queen.targetX = queen.x; queen.targetY = queen.y; queen.targetZ = queen.z;
 
     const retinue = colony.ants.filter((a) => a.caste === CASTE.WORKER).slice(0, 4);
     parkUnused(colony, world, [queen.id, ...retinue.map((r) => r.id)]);

@@ -409,6 +409,26 @@ export class FormicariumScene {
     this.corpseRigs = new Map();
     this.foodMeshes = new Map();
     this.broodMeshes = new Map();
+    this.trophMeshes = new Map();
+    this._trophGeo = new THREE.SphereGeometry(1, 16, 12);
+    this._trophFoodMat = new THREE.MeshPhysicalMaterial({
+      color: '#ffcf58',
+      emissive: '#6e4206',
+      emissiveIntensity: 0.28,
+      roughness: 0.05,
+      clearcoat: 1.0,
+      transparent: true,
+      opacity: 0.92,
+    });
+    this._trophWaterMat = new THREE.MeshPhysicalMaterial({
+      color: '#9ad6f8',
+      emissive: '#103c58',
+      emissiveIntensity: 0.16,
+      roughness: 0.03,
+      clearcoat: 1.0,
+      transparent: true,
+      opacity: 0.78,
+    });
     this._hasSyncedFood = false;
     this._carriedFoodAntIds = new Set();
     this._carriedFoodDimsByAntId = new Map();
@@ -418,6 +438,10 @@ export class FormicariumScene {
     this._tmpRestPos = new THREE.Vector3();
     this._tmpRestQuat = new THREE.Quaternion();
     this._tmpRestEuler = new THREE.Euler();
+    this._tmpMouthG = new THREE.Vector3();
+    this._tmpMouthR = new THREE.Vector3();
+    this._tmpMouthDir = new THREE.Vector3();
+    this._tmpXAxis = new THREE.Vector3(1, 0, 0);
     this._props = getMacroPropAssets();
     this._initFxMaterials();
 
@@ -734,6 +758,10 @@ export class FormicariumScene {
       }
     }
     this.foodMeshes.clear();
+    for (const entry of this.trophMeshes.values()) {
+      this.entityRoot.remove(entry.mesh);
+    }
+    this.trophMeshes.clear();
   }
 
   _syncFood(foodList, timeSec, dt = 0.016) {
@@ -1179,7 +1207,8 @@ export class FormicariumScene {
           : a,
         timeSec,
         Boolean(!isDead && carriedFoodAntIds && carriedFoodAntIds.has(a.id)),
-        carriedDims
+        carriedDims,
+        !isDead
       );
     }
 
@@ -1341,6 +1370,93 @@ export class FormicariumScene {
     }
   }
 
+  _syncTrophallaxisDroplets(ants, timeSec, dt = 0.016) {
+    const activeById = new Map();
+    for (const a of ants) {
+      if (a.st === 'TROPHALLAXIS') {
+        activeById.set(a.id, a);
+      }
+    }
+    const alive = new Set();
+    for (const a of activeById.values()) {
+      if (a.tfr !== 1 || a.pid == null) continue;
+      const r = activeById.get(a.pid);
+      if (!r || r.pid !== a.id) continue;
+      const giverRig = this.antRigs.get(a.id)?.rig;
+      const recvRig = this.antRigs.get(r.id)?.rig;
+      if (!giverRig || !recvRig) continue;
+
+      giverRig.getMouthWorldPos(this._tmpMouthG);
+      recvRig.getMouthWorldPos(this._tmpMouthR);
+      const gap = this._tmpMouthG.distanceTo(this._tmpMouthR);
+      if (gap > 1.45) continue;
+
+      const key = `${a.id}:${r.id}`;
+      alive.add(key);
+      let entry = this.trophMeshes.get(key);
+      const mat = a.tfk === 2 ? this._trophWaterMat : this._trophFoodMat;
+      if (!entry) {
+        const mesh = new THREE.Mesh(this._trophGeo, mat);
+        mesh.castShadow = false;
+        this.entityRoot.add(mesh);
+        entry = { mesh, progress: Number.isFinite(a.tfp) ? clamp(a.tfp, 0, 1) : 0 };
+        this.trophMeshes.set(key, entry);
+      } else {
+        entry.mesh.material = mat;
+        const targetU = Number.isFinite(a.tfp) ? clamp(a.tfp, 0, 1) : entry.progress;
+        entry.progress += (targetU - entry.progress) * Math.min(1, dt * 18);
+      }
+
+      const u = clamp(entry.progress, 0, 1);
+      const sm = (t) => {
+        const c = clamp(t, 0, 1);
+        return c * c * (3 - 2 * c);
+      };
+
+      let lerpT;
+      let rad;
+      let halfLen;
+      if (u < 0.18) {
+        const p = sm(u / 0.18);
+        lerpT = p * 0.24;
+        rad = 0.02 + (0.27 - 0.02) * p;
+        halfLen = rad * (1.0 + p * 0.18);
+      } else if (u <= 0.85) {
+        const p = (u - 0.18) / (0.85 - 0.18);
+        lerpT = 0.24 + (0.70 - 0.24) * p;
+        const pulse = 1 + Math.sin(timeSec * 12) * 0.055;
+        rad = (0.27 + (0.19 - 0.27) * p) * pulse;
+        halfLen = Math.max(rad, Math.min(0.62, gap * 0.52 + rad * 0.42));
+      } else {
+        const p = sm((u - 0.85) / 0.15);
+        lerpT = 0.70 + (0.96 - 0.70) * p;
+        rad = 0.19 * (1 - p);
+        halfLen = rad;
+      }
+
+      if (rad <= 0.005) {
+        entry.mesh.visible = false;
+        continue;
+      }
+      entry.mesh.visible = true;
+      entry.mesh.position.lerpVectors(this._tmpMouthG, this._tmpMouthR, lerpT);
+      if (gap > 1e-4) {
+        this._tmpMouthDir.subVectors(this._tmpMouthR, this._tmpMouthG).divideScalar(gap);
+        entry.mesh.quaternion.setFromUnitVectors(this._tmpXAxis, this._tmpMouthDir);
+      } else {
+        entry.mesh.quaternion.identity();
+      }
+      entry.mesh.scale.set(halfLen, rad, rad);
+    }
+
+    for (const [key, entry] of this.trophMeshes) {
+      if (!alive.has(key)) {
+        this.entityRoot.remove(entry.mesh);
+        this.trophMeshes.delete(key);
+      }
+    }
+  }
+
   renderFrame({ ants, brood, food, corpses, waterDish, env, lightMode, timeSec, dt }) {
     this.syncTerrainTextures();
     this.updateLighting(env, lightMode, timeSec);
@@ -1360,6 +1476,7 @@ export class FormicariumScene {
     this._syncBrood(brood, timeSec);
     this._syncAntPool(this.corpseRigs, corpses, timeSec, true, null, null);
     this._syncAntPool(this.antRigs, ants, timeSec, false, this._carriedFoodAntIds, this._carriedFoodDimsByAntId);
+    this._syncTrophallaxisDroplets(ants, timeSec, dt);
     this._syncFood(food, timeSec, dt);
     this._stepEffects(dt);
     this._updateCamera(dt);
@@ -1378,6 +1495,9 @@ export class FormicariumScene {
     this.optics.dispose();
     this._glassMaps.roughnessMap.dispose();
     this._glassMaps.normalMap.dispose();
+    this._trophGeo.dispose();
+    this._trophFoodMat.dispose();
+    this._trophWaterMat.dispose();
     this.envMap.dispose();
     this.renderer.dispose();
   }
