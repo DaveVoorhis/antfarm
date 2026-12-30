@@ -33,10 +33,9 @@ export class MacroCameraPipeline {
     const h = Math.max(2, Math.floor(size.y || 630));
 
     this._useHalfFloat = hasHalfFloat;
-    const reqSamples = Number.isFinite(options.samples)
+    this._samples = Number.isFinite(options.samples)
       ? Math.max(0, Math.min(4, Math.round(options.samples)))
       : 4;
-    this._samples = reqSamples;
     this._createTarget(w, h);
     this._initMaterial(this.target.depthTexture);
     this.enabled = true;
@@ -115,7 +114,6 @@ export class MacroCameraPipeline {
 
         void main() {
           vec2 texel = 1.0 / max( uResolution, vec2( 1.0 ) );
-          float centerDepth = linearizeDepth( texture2D( tDepth, vUv ).x );
 
           // Dead zone keeps cavity ants razor-sharp while softening sky backdrop & extreme edges
           float zoomT = smoothstep( 1.5, 5.5, uZoom );
@@ -124,6 +122,7 @@ export class MacroCameraPipeline {
 
           vec3 col;
           if ( maxBlurPx > 0.05 ) {
+            float centerDepth = linearizeDepth( texture2D( tDepth, vUv ).x );
             float centerCoC = computeCoC( centerDepth, deadZone );
             // Slight near/far bokeh spread while protecting crisp foreground edges from bleeding
             float radiusPx = centerCoC * maxBlurPx;
@@ -183,8 +182,10 @@ export class MacroCameraPipeline {
           #include <colorspace_fragment>
 
           // Light-adaptive CMOS sensor micro-grain applied in output space
-          float grain = ( hash12( vUv * uResolution + fract( uTime * 7.31 ) * 213.7 ) - 0.5 ) * uGrainAmount;
-          gl_FragColor.rgb = clamp( gl_FragColor.rgb + grain, 0.0, 1.0 );
+          if ( uGrainAmount > 0.0 ) {
+            float grain = ( hash12( vUv * uResolution + fract( uTime * 7.31 ) * 213.7 ) - 0.5 ) * uGrainAmount;
+            gl_FragColor.rgb = clamp( gl_FragColor.rgb + grain, 0.0, 1.0 );
+          }
         }
       `,
     });

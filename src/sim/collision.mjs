@@ -1,5 +1,5 @@
 import { WORLD, CASTE, BROOD_STAGE, FOOD_TYPE, ANT_STATE, CARRY } from '../config.mjs';
-import { getFoodDimensionsMM, FOOD_REST_OFFSET_MM } from '../../public/js/food-visuals.js';
+import { getFoodVisualVariant, getFoodMassScale, FOOD_REST_OFFSET_MM } from '../../public/js/food-visuals.js';
 import { getWorldSDF, GLASS_STAND_Z } from './world-sdf.mjs';
 import {
   hasValidSyncedFrame,
@@ -21,10 +21,206 @@ const QUEEN_Z_LIMIT = 3.0;
 const WORKER_Z_LIMIT = 4.35;
 const SOLID_EPS = 1e-4;
 const FOOD_CONTACT_EPS = 0.012;
+const X_BUCKET_MM = 4;
+const X_BUCKET_COUNT = Math.ceil(WORLD.WIDTH_MM / X_BUCKET_MM);
 const FOOD_COMPASS_16 = Array.from({ length: 16 }, (_, k) => {
   const a = (k / 16) * Math.PI * 2;
   return [Math.cos(a), Math.sin(a)];
 });
+
+export function createFoodXBuckets() {
+  const buckets = new Array(X_BUCKET_COUNT);
+  for (let i = 0; i < X_BUCKET_COUNT; i++) buckets[i] = [];
+  return {
+    buckets,
+    items: [],
+    stampArr: new Uint32Array(64),
+    stamp: 0,
+  };
+}
+
+export function insertFoodXBucket(index, item) {
+  const slot = index.items.length;
+  index.items.push(item);
+  if (slot >= index.stampArr.length) {
+    const next = new Uint32Array(Math.max(slot + 1, index.stampArr.length * 2));
+    next.set(index.stampArr);
+    index.stampArr = next;
+  }
+  const rx = item.rx || 0;
+  let b0 = Math.floor((item.x - rx) / X_BUCKET_MM);
+  let b1 = Math.floor((item.x + rx) / X_BUCKET_MM);
+  if (b0 < 0) b0 = 0;
+  else if (b0 >= X_BUCKET_COUNT) b0 = X_BUCKET_COUNT - 1;
+  if (b1 < 0) b1 = 0;
+  else if (b1 >= X_BUCKET_COUNT) b1 = X_BUCKET_COUNT - 1;
+  const buckets = index.buckets;
+  for (let b = b0; b <= b1; b++) {
+    buckets[b].push(slot);
+  }
+}
+
+export function queryFoodXBuckets(index, minX, maxX, out = []) {
+  out.length = 0;
+  let b0 = Math.floor(minX / X_BUCKET_MM);
+  let b1 = Math.floor(maxX / X_BUCKET_MM);
+  if (b0 < 0) b0 = 0;
+  else if (b0 >= X_BUCKET_COUNT) b0 = X_BUCKET_COUNT - 1;
+  if (b1 < 0) b1 = 0;
+  else if (b1 >= X_BUCKET_COUNT) b1 = X_BUCKET_COUNT - 1;
+  let stamp = index.stamp + 1;
+  if (stamp >= 0xffffffff) {
+    index.stampArr.fill(0);
+    stamp = 1;
+  }
+  index.stamp = stamp;
+  const stampArr = index.stampArr;
+  const buckets = index.buckets;
+  const items = index.items;
+  for (let b = b0; b <= b1; b++) {
+    const list = buckets[b];
+    for (let i = 0; i < list.length; i++) {
+      const slot = list[i];
+      if (stampArr[slot] !== stamp) {
+        stampArr[slot] = stamp;
+        out.push(items[slot]);
+      }
+    }
+  }
+  return out;
+}
+
+export function buildSolidObjectIndex(solidObjects) {
+  if (!solidObjects) return null;
+  const idx = createFoodXBuckets();
+  for (let i = 0; i < solidObjects.length; i++) {
+    insertFoodXBucket(idx, solidObjects[i]);
+  }
+  if (Object.prototype.hasOwnProperty.call(solidObjects, '_xIndex')) {
+    solidObjects._xIndex = idx;
+    solidObjects._xIndexDirty = false;
+  } else {
+    Object.defineProperty(solidObjects, '_xIndex', {
+      value: idx,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    Object.defineProperty(solidObjects, '_xIndexDirty', {
+      value: false,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  }
+  return idx;
+}
+
+export function invalidateSolidObjectIndex(solidObjects) {
+  if (solidObjects && solidObjects._xIndex) {
+    solidObjects._xIndexDirty = true;
+  }
+}
+
+export function getSolidObjectsInXRange(solidObjects, minX, maxX, out = []) {
+  if (!solidObjects || solidObjects.length === 0) {
+    out.length = 0;
+    return out;
+  }
+  if (solidObjects.length <= 16) return solidObjects;
+  if (!solidObjects._xIndex || solidObjects._xIndexDirty) {
+    buildSolidObjectIndex(solidObjects);
+  }
+  return queryFoodXBuckets(solidObjects._xIndex, minX, maxX, out);
+}
+
+function foodTypeCode(type) {
+  if (type === FOOD_TYPE.SEEDS) return 1;
+  if (type === FOOD_TYPE.PROTEIN) return 2;
+  if (type === FOOD_TYPE.HONEY) return 3;
+  if (type === FOOD_TYPE.BREAD) return 4;
+  if (type === FOOD_TYPE.CHAFF) return 5;
+  return 6;
+}
+
+export function captureFoodEquil(colony, world) {
+  const food = colony?.food || [];
+  let count = 0;
+  for (let i = 0; i < food.length; i++) {
+    const f = food[i];
+    if (!f || (f.carriedBy !== null && f.carriedBy !== undefined)) continue;
+    if (f.type === FOOD_TYPE.WATER || (f.mass ?? 0) <= 0.01) continue;
+    if (f._falling || (f._noRiseTicks || 0) > 0 || Number.isFinite(f._noRiseCy)) return null;
+    count++;
+  }
+  const ids = new Int32Array(count);
+  const xs = new Float64Array(count);
+  const ys = new Float64Array(count);
+  const zs = new Float64Array(count);
+  const masses = new Float64Array(count);
+  const maxMasses = new Float64Array(count);
+  const flags = new Uint8Array(count);
+  let k = 0;
+  for (let i = 0; i < food.length; i++) {
+    const f = food[i];
+    if (!f || (f.carriedBy !== null && f.carriedBy !== undefined)) continue;
+    if (f.type === FOOD_TYPE.WATER || (f.mass ?? 0) <= 0.01) continue;
+    ids[k] = f.id | 0;
+    xs[k] = f.x;
+    ys[k] = f.y;
+    zs[k] = Number.isFinite(f.z) ? f.z : -999999;
+    masses[k] = f.mass;
+    maxMasses[k] = f.maxMass ?? 1;
+    flags[k] = (f.stored ? 1 : 0) | (foodTypeCode(f.type) << 1);
+    k++;
+  }
+  return {
+    terrainSeq: world ? (world._terrainChangeSeq || 0) : -1,
+    dishX: world?.waterDish ? world.waterDish.x : -1,
+    dishW: world?.waterDish ? world.waterDish.widthMM : -1,
+    count,
+    ids,
+    xs,
+    ys,
+    zs,
+    masses,
+    maxMasses,
+    flags,
+  };
+}
+
+export function matchesFoodEquil(colony, world, eq) {
+  if (!eq) return false;
+  if (eq.terrainSeq !== (world ? (world._terrainChangeSeq || 0) : -1)) return false;
+  if (eq.dishX !== (world?.waterDish ? world.waterDish.x : -1)) return false;
+  if (eq.dishW !== (world?.waterDish ? world.waterDish.widthMM : -1)) return false;
+  const food = colony?.food || [];
+  const count = eq.count;
+  const ids = eq.ids;
+  const xs = eq.xs;
+  const ys = eq.ys;
+  const zs = eq.zs;
+  const masses = eq.masses;
+  const maxMasses = eq.maxMasses;
+  const flags = eq.flags;
+  let k = 0;
+  for (let i = 0; i < food.length; i++) {
+    const f = food[i];
+    if (!f || (f.carriedBy !== null && f.carriedBy !== undefined)) continue;
+    if (f.type === FOOD_TYPE.WATER || (f.mass ?? 0) <= 0.01) continue;
+    if (k >= count) return false;
+    if (f._falling || (f._noRiseTicks || 0) > 0 || Number.isFinite(f._noRiseCy)) return false;
+    if (ids[k] !== (f.id | 0)) return false;
+    if (xs[k] !== f.x || ys[k] !== f.y) return false;
+    const fz = Number.isFinite(f.z) ? f.z : -999999;
+    if (zs[k] !== fz) return false;
+    if (masses[k] !== f.mass || maxMasses[k] !== (f.maxMass ?? 1)) return false;
+    const fl = (f.stored ? 1 : 0) | (foodTypeCode(f.type) << 1);
+    if (flags[k] !== fl) return false;
+    k++;
+  }
+  return k === count;
+}
 
 export function getFoodZLimits(f) {
   if (f?.type === FOOD_TYPE.HONEY) return { minZ: -1.4, maxZ: 1.4 };
@@ -70,8 +266,8 @@ function turnEase(tp) {
 
 export function getFoodZ(f) {
   if (f && Number.isFinite(f.z)) return f.z;
-  const dims = getFoodDimensionsMM(f?.type || FOOD_TYPE.SEEDS, f?.id ?? 0, f?.mass ?? 1, f?.maxMass ?? 1);
-  return f?.stored ? dims.variant.storedZOff : dims.variant.zOff;
+  const variant = getFoodVisualVariant(f?.type || FOOD_TYPE.SEEDS, f?.id ?? 0);
+  return f?.stored ? variant.storedZOff : variant.zOff;
 }
 
 export function getBroodZ(b) {
@@ -397,9 +593,235 @@ export function isAntGasterSoilBlocked(
   opts = null
 ) {
   if (!world) return false;
-  const probes = getAntGasterSoilProbes(ant, testAngle, testGasterAngle, overridePos, opts);
-  for (let i = 0; i < probes.length; i++) {
-    if (world.isSolidMM(probes[i].x, probes[i].y)) return true;
+  const isQueen = ant?.caste === CASTE.QUEEN;
+  const s = isQueen ? 4.45 : 2.75;
+  const cropFull = clamp((ant?.cropCarbs || 0) + (ant?.cropProtein || 0), 0, 1);
+  const physo = 1.0 + cropFull * 0.26;
+  const bx = overridePos ? overridePos.x : ant.x;
+  const by = overridePos ? overridePos.y : ant.y;
+  const ang = wrapAngle(testAngle ?? ant.angle ?? 0);
+  const ga = wrapAngle(testGasterAngle ?? ant.gasterAngle ?? ang);
+  const sf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
+  const flip = ant.facingLeft ? -1 : 1;
+  const isTurning = (ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1;
+
+  let fr;
+  let gPitch;
+  let gYaw;
+  if (opts?.frame) {
+    fr = opts.frame;
+    gPitch = clamp(opts.gasterPitch ?? ant.gasterPitch ?? 0, -0.78, 0.78);
+    gYaw = clamp(opts.gasterYaw ?? ant.gasterYaw ?? 0, -0.70, 0.70);
+  } else if (
+    opts?.useLiveFrame ||
+    (testAngle === undefined && testGasterAngle === undefined && hasValidSyncedFrame(ant))
+  ) {
+    fr = hasValidSyncedFrame(ant)
+      ? orthonormalizeFrame(ant.nx, ant.ny, ant.nz, ant.fx, ant.fy, ant.fz)
+      : legacyPoseToFrame(ant);
+    if (isTurning) {
+      const defYaw = computeDefaultTurnGasterYaw(ant, isQueen, s);
+      gPitch = clamp(opts?.gasterPitch ?? ant.gasterPitch ?? 0, -0.78, 0.78);
+      gYaw = clamp(opts?.gasterYaw ?? ant.gasterYaw ?? defYaw, -0.70, 0.70);
+    } else {
+      const defPitch = sf !== 0 ? 0 : clamp(angleDiff(ang, ga) * flip, -0.78, 0.78);
+      const defYaw = sf !== 0 ? clamp(-sf * angleDiff(ang, ga), -0.70, 0.70) : 0;
+      gPitch = clamp(opts?.gasterPitch ?? ant.gasterPitch ?? defPitch, -0.78, 0.78);
+      gYaw = clamp(opts?.gasterYaw ?? ant.gasterYaw ?? defYaw, -0.70, 0.70);
+    }
+  } else if (isTurning) {
+    fr = legacyPoseToFrame(ant);
+    const defYaw = computeDefaultTurnGasterYaw(ant, isQueen, s);
+    gPitch = clamp(opts?.gasterPitch ?? ant.gasterPitch ?? 0, -0.78, 0.78);
+    gYaw = clamp(opts?.gasterYaw ?? ant.gasterYaw ?? defYaw, -0.70, 0.70);
+  } else if (sf !== 0) {
+    fr = orthonormalizeFrame(0, 0, sf, Math.cos(ang), Math.sin(ang), 0);
+    gPitch = 0;
+    gYaw = clamp(-sf * angleDiff(ang, ga), -0.70, 0.70);
+  } else if (
+    hasValidSyncedFrame(ant) &&
+    Math.abs(ant.nz || 0) > 0.08 &&
+    Math.abs(angleDiff(ang, ant.angle || 0)) < 1e-4
+  ) {
+    fr = orthonormalizeFrame(ant.nx, ant.ny, ant.nz, ant.fx, ant.fy, ant.fz);
+    gPitch = clamp(angleDiff(ang, ga) * flip, -0.78, 0.78);
+    gYaw = Number.isFinite(ant.gasterYaw) ? clamp(ant.gasterYaw, -0.70, 0.70) : 0;
+  } else {
+    fr = orthonormalizeFrame(Math.sin(ang) * flip, -Math.cos(ang) * flip, 0, Math.cos(ang), Math.sin(ang), 0);
+    gPitch = clamp(angleDiff(ang, ga) * flip, -0.78, 0.78);
+    gYaw = 0;
+  }
+
+  const thoraxY = isQueen ? 0.1265 : 0;
+  const hX = isQueen ? -0.39 : -0.34;
+  const hY = isQueen ? 0.08 : 0.02;
+  const hRotZ = isQueen ? -0.15 : -0.11;
+  const gRx = (isQueen ? 0.54 : 0.39) * physo;
+  const gRy = (isQueen ? 0.36 : 0.25) * physo;
+  const gRz = (isQueen ? 0.39 : 0.27) * physo;
+
+  const ch = Math.cos(hRotZ);
+  const sh = Math.sin(hRotZ);
+  const cyp = Math.cos(gYaw * 0.55);
+  const syp = Math.sin(gYaw * 0.55);
+  const czp = Math.cos(-gPitch * 0.55);
+  const szp = Math.sin(-gPitch * 0.55);
+  const p00 = cyp * czp, p01 = -cyp * szp, p02 = syp;
+  const p10 = szp, p11 = czp;
+  const p20 = -syp * czp, p21 = syp * szp, p22 = cyp;
+
+  const cyw = Math.cos(gYaw * 0.45);
+  const syw = Math.sin(gYaw * 0.45);
+  const czw = Math.cos(-gPitch * 0.45);
+  const szw = Math.sin(-gPitch * 0.45);
+  const w00 = cyw * czw, w01 = -cyw * szw, w02 = syw;
+  const w10 = szw, w11 = czw;
+  const w20 = -syw * czw, w21 = syw * szw, w22 = cyw;
+
+  const wp00 = w00 * p00 + w01 * p10 + w02 * p20;
+  const wp01 = w00 * p01 + w01 * p11 + w02 * p21;
+  const wp02 = w00 * p02 + w02 * p22;
+  const wp10 = w10 * p00 + w11 * p10;
+  const wp11 = w10 * p01 + w11 * p11;
+  const wp12 = w10 * p02;
+  const wp20 = w20 * p00 + w21 * p10 + w22 * p20;
+  const wp21 = w20 * p01 + w21 * p11 + w22 * p21;
+  const wp22 = w20 * p02 + w22 * p22;
+
+  const m00 = wp00 * ch + wp01 * sh;
+  const m01 = -wp00 * sh + wp01 * ch;
+  const m02 = wp02;
+  const m10 = wp10 * ch + wp11 * sh;
+  const m11 = -wp10 * sh + wp11 * ch;
+  const m12 = wp12;
+  const m20 = wp20 * ch + wp21 * sh;
+  const m21 = -wp20 * sh + wp21 * ch;
+  const m22 = wp22;
+
+  const rpHx = p00 * hX + p01 * hY - 0.12;
+  const rpHy = p10 * hX + p11 * hY;
+  const rpHz = p20 * hX + p21 * hY;
+  const oX = w00 * rpHx + w01 * rpHy + w02 * rpHz - 0.14;
+  const oY = w10 * rpHx + w11 * rpHy + 0.06 + thoraxY;
+  const oZ = w20 * rpHx + w21 * rpHy + w22 * rpHz;
+
+  const fx = fr.fx, fy = fr.fy;
+  const nx = fr.nx, ny = fr.ny;
+  const rx = fr.rx, ry = fr.ry;
+
+  const hit = (vx, vy, vz) => {
+    const lx = m00 * vx + m01 * vy + m02 * vz + oX;
+    const ly = m10 * vx + m11 * vy + m12 * vz + oY;
+    const lz = m20 * vx + m21 * vy + m22 * vz + oZ;
+    return world.isSolidMM(bx + s * (lx * fx + ly * nx + lz * rx), by + s * (lx * fy + ly * ny + lz * ry));
+  };
+
+  // Fresh-SDF conservative quick-reject around gaster center (0, 0.04 * gRy, 0)
+  const sdf = world._sdf;
+  const pad = 0.05 / s;
+  if (sdf && !world._sdfFullRebuild && sdf._builtSeq === world._sdfChangeSeq) {
+    const cVy = 0.04 * gRy;
+    const clx = m01 * cVy + oX;
+    const cly = m11 * cVy + oY;
+    const clz = m21 * cVy + oZ;
+    const cx = bx + s * (clx * fx + cly * nx + clz * rx);
+    const cy = by + s * (clx * fy + cly * ny + clz * ry);
+    const dxMax = 1.04 * gRx + pad;
+    const dyMax = 1.18 * gRy + pad;
+    const dzMax = 1.02 * gRz + pad;
+    const gMaxBoundR = s * Math.sqrt(dxMax * dxMax + dyMax * dyMax + dzMax * dzMax);
+    const thresh = gMaxBoundR + 0.65;
+    if (thresh < 7.9 && sdf._sampleSoilRaw(cx, cy) > thresh) {
+      return false;
+    }
+  }
+
+  const nXY = Math.hypot(nx, ny);
+  const rXY = Math.hypot(rx, ry);
+  const hasZProj = rXY > 0.05 || Math.abs(gYaw) > 1e-4;
+  const diagC = 0.70710678;
+  const tipX = -1.04 * gRx;
+  const tipY = -0.12 * gRy;
+  const tipRy = 0.04 * gRy;
+  const tipRz = 0.04 * gRz;
+
+  if (hit(tipX - pad, tipY, 0)) return true;
+  if (hit(0, 0.04 * gRy, 0)) return true;
+  if (pad > 0 && hit(tipX, tipY, 0)) return true;
+  if (hit(tipX, tipY + tipRy, 0)) return true;
+  if (hit(tipX, tipY - tipRy, 0)) return true;
+  if (hasZProj) {
+    if (hit(tipX, tipY, tipRz)) return true;
+    if (hit(tipX, tipY, -tipRz)) return true;
+    if (hit(tipX, tipY + tipRy * diagC, tipRz * diagC)) return true;
+    if (hit(tipX, tipY + tipRy * diagC, -tipRz * diagC)) return true;
+    if (hit(tipX, tipY - tipRy * diagC, tipRz * diagC)) return true;
+    if (hit(tipX, tipY - tipRy * diagC, -tipRz * diagC)) return true;
+  }
+  if (pad > 0) {
+    if (nXY > 0.05) {
+      if (hit(tipX, tipY + tipRy + pad, 0)) return true;
+      if (hit(tipX, tipY - tipRy - pad, 0)) return true;
+    }
+    if (rXY > 0.05) {
+      if (hit(tipX, tipY, tipRz + pad)) return true;
+      if (hit(tipX, tipY, -(tipRz + pad))) return true;
+    }
+  }
+
+  for (let i = 0; i < GASTER_PROBE_RINGS.length; i++) {
+    const rg = GASTER_PROBE_RINGS[i];
+    const px = rg.x * gRx;
+    const pyMid = rg.y * gRy;
+    const pyTop0 = (rg.y + rg.ry) * gRy;
+    const pyBot0 = (rg.y - rg.ry * (1 - rg.fb)) * gRy;
+    const pzMax0 = rg.rz * gRz;
+    const pyD0 = rg.y * gRy + rg.ry * diagC * gRy;
+    const pyDB0 = rg.y * gRy - rg.ry * diagC * (1 - rg.fb * diagC) * gRy;
+    const pzD0 = rg.rz * diagC * gRz;
+
+    if (hasZProj) {
+      if (hit(px, pyMid, pzMax0)) return true;
+      if (hit(px, pyD0, pzD0)) return true;
+      if (hit(px, pyTop0, 0)) return true;
+      if (hit(px, pyD0, -pzD0)) return true;
+      if (hit(px, pyMid, -pzMax0)) return true;
+      if (hit(px, pyDB0, -pzD0)) return true;
+      if (hit(px, pyBot0, 0)) return true;
+      if (hit(px, pyDB0, pzD0)) return true;
+    } else {
+      if (hit(px, pyTop0, 0)) return true;
+      if (hit(px, pyD0, 0)) return true;
+      if (hit(px, pyMid, 0)) return true;
+      if (hit(px, pyDB0, 0)) return true;
+      if (hit(px, pyBot0, 0)) return true;
+    }
+
+    if (pad > 0) {
+      if (nXY > 0.05) {
+        if (hit(px, pyTop0 + pad, 0)) return true;
+        if (hit(px, pyBot0 - pad, 0)) return true;
+      }
+      if (rXY > 0.05) {
+        if (hit(px, pyMid, pzMax0 + pad)) return true;
+        if (hit(px, pyMid, -(pzMax0 + pad))) return true;
+      }
+      if (rg.diag && nXY > 0.15 && rXY > 0.15) {
+        const pyD = pyD0 + pad * diagC;
+        const pyDB = pyDB0 - pad * diagC;
+        const pzD = pzD0 + pad * diagC;
+        if (hit(px, pyD, pzD)) return true;
+        if (hit(px, pyD, -pzD)) return true;
+        if (hit(px, pyDB, pzD)) return true;
+        if (hit(px, pyDB, -pzD)) return true;
+      } else if (rg.diag && rXY > 0.05 && nXY <= 0.15) {
+        const pzD = pzD0 + pad * diagC;
+        if (hit(px, pyD0, pzD)) return true;
+        if (hit(px, pyD0, -pzD)) return true;
+        if (hit(px, pyDB0, pzD)) return true;
+        if (hit(px, pyDB0, -pzD)) return true;
+      }
+    }
   }
   return false;
 }
@@ -769,20 +1191,23 @@ export function getAntBodySpheres(ant, overridePos = null) {
   const isTurning = (ant.turnProgress ?? -1) >= 0 && ant.turnProgress <= 1;
   const sf = ant.surfacePlane === 1 || ant.surfacePlane === -1 ? ant.surfacePlane : 0;
 
-  const g = getAntGasterGeometry(ant);
+  const cropFull = clamp((ant?.cropCarbs || 0) + (ant?.cropProtein || 0), 0, 1);
+  const physo = 1.0 + cropFull * 0.26;
   const headR = isQueen ? 1.02 : 0.58;
   const thoraxR = isQueen ? 0.90 : 0.44;
-  const gasterR = g.mainR;
+  const gasterR = isQueen ? clamp(1.62 * physo, 1.62, 2.04) : clamp(0.75 * physo, 0.75, 0.95);
+  const gTipR = isQueen ? clamp(1.12 * physo, 1.12, 1.41) : clamp(0.54 * physo, 0.54, 0.68);
   const headDorsalMM = isQueen ? 1.00 : 0.22;
   const thoraxDorsalMM = isQueen ? 1.05 : 0.28;
-  const gDorsalMM = g.dorsalMM;
-  const gTipDorsalMM = g.tipDorsalMM;
+  const gDorsalMM = isQueen ? 1.15 : 0.22;
+  const gTipDorsalMM = isQueen ? 0.98 : 0.22;
 
   const neckDist = 0.34 * s;
   const headOff = (isQueen ? 0.18 : 0.15) * s;
   const thoraxOff = 0.08 * s;
-  const waistDist = g.waistDist;
-  const gasterOff = g.mainOff;
+  const waistDist = 0.14 * s;
+  const gasterOff = isQueen ? (0.51 - 0.06 * physo) * s : (0.46 - 0.04 * physo) * s;
+  const gTipOff = isQueen ? (0.51 + 0.335 * physo) * s : (0.46 + 0.24 * physo) * s;
 
   if (hasValidSyncedFrame(ant)) {
     let nx = ant.nx;
@@ -794,7 +1219,7 @@ export function getAntBodySpheres(ant, overridePos = null) {
     let rx;
     let ry;
     let rz;
-    const nLen = Math.hypot(nx, ny, nz);
+    const nLen = Math.sqrt(nx * nx + ny * ny + nz * nz);
     if (nLen < 1e-6) {
       const fr = orthonormalizeFrame(nx, ny, nz, fx, fy, fz);
       nx = fr.nx; ny = fr.ny; nz = fr.nz;
@@ -805,7 +1230,7 @@ export function getAntBodySpheres(ant, overridePos = null) {
       nx *= invN; ny *= invN; nz *= invN;
       const fn = fx * nx + fy * ny + fz * nz;
       fx -= nx * fn; fy -= ny * fn; fz -= nz * fn;
-      const fLen = Math.hypot(fx, fy, fz);
+      const fLen = Math.sqrt(fx * fx + fy * fy + fz * fz);
       if (fLen < 1e-6) {
         const fr = orthonormalizeFrame(ant.nx, ant.ny, ant.nz, ant.fx, ant.fy, ant.fz);
         nx = fr.nx; ny = fr.ny; nz = fr.nz;
@@ -851,9 +1276,9 @@ export function getAntBodySpheres(ant, overridePos = null) {
     const gly = gDorsalMM + gasterOff * sinGB;
     const glz = -gx0 * sinGY;
 
-    const tx0 = -g.tipOff * cosGB;
+    const tx0 = -gTipOff * cosGB;
     const tlx = -waistDist + tx0 * cosGY;
-    const tly = gTipDorsalMM + g.tipOff * sinGB;
+    const tly = gTipDorsalMM + gTipOff * sinGB;
     const tlz = -tx0 * sinGY;
 
     return [
@@ -883,7 +1308,7 @@ export function getAntBodySpheres(ant, overridePos = null) {
         x: baseX + tlx * fx + tly * nx + tlz * rx,
         y: baseY + tlx * fy + tly * ny + tlz * ry,
         z: oz + tlx * fz + tly * nz + tlz * rz,
-        r: g.tipR,
+        r: gTipR,
       },
     ];
   }
@@ -952,16 +1377,16 @@ export function getAntBodySpheres(ant, overridePos = null) {
       wsLZ + Math.sin(yawGaster) * gasterOff
     );
     const gtP = toSim(
-      wsLX - Math.cos(yawGaster) * g.tipOff,
+      wsLX - Math.cos(yawGaster) * gTipOff,
       gTipDorsalMM,
-      wsLZ + Math.sin(yawGaster) * g.tipOff
+      wsLZ + Math.sin(yawGaster) * gTipOff
     );
 
     return [
       { part: 'head', x: hdP.x, y: hdP.y, z: hdP.z, r: headR },
       { part: 'thorax', x: thP.x, y: thP.y, z: thP.z, r: thoraxR },
       { part: 'gaster', x: gsP.x, y: gsP.y, z: gsP.z, r: gasterR },
-      { part: 'gasterTip', x: gtP.x, y: gtP.y, z: gtP.z, r: g.tipR },
+      { part: 'gasterTip', x: gtP.x, y: gtP.y, z: gtP.z, r: gTipR },
     ];
   }
 
@@ -985,14 +1410,14 @@ export function getAntBodySpheres(ant, overridePos = null) {
   const waistY = baseY - Math.sin(angle) * waistDist;
   const gasterX = waistX - Math.cos(ga) * gasterOff + gUpX * gDorsalMM;
   const gasterY = waistY - Math.sin(ga) * gasterOff + gUpY * gDorsalMM;
-  const gtX = waistX - Math.cos(ga) * g.tipOff + gUpX * gTipDorsalMM;
-  const gtY = waistY - Math.sin(ga) * g.tipOff + gUpY * gTipDorsalMM;
+  const gtX = waistX - Math.cos(ga) * gTipOff + gUpX * gTipDorsalMM;
+  const gtY = waistY - Math.sin(ga) * gTipOff + gUpY * gTipDorsalMM;
 
   return [
     { part: 'head', x: headX, y: headY, z: baseZ + sf * headDorsalMM, r: headR },
     { part: 'thorax', x: thX, y: thY, z: baseZ + sf * thoraxDorsalMM, r: thoraxR },
     { part: 'gaster', x: gasterX, y: gasterY, z: baseZ + sf * gDorsalMM, r: gasterR },
-    { part: 'gasterTip', x: gtX, y: gtY, z: baseZ + sf * gTipDorsalMM, r: g.tipR },
+    { part: 'gasterTip', x: gtX, y: gtY, z: baseZ + sf * gTipDorsalMM, r: gTipR },
   ];
 }
 
@@ -1080,21 +1505,25 @@ export function getFoodBounds(f) {
     f.type === FOOD_TYPE.BREAD ||
     f.type === FOOD_TYPE.CHAFF
   ) {
-    const dims = getFoodDimensionsMM(f.type, f.id, f.mass, f.maxMass);
+    const variant = getFoodVisualVariant(f.type, f.id);
+    const massScale = getFoodMassScale(f.mass, f.maxMass);
+    const rx = variant.baseRx * massScale;
+    const ry = variant.baseRy * massScale;
+    const rz = variant.baseRz * massScale;
     const restOff = FOOD_REST_OFFSET_MM[f.type] ?? 0.56;
-    const seatShift = (f.stored ? dims.ry + 0.08 : dims.ry - 0.04) - restOff;
+    const seatShift = (f.stored ? ry + 0.08 : ry - 0.04) - restOff;
     const cy = f.y - seatShift;
     return {
       kind: f.type,
       climbable: true,
       x: f.x,
       y: cy,
-      z: getFoodZ(f),
-      rx: dims.rx,
-      ry: dims.ry,
-      rz: dims.rz,
-      topY: cy - dims.ry,
-      bottomY: cy + dims.ry,
+      z: Number.isFinite(f.z) ? f.z : (f.stored ? variant.storedZOff : variant.zOff),
+      rx,
+      ry,
+      rz,
+      topY: cy - ry,
+      bottomY: cy + ry,
       ref: f,
     };
   }
@@ -1340,6 +1769,9 @@ export function collectSolidObjects(colony) {
     const b = getCorpseBounds(c);
     if (b) objs.push(b);
   }
+  if (objs.length > 16) {
+    buildSolidObjectIndex(objs);
+  }
   return objs;
 }
 
@@ -1363,11 +1795,14 @@ export function sphereSphereOverlap(a, b, margin = 0) {
  */
 export function sphereEllipsoidOverlap(sphere, obj, margin = 0) {
   const ax = obj.rx + sphere.r + margin;
-  const ay = obj.ry + sphere.r + margin;
-  const az = obj.rz + sphere.r + margin;
   const dx = sphere.x - obj.x;
+  if (dx >= ax || dx <= -ax) return null;
+  const ay = obj.ry + sphere.r + margin;
   const dy = sphere.y - obj.y;
+  if (dy >= ay || dy <= -ay) return null;
+  const az = obj.rz + sphere.r + margin;
   const dz = sphere.z - obj.z;
+  if (dz >= az || dz <= -az) return null;
 
   const ux = dx / ax;
   const uy = dy / ay;
@@ -1465,11 +1900,14 @@ export function sphereBoxOverlap(sphere, box, margin = 0) {
 
 export function ellipsoidEllipsoidOverlap(a, b, margin = 0) {
   const ax = a.rx + b.rx + margin;
-  const ay = a.ry + b.ry + margin;
-  const az = a.rz + b.rz + margin;
   const dx = a.x - b.x;
+  if (dx >= ax || dx <= -ax) return null;
+  const ay = a.ry + b.ry + margin;
   const dy = a.y - b.y;
+  if (dy >= ay || dy <= -ay) return null;
+  const az = a.rz + b.rz + margin;
   const dz = a.z - b.z;
+  if (dz >= az || dz <= -az) return null;
 
   const ux = dx / ax;
   const uy = dy / ay;
@@ -1824,14 +2262,21 @@ export function settleFoodGrainOnPile(
     (!Number.isFinite(maxZDrift) || Math.abs(z - startZ) <= maxZDrift);
 
   let filterCenterX = startX;
-  let localSup = (supportingBounds || []).filter(
-    (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.5
-  );
+  const supBuckets = opts.supportingXBuckets || null;
+  const localSupScratch = supBuckets ? [] : null;
+  let localSup = supBuckets
+    ? queryFoodXBuckets(supBuckets, filterCenterX - 8.5, filterCenterX + 8.5, localSupScratch)
+    : (supportingBounds || []).filter(
+        (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.5
+      );
 
   const maxRollSteps = opts.maxRollSteps ?? 48;
   const maxRiseCy = Number.isFinite(opts.maxRiseCy) ? opts.maxRiseCy : null;
   let cur = computeFoodSupportAt(item, itemBounds, startX, startZ, refY, ceilY, localSup, world, dishBox, opts);
   if (!cur || (maxRiseCy !== null && cur.cy < maxRiseCy)) {
+    const ringSup = supBuckets
+      ? queryFoodXBuckets(supBuckets, startX - 10.5, startX + 10.5, [])
+      : supportingBounds;
     let best = null;
     let bestDist = Infinity;
     for (const dr of [0.6, 1.2, 1.8, 2.5, 3.5, 5.0, 7.0]) {
@@ -1847,7 +2292,7 @@ export function settleFoodGrainOnPile(
           cz,
           refY,
           ceilY,
-          supportingBounds,
+          ringSup,
           world,
           dishBox,
           opts
@@ -1865,9 +2310,11 @@ export function settleFoodGrainOnPile(
     if (!best) return null;
     cur = best;
     filterCenterX = cur.x;
-    localSup = (supportingBounds || []).filter(
-      (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.5
-    );
+    localSup = supBuckets
+      ? queryFoodXBuckets(supBuckets, filterCenterX - 8.5, filterCenterX + 8.5, localSupScratch)
+      : (supportingBounds || []).filter(
+          (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.5
+        );
   }
 
   const maxSeatSteps = 6;
@@ -1924,9 +2371,11 @@ export function settleFoodGrainOnPile(
     if (cur.supportedBy === null || cur.supportedByFalling) break;
     if (Math.abs(cur.x - filterCenterX) > 2.5) {
       filterCenterX = cur.x;
-      localSup = (supportingBounds || []).filter(
-        (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.5
-      );
+      localSup = supBuckets
+        ? queryFoodXBuckets(supBuckets, filterCenterX - 8.5, filterCenterX + 8.5, localSupScratch)
+        : (supportingBounds || []).filter(
+            (b) => b.ref?.id !== item.id && Math.abs(b.x - filterCenterX) <= 8.5
+          );
     }
   }
 
@@ -1934,6 +2383,12 @@ export function settleFoodGrainOnPile(
 }
 
 export function resolveFoodCollisions(colony, world, opts = {}) {
+  const settleIds = opts.settleIds || null;
+  const noSettleIds = !settleIds || settleIds.size === 0;
+  if (noSettleIds && matchesFoodEquil(colony, world, colony?._foodCollisionEquil)) {
+    return false;
+  }
+
   const entries = [];
   for (const f of colony?.food || []) {
     if (f.carriedBy !== null && f.carriedBy !== undefined) continue;
@@ -1941,23 +2396,32 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
     const b = getFoodBounds(f);
     if (b) entries.push({ item: f, bounds: b });
   }
-  if (entries.length <= 1) return false;
+  if (entries.length <= 1) {
+    if (noSettleIds && colony) colony._foodCollisionEquil = captureFoodEquil(colony, world);
+    return false;
+  }
 
-  const settleIds = opts.settleIds || null;
-  if (!settleIds || settleIds.size === 0) {
+  if (noSettleIds) {
+    const byMinX = entries.slice().sort((u, v) => (u.bounds.x - u.bounds.rx) - (v.bounds.x - v.bounds.rx));
     let anyPairOverlap = false;
-    for (let i = 0; i < entries.length && !anyPairOverlap; i++) {
-      const a = entries[i].bounds;
-      for (let j = i + 1; j < entries.length; j++) {
-        const b = entries[j].bounds;
-        if (Math.abs(a.x - b.x) >= a.rx + b.rx) continue;
+    for (let i = 0; i < byMinX.length && !anyPairOverlap; i++) {
+      const a = byMinX[i].bounds;
+      const aMaxX = a.x + a.rx;
+      for (let j = i + 1; j < byMinX.length; j++) {
+        const b = byMinX[j].bounds;
+        if (b.x - b.rx >= aMaxX) break;
+        if (Math.abs(a.y - b.y) >= a.ry + b.ry) continue;
+        if (Math.abs(a.z - b.z) >= a.rz + b.rz) continue;
         if (ellipsoidEllipsoidOverlap(a, b, 0)) {
           anyPairOverlap = true;
           break;
         }
       }
     }
-    if (!anyPairOverlap) return false;
+    if (!anyPairOverlap) {
+      if (colony) colony._foodCollisionEquil = captureFoodEquil(colony, world);
+      return false;
+    }
   }
 
   const dishBox = world ? getWaterDishBox(world) : null;
@@ -1971,11 +2435,14 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
 
   let anyMoved = false;
   const settledBounds = [];
+  const settledBuckets = createFoodXBuckets();
+  const localScratch = [];
 
   // Pass 1: Honey vs Honey (side-by-side on ground, never stacked vertically)
   const honeyZOpts = [0, -0.8, 0.8, -1.2, 1.2];
   for (const e of honeyEntries) {
-    const overlapsExisting = settledBounds.some((o) => ellipsoidEllipsoidOverlap(e.bounds, o, 0));
+    const nearHoney = queryFoodXBuckets(settledBuckets, e.bounds.x - e.bounds.rx, e.bounds.x + e.bounds.rx, localScratch);
+    const overlapsExisting = nearHoney.some((o) => ellipsoidEllipsoidOverlap(e.bounds, o, 0));
     if (overlapsExisting) {
       const origX = e.item.x;
       const origZ = e.bounds.z;
@@ -1998,9 +2465,10 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
             : e.item.y;
           const cyCenter = cySim + (e.bounds.y - e.item.y);
           if (world && world.isSolidMM(cx, cyCenter)) continue;
+          const nearCand = queryFoodXBuckets(settledBuckets, cx - e.bounds.rx, cx + e.bounds.rx, localScratch);
           for (const cz of zList) {
             const testB = { ...e.bounds, x: cx, y: cyCenter, z: cz };
-            if (!settledBounds.some((o) => ellipsoidEllipsoidOverlap(testB, o, 0))) {
+            if (!nearCand.some((o) => ellipsoidEllipsoidOverlap(testB, o, 0))) {
               applyFoodPos(e.item, e.bounds, cx, cyCenter, cz);
               anyMoved = true;
               placed = true;
@@ -2012,6 +2480,7 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
       }
     }
     settledBounds.push(e.bounds);
+    insertFoodXBucket(settledBuckets, e.bounds);
   }
 
   // Pass 2: Solid Food (existing anchored before newly dropped, then bottom-to-top)
@@ -2028,7 +2497,8 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
   const maxRollSteps = opts.maxRollSteps ?? 48;
   const movedXs = [];
   for (const e of solidEntries) {
-    const overlapsAny = settledBounds.some((o) => ellipsoidEllipsoidOverlap(e.bounds, o, 0));
+    const nearSettled = queryFoodXBuckets(settledBuckets, e.bounds.x - e.bounds.rx, e.bounds.x + e.bounds.rx, localScratch);
+    const overlapsAny = nearSettled.some((o) => ellipsoidEllipsoidOverlap(e.bounds, o, 0));
     const isAirborneFalling = Boolean(e.item._falling) && !(settleIds && settleIds.has(e.item.id));
     const mustSettle =
       overlapsAny ||
@@ -2069,6 +2539,7 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
           maxHorizontalDrift: applyDriftBounds ? opts.maxHorizontalDrift : undefined,
           maxZDrift: applyDriftBounds ? opts.maxZDrift : undefined,
           maxRiseCy: itemMaxRiseCy,
+          supportingXBuckets: settledBuckets,
         }
       );
       let itemMoved = false;
@@ -2087,8 +2558,9 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
       // Strict verification fallback: guarantee zero residual ellipsoid-ellipsoid overlap
       const zLimits = getFoodZLimits(e.item);
       for (let sepIter = 0; sepIter < 16; sepIter++) {
+        const nearSep = queryFoodXBuckets(settledBuckets, e.bounds.x - e.bounds.rx, e.bounds.x + e.bounds.rx, localScratch);
         let hit = null;
-        for (const o of settledBounds) {
+        for (const o of nearSep) {
           const h = ellipsoidEllipsoidOverlap(e.bounds, o, 0);
           if (h && (!hit || h.pen > hit.pen)) hit = h;
         }
@@ -2155,17 +2627,61 @@ export function resolveFoodCollisions(colony, world, opts = {}) {
       }
     }
     settledBounds.push(e.bounds);
+    insertFoodXBucket(settledBuckets, e.bounds);
   }
 
+  if (colony) {
+    if (anyMoved) {
+      colony._foodCollisionEquil = null;
+      colony._foodGravityEquil = null;
+    } else if (noSettleIds) {
+      colony._foodCollisionEquil = captureFoodEquil(colony, world);
+    }
+  }
   return anyMoved;
+}
+
+function sphereSphereIntersects(a, b, margin = 0) {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  const dz = a.z - b.z;
+  const minD = a.r + b.r + margin;
+  return !(dx * dx + dy * dy + dz * dz >= minD * minD);
+}
+
+function sphereEllipsoidIntersects(sphere, obj, margin = 0) {
+  const ax = obj.rx + sphere.r + margin;
+  const dx = sphere.x - obj.x;
+  if (dx >= ax || dx <= -ax) return false;
+  const ay = obj.ry + sphere.r + margin;
+  const dy = sphere.y - obj.y;
+  if (dy >= ay || dy <= -ay) return false;
+  const az = obj.rz + sphere.r + margin;
+  const dz = sphere.z - obj.z;
+  if (dz >= az || dz <= -az) return false;
+  const ux = dx / ax;
+  const uy = dy / ay;
+  const uz = dz / az;
+  return !(ux * ux + uy * uy + uz * uz >= 1.0 - SOLID_EPS);
+}
+
+function sphereBoxIntersects(sphere, box, margin = 0) {
+  const cx = clamp(sphere.x, box.minX, box.maxX);
+  const cy = clamp(sphere.y, box.minY, box.maxY);
+  const cz = clamp(sphere.z, box.minZ, box.maxZ);
+  const dx = sphere.x - cx;
+  const dy = sphere.y - cy;
+  const dz = sphere.z - cz;
+  const r = sphere.r + margin;
+  return !(dx * dx + dy * dy + dz * dz >= r * r - SOLID_EPS);
 }
 
 export function antOverlapsObject(ant, obj, margin = 0) {
   if (!ant || !obj || ant.state === ANT_STATE.DEAD) return false;
   if (obj.ref && obj.ref.carriedBy === ant.id) return false;
   const spheres = getAntBodySpheres(ant);
-  for (const sp of spheres) {
-    if (sphereEllipsoidOverlap(sp, obj, margin)) return true;
+  for (let i = 0; i < spheres.length; i++) {
+    if (sphereEllipsoidIntersects(spheres[i], obj, margin)) return true;
   }
   return false;
 }
@@ -2175,9 +2691,10 @@ export function antsOverlap(antA, antB, margin = 0) {
   if (antA.state === ANT_STATE.DEAD || antB.state === ANT_STATE.DEAD) return false;
   const sA = getAntBodySpheres(antA);
   const sB = getAntBodySpheres(antB);
-  for (const a of sA) {
-    for (const b of sB) {
-      if (sphereSphereOverlap(a, b, margin)) return true;
+  for (let i = 0; i < sA.length; i++) {
+    const a = sA[i];
+    for (let j = 0; j < sB.length; j++) {
+      if (sphereSphereIntersects(a, sB[j], margin)) return true;
     }
   }
   return false;
@@ -2186,8 +2703,8 @@ export function antsOverlap(antA, antB, margin = 0) {
 export function antOverlapsWaterDish(ant, dishBox, margin = 0) {
   if (!ant || !dishBox || ant.state === ANT_STATE.DEAD) return false;
   const spheres = getAntBodySpheres(ant);
-  for (const sp of spheres) {
-    if (sphereBoxOverlap(sp, dishBox, margin)) return true;
+  for (let i = 0; i < spheres.length; i++) {
+    if (sphereBoxIntersects(spheres[i], dishBox, margin)) return true;
   }
   return false;
 }
@@ -2206,7 +2723,8 @@ export function getClimbableSurfaceYAt(x, z, baseGroundY, solidObjects, excludeC
   } else {
     minBottomY = baseGroundY - 12.0;
   }
-  for (const obj of solidObjects) {
+  const nearObjs = getSolidObjectsInXRange(solidObjects, x - 0.6, x + 0.6);
+  for (const obj of nearObjs) {
     if (!obj.climbable) continue;
     if (excludeCarrierId !== null && obj.ref?.carriedBy === excludeCarrierId) continue;
     // Ignore objects in upper chambers or deep below the ground line
@@ -2245,7 +2763,8 @@ export function getAntClimbableStandY(ant, x, z, baseGroundY, solidObjects, worl
   const minAllowedY = ceilY !== null ? ceilY + clearance : 2.5;
   const spheres = getAntBodySpheres(ant, { x, y: baseStandY, z });
   let bestY = baseStandY;
-  for (const obj of solidObjects) {
+  const nearObjs = getSolidObjectsInXRange(solidObjects, x - 4.6, x + 4.6);
+  for (const obj of nearObjs) {
     if (!obj.climbable) continue;
     if (obj.ref?.carriedBy === ant.id) continue;
     if (obj.bottomY < minBottomY || obj.topY > baseGroundY + 1.0) continue;
@@ -2273,27 +2792,31 @@ export function getAntClimbableStandY(ant, x, z, baseGroundY, solidObjects, worl
 export function wouldAntOverlapAt(ant, tx, ty, tz, solidObjects, ants, dishBox = null, ignoreAntId = null) {
   const spheres = getAntBodySpheres(ant, { x: tx, y: ty, z: tz });
   if (dishBox) {
-    for (const sp of spheres) {
-      if (sphereBoxOverlap(sp, dishBox, 0.0)) return true;
+    for (let i = 0; i < spheres.length; i++) {
+      if (sphereBoxIntersects(spheres[i], dishBox, 0.0)) return true;
     }
   }
-  if (solidObjects) {
-    for (const obj of solidObjects) {
+  if (solidObjects && solidObjects.length > 0) {
+    const nearObjs = getSolidObjectsInXRange(solidObjects, tx - 6.9, tx + 6.9);
+    for (let i = 0; i < nearObjs.length; i++) {
+      const obj = nearObjs[i];
       if (obj.ref?.carriedBy === ant.id) continue;
       if (Math.abs(tx - obj.x) > obj.rx + 6.8 || Math.abs(ty - obj.y) > obj.ry + 6.5) continue;
-      for (const sp of spheres) {
-        if (sphereEllipsoidOverlap(sp, obj, 0.0)) return true;
+      for (let j = 0; j < spheres.length; j++) {
+        if (sphereEllipsoidIntersects(spheres[j], obj, 0.0)) return true;
       }
     }
   }
   if (ants) {
-    for (const other of ants) {
+    for (let i = 0; i < ants.length; i++) {
+      const other = ants[i];
       if (other.id === ant.id || other.id === ignoreAntId || other.state === ANT_STATE.DEAD) continue;
       if (Math.abs(other.x - tx) > 11.5 || Math.abs(other.y - ty) > 9.5) continue;
       const oSpheres = getAntBodySpheres(other);
-      for (const sp of spheres) {
-        for (const osp of oSpheres) {
-          if (sphereSphereOverlap(sp, osp, 0.0)) return true;
+      for (let j = 0; j < spheres.length; j++) {
+        const sp = spheres[j];
+        for (let k = 0; k < oSpheres.length; k++) {
+          if (sphereSphereIntersects(sp, oSpheres[k], 0.0)) return true;
         }
       }
     }
@@ -2329,7 +2852,8 @@ export function hasSolidObjectFootSupport(ant, solidObjects, clearance) {
   const antZ = ant.z ?? 0;
   const antRadZ = getAntBodyRadiusZ(ant);
   const xPad = ant.caste === CASTE.QUEEN ? 2.2 : 1.85;
-  for (const obj of solidObjects) {
+  const nearObjs = getSolidObjectsInXRange(solidObjects, ant.x - xPad, ant.x + xPad);
+  for (const obj of nearObjs) {
     if (!obj.climbable) continue;
     if (obj.ref?.carriedBy === ant.id) continue;
     if (Math.abs(ant.x - obj.x) > obj.rx + xPad) continue;
@@ -2418,8 +2942,10 @@ export function computeObstacleAvoidanceZ(
 
   const allBlockers = [];
   const targetFwd = targetObjRef ? (targetObjRef.x - ant.x) * nx + (targetObjRef.y - ant.y) * ny : -1;
+  const objQueryPad = lookAhead + 2.5;
+  const nearAvoidObjs = getSolidObjectsInXRange(solidObjects, ant.x - objQueryPad, ant.x + objQueryPad);
 
-  for (const obj of solidObjects || []) {
+  for (const obj of nearAvoidObjs) {
     if (obj.ref?.carriedBy === ant.id) continue;
     if (obj.climbable && ant.caste !== CASTE.QUEEN) continue;
     if (targetObjRef && obj.ref === targetObjRef && obj.climbable) continue;
@@ -2697,8 +3223,9 @@ export function clampStepAgainstObstacles(
   const minY = Math.min(prevY, nextY);
   const maxY = Math.max(prevY, nextY);
   const nearObjs = [];
-  if (solidObjects) {
-    for (const obj of solidObjects) {
+  if (solidObjects && solidObjects.length > 0) {
+    const xQueryObjs = getSolidObjectsInXRange(solidObjects, minX - 6.8, maxX + 6.8);
+    for (const obj of xQueryObjs) {
       if (obj.climbable) continue; // Climbable food uses floor contour elevation
       if (obj.ref?.carriedBy === ant.id) continue;
       if (ignoreObjRef && obj.ref === ignoreObjRef) continue;
@@ -3801,6 +4328,7 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         updateObjectBoundsFromRef(obj);
       }
     }
+    invalidateSolidObjectIndex(solidObjects);
   };
   if (resolveFoodCollisions(colony, world, { maxRollSteps: 28 })) {
     syncFoodBoundsInSolidObjects();
@@ -4042,13 +4570,73 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
     return 0;
   };
 
+  const spheresByIdx = new Array(ants.length);
+  const getSpheres = (idx) => {
+    let s = spheresByIdx[idx];
+    if (!s) {
+      s = getAntBodySpheres(ants[idx]);
+      spheresByIdx[idx] = s;
+    }
+    return s;
+  };
+  let active = new Uint8Array(ants.length);
+  active.fill(1);
+  let nextActive = new Uint8Array(ants.length);
+  let objNudgedPrevIter = false;
+  const solidQueryScratch = [];
+  const ANT_BUCKET_MM = 12;
+  const ANT_BUCKET_COUNT = Math.ceil(WORLD.WIDTH_MM / ANT_BUCKET_MM);
+  const useAntBuckets = ants.length >= 16;
+  const antBuckets = useAntBuckets ? new Array(ANT_BUCKET_COUNT) : null;
+  const antBucketOf = useAntBuckets ? new Int16Array(ants.length) : null;
+  const antBucketStamp = useAntBuckets ? new Uint32Array(ants.length) : null;
+  let antStampCounter = 0;
+  const antCandScratch = useAntBuckets ? [] : null;
+  if (useAntBuckets) {
+    for (let b = 0; b < ANT_BUCKET_COUNT; b++) antBuckets[b] = [];
+  }
+  const getAntBucket = (x) => {
+    let b = Math.floor(x / ANT_BUCKET_MM);
+    if (b < 0) b = 0;
+    else if (b >= ANT_BUCKET_COUNT) b = ANT_BUCKET_COUNT - 1;
+    return b;
+  };
+  const syncAntBucket = (idx) => {
+    if (!useAntBuckets) return;
+    const nb = getAntBucket(ants[idx].x);
+    const ob = antBucketOf[idx];
+    if (nb === ob) return;
+    const oldList = antBuckets[ob];
+    const pos = oldList.indexOf(idx);
+    if (pos !== -1) {
+      oldList[pos] = oldList[oldList.length - 1];
+      oldList.pop();
+    }
+    antBuckets[nb].push(idx);
+    antBucketOf[idx] = nb;
+  };
+
   for (let iter = 0; iter < iterations; iter++) {
     let anyOverlap = false;
+    nextActive.fill(0);
+    const checkAllObj = objNudgedPrevIter;
+    objNudgedPrevIter = false;
 
     // 1. Ant vs Water Dish
     if (dishBox) {
-      for (const ant of ants) {
-        const spheres = getAntBodySpheres(ant);
+      for (let antIdx = 0; antIdx < ants.length; antIdx++) {
+        if (!active[antIdx]) continue;
+        const ant = ants[antIdx];
+        const maxReach = ant.caste === CASTE.QUEEN ? 6.8 : 4.0;
+        if (
+          ant.x < dishBox.minX - maxReach ||
+          ant.x > dishBox.maxX + maxReach ||
+          ant.y < dishBox.minY - maxReach ||
+          ant.y > dishBox.maxY + maxReach
+        ) {
+          continue;
+        }
+        const spheres = getSpheres(antIdx);
         let deepest = null;
         let deepSp = null;
         for (const sp of spheres) {
@@ -4060,6 +4648,8 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         }
         if (!deepest) continue;
         anyOverlap = true;
+        nextActive[antIdx] = 1;
+        spheresByIdx[antIdx] = null;
 
         const dishRimY = world.getWaterDishRimYMM();
         const isQueen = ant.caste === CASTE.QUEEN;
@@ -4115,21 +4705,30 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
 
     // 2. Ant vs Solid Objects (seeds, protein, honeydew, brood, corpses)
     let foodNudged = false;
-    for (const ant of ants) {
+    let anyObjNudged = false;
+    for (let antIdx = 0; antIdx < ants.length; antIdx++) {
       if (solidObjects.length === 0) break;
+      if (!active[antIdx] && !nextActive[antIdx] && !checkAllObj && !anyObjNudged) continue;
+      const ant = ants[antIdx];
       const isQueen = ant.caste === CASTE.QUEEN;
       const { minZ, maxZ } = getAntZBounds(ant, lockSurfacePlaneZ, false);
       const targetRef = targetRefByAntId.get(ant.id) || null;
+      const maxReach = isQueen ? 6.8 : 4.0;
+      const nearObjs = getSolidObjectsInXRange(
+        solidObjects,
+        ant.x - maxReach,
+        ant.x + maxReach,
+        solidQueryScratch
+      );
 
-      for (const obj of solidObjects) {
+      for (let oi = 0; oi < nearObjs.length; oi++) {
+        const obj = nearObjs[oi];
         if (obj.ref?.carriedBy === ant.id) continue;
-        // Quick broadphase check
-        const maxReach = isQueen ? 6.8 : 4.0;
         if (Math.abs(ant.x - obj.x) > obj.rx + maxReach) continue;
         if (Math.abs(ant.y - obj.y) > obj.ry + maxReach) continue;
         if (Math.abs((ant.z ?? 0) - obj.z) > obj.rz + maxReach) continue;
 
-        const spheres = getAntBodySpheres(ant);
+        const spheres = getSpheres(antIdx);
         let deepest = null;
         let deepSp = null;
         for (const sp of spheres) {
@@ -4141,6 +4740,8 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         }
         if (!deepest) continue;
         anyOverlap = true;
+        nextActive[antIdx] = 1;
+        spheresByIdx[antIdx] = null;
 
         const antZ = ant.z ?? 0;
         const eps = 0.03;
@@ -4379,16 +4980,20 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           if (!world || !world.isSolidMM(candX, obj.ref.y)) {
             obj.ref.x = candX;
             updateObjectBoundsFromRef(obj);
+            invalidateSolidObjectIndex(solidObjects);
           } else {
             const pushDirZ = obj.z >= deepSp.z ? 1 : -1;
             const pushZ = (pushDirZ > 0 ? deepest.zClearNeg : deepest.zClearPos) + eps;
             obj.ref.z = clamp((obj.ref.z ?? obj.z) + pushDirZ * pushZ, -3.2, 3.2);
             updateObjectBoundsFromRef(obj);
+            invalidateSolidObjectIndex(solidObjects);
           }
+          anyObjNudged = true;
           if (obj.kind !== 'brood' && obj.kind !== 'corpse') {
             foodNudged = true;
           }
         }
+        spheresByIdx[antIdx] = null;
       }
     }
     if (foodNudged) {
@@ -4396,20 +5001,50 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
       syncFoodBoundsInSolidObjects();
       anyOverlap = true;
     }
+    if (anyObjNudged) {
+      nextActive.fill(1);
+      objNudgedPrevIter = true;
+    }
 
     // 3. Ant vs Ant (all sphere pairs; deepest overlap resolved)
-    const spheresByIdx = new Array(ants.length);
-    const getSpheres = (idx) => {
-      let s = spheresByIdx[idx];
-      if (!s) {
-        s = getAntBodySpheres(ants[idx]);
-        spheresByIdx[idx] = s;
+    if (useAntBuckets) {
+      for (let b = 0; b < ANT_BUCKET_COUNT; b++) antBuckets[b].length = 0;
+      for (let k = 0; k < ants.length; k++) {
+        const bk = getAntBucket(ants[k].x);
+        antBucketOf[k] = bk;
+        antBuckets[bk].push(k);
       }
-      return s;
-    };
+    }
     for (let i = 0; i < ants.length; i++) {
       const a = ants[i];
-      for (let j = i + 1; j < ants.length; j++) {
+      let candLen = ants.length - (i + 1);
+      if (useAntBuckets) {
+        antCandScratch.length = 0;
+        const bx = antBucketOf[i];
+        const b0 = bx > 0 ? bx - 1 : 0;
+        const b1 = bx < ANT_BUCKET_COUNT - 1 ? bx + 1 : ANT_BUCKET_COUNT - 1;
+        antStampCounter++;
+        if (antStampCounter >= 0xffffffff) {
+          antBucketStamp.fill(0);
+          antStampCounter = 1;
+        }
+        for (let b = b0; b <= b1; b++) {
+          const list = antBuckets[b];
+          for (let li = 0; li < list.length; li++) {
+            const j = list[li];
+            if (j <= i) continue;
+            if (antBucketStamp[j] === antStampCounter) continue;
+            antBucketStamp[j] = antStampCounter;
+            antCandScratch.push(j);
+          }
+        }
+        if (antCandScratch.length === 0) continue;
+        antCandScratch.sort((u, v) => u - v);
+        candLen = antCandScratch.length;
+      }
+      for (let ci = 0; ci < candLen; ci++) {
+        const j = useAntBuckets ? antCandScratch[ci] : i + 1 + ci;
+        if (!active[i] && !nextActive[i] && !active[j] && !nextActive[j]) continue;
         const b = ants[j];
         if (Math.abs(a.x - b.x) > 11.5 || Math.abs(a.y - b.y) > 9.5) continue;
 
@@ -4430,6 +5065,8 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
         }
         if (!deepest) continue;
         anyOverlap = true;
+        nextActive[i] = 1;
+        nextActive[j] = 1;
 
         let wa = getAntWeight(a);
         let wb = getAntWeight(b);
@@ -4908,16 +5545,20 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
               }
               if (dy < -1e-4 && moveAntXYIfClear(cand, world, 0, dy)) {
                 movedXY.add(cand);
+                spheresByIdx[cand === a ? i : j] = null;
                 break;
               }
             }
           }
         }
+        syncAntBucket(i);
+        syncAntBucket(j);
       }
     }
 
     if (world) {
       for (let idx = 0; idx < ants.length; idx++) {
+        if (!active[idx] && !nextActive[idx]) continue;
         const ant = ants[idx];
         const sync = ant._frameSync;
         if (!sync) continue;
@@ -4933,8 +5574,10 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
           Math.abs(ant.nz || 0) > 0.15 &&
           Math.abs(curZ) < 3.25;
         if (movedDist > 2.2 || pushedOutOfFillet) {
-          if (syncAntFrameOnManifold(ant, world, solidObjects)) {
-            spheresByIdx[idx] = null;
+          const synced = syncAntFrameOnManifold(ant, world, solidObjects);
+          spheresByIdx[idx] = null;
+          if (synced) {
+            nextActive[idx] = 1;
             if (iter < iterations - 1) anyOverlap = true;
           }
         }
@@ -4942,6 +5585,9 @@ export function resolvePhysicalCollisions(colony, world, moveDt = 0.05, opts = {
     }
 
     if (!anyOverlap) break;
+    const tmpActive = active;
+    active = nextActive;
+    nextActive = tmpActive;
   }
 
   // Smoothly reseat any surface ants whose X moved during collision resolution

@@ -26,7 +26,7 @@ export function orthonormalizeFrame(nx, ny, nz, fx, fy, fz) {
   let upX = Number.isFinite(nx) ? nx : 0;
   let upY = Number.isFinite(ny) ? ny : -1;
   let upZ = Number.isFinite(nz) ? nz : 0;
-  let upLen = Math.hypot(upX, upY, upZ);
+  let upLen = Math.sqrt(upX * upX + upY * upY + upZ * upZ);
   if (upLen < 1e-6) {
     upX = 0;
     upY = -1;
@@ -44,7 +44,7 @@ export function orthonormalizeFrame(nx, ny, nz, fx, fy, fz) {
   fwX -= upX * d;
   fwY -= upY * d;
   fwZ -= upZ * d;
-  let fwLen = Math.hypot(fwX, fwY, fwZ);
+  let fwLen = Math.sqrt(fwX * fwX + fwY * fwY + fwZ * fwZ);
   if (fwLen < 1e-6) {
     // Deterministic orthogonal fallback perpendicular to up
     if (Math.abs(upX) < 0.8) {
@@ -58,7 +58,7 @@ export function orthonormalizeFrame(nx, ny, nz, fx, fy, fz) {
       fwY = 0;
       fwZ = upX;
     }
-    fwLen = Math.hypot(fwX, fwY, fwZ) || 1;
+    fwLen = Math.sqrt(fwX * fwX + fwY * fwY + fwZ * fwZ) || 1;
   }
   fwX /= fwLen;
   fwY /= fwLen;
@@ -224,7 +224,7 @@ export function frameToThreeQuat(fx, fy, fz, nx, ny, nz) {
     qy = (m12 + m21) / s;
     qz = 0.25 * s;
   }
-  const len = Math.hypot(qx, qy, qz, qw) || 1;
+  const len = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) || 1;
   return [qx / len, qy / len, qz / len, qw / len];
 }
 
@@ -423,12 +423,15 @@ export function hasValidSyncedFrame(ant) {
   const curAng = wrapAngle(ant.angle || 0);
   const curFl = Boolean(ant.facingLeft);
   const curTp = ant.turnProgress ?? -1;
+  const dx = ant.x - sync.x;
+  const dy = ant.y - sync.y;
+  const dz = (ant.z ?? 0) - sync.z;
   return (
     Math.abs(angleDiff(sync.angle, curAng)) < 1e-4 &&
     sync.facingLeft === curFl &&
     sync.surfacePlane === curSf &&
     Math.abs(sync.turnProgress - curTp) < 1e-4 &&
-    Math.hypot(ant.x - sync.x, ant.y - sync.y, (ant.z ?? 0) - sync.z) <= 2.5
+    dx * dx + dy * dy + dz * dz <= 6.25
   );
 }
 

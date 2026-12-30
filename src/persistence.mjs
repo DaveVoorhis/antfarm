@@ -2,6 +2,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
+
+const gzipAsync = promisify(zlib.gzip);
 
 const MAGIC = Buffer.from('ANTF', 'ascii');
 const FORMAT_VERSION = 1;
@@ -47,6 +50,24 @@ export class PersistenceManager {
 
     const rawPayload = Buffer.concat([lenPrefix, metaJson, snapshot.worldBinary]);
     const gzPayload = zlib.gzipSync(rawPayload, { level: 6 });
+    const digest = sha256(gzPayload);
+
+    const header = Buffer.allocUnsafe(HEADER_SIZE);
+    MAGIC.copy(header, 0);
+    header.writeUInt16LE(FORMAT_VERSION, 4);
+    header.writeUInt32LE(generation >>> 0, 6);
+    digest.copy(header, 10);
+
+    return Buffer.concat([header, gzPayload]);
+  }
+
+  async encodeAsync(snapshot, generation) {
+    const metaJson = Buffer.from(JSON.stringify(snapshot.meta), 'utf8');
+    const lenPrefix = Buffer.allocUnsafe(4);
+    lenPrefix.writeUInt32LE(metaJson.length, 0);
+
+    const rawPayload = Buffer.concat([lenPrefix, metaJson, snapshot.worldBinary]);
+    const gzPayload = await gzipAsync(rawPayload, { level: 3 });
     const digest = sha256(gzPayload);
 
     const header = Buffer.allocUnsafe(HEADER_SIZE);
@@ -107,7 +128,7 @@ export class PersistenceManager {
       const finalPath = path.join(this.dataDir, slotName);
       const tmpPath = `${finalPath}.tmp`;
 
-      const encoded = this.encode(snapshot, nextGen);
+      const encoded = await this.encodeAsync(snapshot, nextGen);
 
       let fh;
       try {

@@ -173,6 +173,9 @@ function createGlassImperfectionMaps() {
   return { roughnessMap: rTex, normalMap: nTex };
 }
 
+const SKY_GRASS_STALKS = [96, 104, 112, 330, 338, 688, 696, 704, 890, 898];
+const SKY_GRASS_SEGMENTS = 4;
+
 function createSkyCanvas() {
   const c = document.createElement('canvas');
   c.width = 1024;
@@ -279,6 +282,20 @@ export class FormicariumScene {
     );
     skyMesh.position.set(0, 74, -20);
     this.scene.add(skyMesh);
+
+    this._skyGrassPositions = new Float32Array(SKY_GRASS_STALKS.length * SKY_GRASS_SEGMENTS * 2 * 3);
+    const skyGrassGeo = new THREE.BufferGeometry();
+    this._skyGrassPosAttr = new THREE.BufferAttribute(this._skyGrassPositions, 3);
+    skyGrassGeo.setAttribute('position', this._skyGrassPosAttr);
+    this._skyGrassMat = new THREE.LineBasicMaterial({
+      color: '#746040',
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+    });
+    this._skyGrassMesh = new THREE.LineSegments(skyGrassGeo, this._skyGrassMat);
+    this._skyGrassMesh.frustumCulled = false;
+    this.scene.add(this._skyGrassMesh);
 
     // 2. Synchronized PBR Soil Textures + Triplanar World-Space Micro-Grain Detail
     const makeTex = (canvas, isColor) => {
@@ -408,6 +425,7 @@ export class FormicariumScene {
     this.antRigs = new Map();
     this.corpseRigs = new Map();
     this.foodMeshes = new Map();
+    this._foodPools = new Map();
     this.broodMeshes = new Map();
     this.trophMeshes = new Map();
     this._trophGeo = new THREE.SphereGeometry(1, 16, 12);
@@ -438,6 +456,9 @@ export class FormicariumScene {
     this._tmpRestPos = new THREE.Vector3();
     this._tmpRestQuat = new THREE.Quaternion();
     this._tmpRestEuler = new THREE.Euler();
+    this._tmpFoodScale = new THREE.Vector3();
+    this._tmpFoodMatrix = new THREE.Matrix4();
+    this._shadowCamCache = { spanW: -1, spanH: -1, snapX: 1e9, snapY: 1e9 };
     this._tmpMouthG = new THREE.Vector3();
     this._tmpMouthR = new THREE.Vector3();
     this._tmpMouthDir = new THREE.Vector3();
@@ -605,15 +626,66 @@ export class FormicariumScene {
     }
   }
 
+  _updateSkyGrass(timeSec) {
+    const arr = this._skyGrassPositions;
+    const baseY = 256 * 0.68;
+    const invW = 1 / 1024;
+    const invH = 1 / 256;
+    const invSeg = 1 / SKY_GRASS_SEGMENTS;
+    let ptr = 0;
+    for (let i = 0; i < SKY_GRASS_STALKS.length; i++) {
+      const sx = SKY_GRASS_STALKS[i];
+      const tall = 26 + (i % 3) * 18;
+      const sway = Math.sin(timeSec * 0.7 + i * 1.4) * 2.4;
+      const x0 = sx;
+      const y0 = baseY;
+      const cx = sx + sway * 0.5;
+      const cy = baseY - tall * 0.55;
+      const x2 = sx + sway + (i % 2 === 0 ? 5 : -6);
+      const y2 = baseY - tall;
+
+      let prevX = (x0 * invW - 0.5) * 420;
+      let prevY = 74 + (0.5 - y0 * invH) * 96;
+      for (let s = 1; s <= SKY_GRASS_SEGMENTS; s++) {
+        const t = s * invSeg;
+        const omt = 1 - t;
+        const bx = omt * omt * x0 + 2 * omt * t * cx + t * t * x2;
+        const by = omt * omt * y0 + 2 * omt * t * cy + t * t * y2;
+        const curX = (bx * invW - 0.5) * 420;
+        const curY = 74 + (0.5 - by * invH) * 96;
+        arr[ptr++] = prevX;
+        arr[ptr++] = prevY;
+        arr[ptr++] = -19.8;
+        arr[ptr++] = curX;
+        arr[ptr++] = curY;
+        arr[ptr++] = -19.8;
+        prevX = curX;
+        prevY = curY;
+      }
+    }
+    this._skyGrassPosAttr.needsUpdate = true;
+  }
+
   _updateSkyBackdrop(env, lightMode, timeSec) {
     const phase = env?.phase || 'day';
     const isRed = lightMode === 'red';
     const isOff = lightMode === 'off';
     const isOn = lightMode === 'on' || lightMode === 'day';
-    const bucket = Math.floor(timeSec * 3);
-    const key = `${lightMode}_${phase}_${bucket}`;
+    const key = `${lightMode}_${phase}`;
+    this._updateSkyGrass(timeSec);
     if (key === this._skyLastKey) return;
     this._skyLastKey = key;
+
+    if (isRed) {
+      this._skyGrassMat.color.set('#821e1e');
+      this._skyGrassMat.opacity = 0.45;
+    } else if (isOff) {
+      this._skyGrassMat.color.set('#3c3832');
+      this._skyGrassMat.opacity = 0.40;
+    } else {
+      this._skyGrassMat.color.set('#746040');
+      this._skyGrassMat.opacity = 0.48;
+    }
 
     const ctx = this._skyCtx;
     const w = this._skyCanvas.width;
@@ -657,20 +729,6 @@ export class FormicariumScene {
     ctx.lineTo(w, h);
     ctx.closePath();
     ctx.fill();
-
-    ctx.strokeStyle = isRed ? 'rgba(130,30,30,0.45)' : isOff ? 'rgba(60,56,50,0.4)' : 'rgba(116,96,64,0.48)';
-    ctx.lineWidth = 1.6;
-    const stalks = [96, 104, 112, 330, 338, 688, 696, 704, 890, 898];
-    for (let i = 0; i < stalks.length; i++) {
-      const sx = stalks[i];
-      const baseY = h * 0.68;
-      const tall = 26 + (i % 3) * 18;
-      const sway = Math.sin(timeSec * 0.7 + i * 1.4) * 2.4;
-      ctx.beginPath();
-      ctx.moveTo(sx, baseY);
-      ctx.quadraticCurveTo(sx + sway * 0.5, baseY - tall * 0.55, sx + sway + (i % 2 === 0 ? 5 : -6), baseY - tall);
-      ctx.stroke();
-    }
 
     this._skyTex.needsUpdate = true;
   }
@@ -748,13 +806,107 @@ export class FormicariumScene {
     this._updateSkyBackdrop(env, effectiveMode, timeSec);
   }
 
+  _getSolidFoodBucketSpec(f, variant) {
+    if (f.t === 'seeds') {
+      const isOat = variant.subtype === 'oat';
+      const geo = isOat ? this._props.geo.oat : this._props.geo.millet;
+      const mat = f.sp ? this._props.mat.seedSpoiled : (isOat ? this._props.mat.oat : this._props.mat.millet);
+      const key = isOat ? (f.sp ? 'seeds_oat_1' : 'seeds_oat_0') : (f.sp ? 'seeds_millet_1' : 'seeds_millet_0');
+      return { key, geo, mat };
+    }
+    if (f.t === 'protein') {
+      const idx = Math.abs(f.id | 0) % this._props.geo.protein.length;
+      const geo = this._props.geo.protein[idx];
+      const mat = f.sp ? this._props.mat.proteinSpoiled : this._props.mat.protein;
+      return { key: `protein_${idx}_${f.sp ? 1 : 0}`, geo, mat };
+    }
+    if (f.t === 'bread') {
+      const idx = Math.abs(f.id | 0) % this._props.geo.bread.length;
+      const geo = this._props.geo.bread[idx];
+      const mat = f.sp ? this._props.mat.breadSpoiled : this._props.mat.bread;
+      return { key: `bread_${idx}_${f.sp ? 1 : 0}`, geo, mat };
+    }
+    const idx = Math.abs(f.id | 0) % this._props.geo.chaff.length;
+    return { key: `chaff_${idx}_0`, geo: this._props.geo.chaff[idx], mat: this._props.mat.chaff };
+  }
+
+  _getOrCreateFoodBucket(key, geo, mat, minCapacity = 32) {
+    let bucket = this._foodPools.get(key);
+    if (bucket) return bucket;
+    const capacity = Math.max(32, minCapacity);
+    const mesh = new THREE.InstancedMesh(geo, mat, capacity);
+    mesh.frustumCulled = false;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.count = 0;
+    mesh.visible = false;
+    this.entityRoot.add(mesh);
+    bucket = { key, geo, mat, mesh, capacity, entries: [], dirty: false };
+    this._foodPools.set(key, bucket);
+    return bucket;
+  }
+
+  _attachFoodToBucket(entry, key, geo, mat) {
+    const bucket = this._getOrCreateFoodBucket(key, geo, mat);
+    if (bucket.entries.length >= bucket.capacity) {
+      const newCap = bucket.capacity * 2;
+      const newMesh = new THREE.InstancedMesh(bucket.geo, bucket.mat, newCap);
+      newMesh.frustumCulled = false;
+      newMesh.castShadow = true;
+      newMesh.receiveShadow = true;
+      for (let i = 0; i < bucket.entries.length; i++) {
+        bucket.entries[i].matrixDirty = true;
+      }
+      this.entityRoot.remove(bucket.mesh);
+      bucket.mesh.dispose();
+      bucket.mesh = newMesh;
+      bucket.capacity = newCap;
+      this.entityRoot.add(newMesh);
+    }
+    const slotIdx = bucket.entries.length;
+    bucket.entries.push(entry);
+    entry.bucketKey = key;
+    entry.slotIdx = slotIdx;
+    entry.matrixDirty = true;
+    bucket.mesh.count = bucket.entries.length;
+    bucket.mesh.visible = true;
+    bucket.dirty = true;
+    return bucket;
+  }
+
+  _detachFoodFromBucket(entry) {
+    if (!entry.bucketKey) return;
+    const bucket = this._foodPools.get(entry.bucketKey);
+    entry.bucketKey = null;
+    if (!bucket) return;
+    const slotIdx = entry.slotIdx;
+    const lastIdx = bucket.entries.length - 1;
+    const lastEntry = bucket.entries.pop();
+    if (slotIdx >= 0 && slotIdx < lastIdx && lastEntry) {
+      bucket.entries[slotIdx] = lastEntry;
+      lastEntry.slotIdx = slotIdx;
+      lastEntry.matrixDirty = true;
+    }
+    entry.slotIdx = -1;
+    bucket.mesh.count = bucket.entries.length;
+    bucket.mesh.visible = bucket.entries.length > 0;
+    bucket.dirty = true;
+  }
+
   resetFoodSync() {
     this._hasSyncedFood = false;
+    for (const bucket of this._foodPools.values()) {
+      this.entityRoot.remove(bucket.mesh);
+      bucket.mesh.dispose();
+    }
+    this._foodPools.clear();
     for (const entry of this.foodMeshes.values()) {
-      this.entityRoot.remove(entry.group);
-      if (entry.type === 'water') {
-        entry.main.material.dispose();
-        if (entry.halo) entry.halo.material.dispose();
+      if (!entry.isSolid && entry.group) {
+        this.entityRoot.remove(entry.group);
+        if (entry.type === 'water') {
+          entry.main.material.dispose();
+          if (entry.halo) entry.halo.material.dispose();
+        }
       }
     }
     this.foodMeshes.clear();
@@ -773,56 +925,10 @@ export class FormicariumScene {
       const isCarried = f.cb !== null && f.cb !== undefined;
       if (isCarried && !isSolidPiece) continue;
       alive.add(f.id);
-      const dims = getFoodDimensionsMM(f.t, f.id, f.m, f.mm);
       const groundY = HALF_H - f.y;
       let entry = this.foodMeshes.get(f.id);
       if (!entry) {
-        const g = new THREE.Group();
-        let main;
-        let halo = null;
-        if (f.t === 'seeds') {
-          const isOat = dims.variant.subtype === 'oat';
-          const geo = isOat ? this._props.geo.oat : this._props.geo.millet;
-          const mat = isOat ? this._props.mat.oat : this._props.mat.millet;
-          main = new THREE.Mesh(geo, mat);
-          main.castShadow = true;
-          main.receiveShadow = true;
-        } else if (f.t === 'protein') {
-          const chunkGeo = this._props.geo.protein[Math.abs(f.id | 0) % this._props.geo.protein.length];
-          main = new THREE.Mesh(chunkGeo, this._props.mat.protein);
-          main.castShadow = true;
-          main.receiveShadow = true;
-        } else if (f.t === 'bread') {
-          const breadGeo = this._props.geo.bread[Math.abs(f.id | 0) % this._props.geo.bread.length];
-          main = new THREE.Mesh(breadGeo, this._props.mat.bread);
-          main.castShadow = true;
-          main.receiveShadow = true;
-        } else if (f.t === 'chaff') {
-          const chaffGeo = this._props.geo.chaff[Math.abs(f.id | 0) % this._props.geo.chaff.length];
-          main = new THREE.Mesh(chaffGeo, this._props.mat.chaff);
-          main.castShadow = true;
-          main.receiveShadow = true;
-        } else if (f.t === 'honey') {
-          main = new THREE.Mesh(this._props.geo.honey, this._props.mat.honey);
-          main.castShadow = true;
-        } else {
-          main = new THREE.Mesh(
-            this._props.geo.waterDrop,
-            new THREE.MeshPhysicalMaterial({
-              color: '#8ccbf0',
-              transparent: true,
-              opacity: 0.72,
-              roughness: 0.04,
-              clearcoat: 1.0,
-              depthWrite: false,
-            })
-          );
-          halo = new THREE.Mesh(this._props.geo.wetHalo, this._props.mat.wetHalo.clone());
-          halo.position.y = -0.78;
-          g.add(halo);
-        }
-        g.add(main);
-        this.entityRoot.add(g);
+        const dims = getFoodDimensionsMM(f.t, f.id, f.m, f.mm);
         let fall = null;
         if (
           this._hasSyncedFood &&
@@ -841,39 +947,103 @@ export class FormicariumScene {
           };
           newDropIdx++;
         }
-        entry = {
-          group: g,
-          main,
-          halo,
-          type: f.t,
-          variant: dims.variant,
-          fall,
-          wasCarried: this._hasSyncedFood ? false : isCarried,
-          lastCarrierId: isCarried ? f.cb : null,
-          lastWorldPos: new THREE.Vector3(f.x - HALF_W, groundY, Number.isFinite(f.z) ? f.z : (f.sr ? dims.variant.storedZOff : dims.variant.zOff)),
-          lastWorldQuat: new THREE.Quaternion(),
-          pickupAnim: null,
-          placeAnim: null,
-        };
+        const zInit = Number.isFinite(f.z) ? f.z : (f.sr ? dims.variant.storedZOff : dims.variant.zOff);
+        if (isSolidPiece) {
+          entry = {
+            isSolid: true,
+            group: null,
+            main: null,
+            halo: null,
+            type: f.t,
+            variant: dims.variant,
+            dims,
+            lastM: f.m,
+            lastMm: f.mm,
+            bucketKey: null,
+            slotIdx: -1,
+            pos: new THREE.Vector3(f.x - HALF_W, groundY, zInit),
+            quat: new THREE.Quaternion(),
+            matX: NaN,
+            matY: NaN,
+            matZ: NaN,
+            matQx: NaN,
+            matQy: NaN,
+            matQz: NaN,
+            matQw: NaN,
+            matSx: NaN,
+            matSy: NaN,
+            matSz: NaN,
+            matrixDirty: true,
+            fall,
+            wasCarried: this._hasSyncedFood ? false : isCarried,
+            lastCarrierId: isCarried ? f.cb : null,
+            lastWorldPos: new THREE.Vector3(f.x - HALF_W, groundY, zInit),
+            lastWorldQuat: new THREE.Quaternion(),
+            pickupAnim: null,
+            placeAnim: null,
+          };
+          const spec = this._getSolidFoodBucketSpec(f, dims.variant);
+          this._attachFoodToBucket(entry, spec.key, spec.geo, spec.mat);
+        } else {
+          const g = new THREE.Group();
+          let main;
+          let halo = null;
+          if (f.t === 'honey') {
+            main = new THREE.Mesh(this._props.geo.honey, this._props.mat.honey);
+            main.castShadow = true;
+          } else {
+            main = new THREE.Mesh(
+              this._props.geo.waterDrop,
+              new THREE.MeshPhysicalMaterial({
+                color: '#8ccbf0',
+                transparent: true,
+                opacity: 0.72,
+                roughness: 0.04,
+                clearcoat: 1.0,
+                depthWrite: false,
+              })
+            );
+            halo = new THREE.Mesh(this._props.geo.wetHalo, this._props.mat.wetHalo.clone());
+            halo.position.y = -0.78;
+            g.add(halo);
+          }
+          g.add(main);
+          this.entityRoot.add(g);
+          entry = {
+            isSolid: false,
+            group: g,
+            main,
+            halo,
+            type: f.t,
+            variant: dims.variant,
+            dims,
+            lastM: f.m,
+            lastMm: f.mm,
+            fall,
+            wasCarried: this._hasSyncedFood ? false : isCarried,
+            lastCarrierId: isCarried ? f.cb : null,
+            lastWorldPos: new THREE.Vector3(f.x - HALF_W, groundY, zInit),
+            lastWorldQuat: new THREE.Quaternion(),
+            pickupAnim: null,
+            placeAnim: null,
+          };
+        }
         this.foodMeshes.set(f.id, entry);
+      } else if (entry.lastM !== f.m || entry.lastMm !== f.mm) {
+        entry.dims = getFoodDimensionsMM(f.t, f.id, f.m, f.mm);
+        entry.lastM = f.m;
+        entry.lastMm = f.mm;
       }
 
+      const dims = entry.dims;
       const rawFrac = clamp(f.m / Math.max(0.01, f.mm), 0, 1);
 
       if (isSolidPiece) {
-        if (f.t === 'seeds') {
-          const freshMat = entry.variant.subtype === 'oat' ? this._props.mat.oat : this._props.mat.millet;
-          entry.main.material = f.sp ? this._props.mat.seedSpoiled : freshMat;
-        } else if (f.t === 'bread') {
-          entry.main.material = f.sp ? this._props.mat.breadSpoiled : this._props.mat.bread;
-        } else if (f.t === 'chaff') {
-          entry.main.material = this._props.mat.chaff;
-        } else {
-          entry.main.material = f.sp ? this._props.mat.proteinSpoiled : this._props.mat.protein;
+        const spec = this._getSolidFoodBucketSpec(f, entry.variant);
+        if (entry.bucketKey !== spec.key) {
+          this._detachFoodFromBucket(entry);
+          this._attachFoodToBucket(entry, spec.key, spec.geo, spec.mat);
         }
-        entry.main.scale.set(dims.rx, dims.ry, dims.rz);
-        entry.main.position.set(0, 0, 0);
-        entry.main.rotation.set(0, 0, 0);
 
         const zDepth = Number.isFinite(f.z) ? f.z : (f.sr ? entry.variant.storedZOff : entry.variant.zOff);
         const restOff = FOOD_REST_OFFSET_MM[f.t] ?? 0.56;
@@ -916,23 +1086,23 @@ export class FormicariumScene {
             if (entry.pickupAnim) {
               entry.pickupAnim.t += dt;
               if (entry.pickupAnim.t <= 0.12) {
-                entry.group.position.copy(entry.pickupAnim.startPos);
-                entry.group.quaternion.copy(entry.pickupAnim.startQuat);
+                entry.pos.copy(entry.pickupAnim.startPos);
+                entry.quat.copy(entry.pickupAnim.startQuat);
               } else {
                 const rawU = clamp((entry.pickupAnim.t - 0.12) / Math.max(0.01, entry.pickupAnim.dur - 0.12), 0, 1);
                 const u = rawU * rawU * rawU * (rawU * (rawU * 6 - 15) + 10);
-                entry.group.position.lerpVectors(entry.pickupAnim.startPos, this._tmpCarryPos, u);
-                entry.group.quaternion.slerpQuaternions(entry.pickupAnim.startQuat, this._tmpCarryQuat, u);
+                entry.pos.lerpVectors(entry.pickupAnim.startPos, this._tmpCarryPos, u);
+                entry.quat.slerpQuaternions(entry.pickupAnim.startQuat, this._tmpCarryQuat, u);
                 if (rawU >= 1) entry.pickupAnim = null;
               }
             } else {
-              entry.group.position.copy(this._tmpCarryPos);
-              entry.group.quaternion.copy(this._tmpCarryQuat);
+              entry.pos.copy(this._tmpCarryPos);
+              entry.quat.copy(this._tmpCarryQuat);
             }
           } else {
             entry.pickupAnim = null;
-            entry.group.position.copy(this._tmpRestPos);
-            entry.group.quaternion.copy(this._tmpRestQuat);
+            entry.pos.copy(this._tmpRestPos);
+            entry.quat.copy(this._tmpRestQuat);
           }
           entry.lastCarrierId = f.cb;
         } else if (entry.placeAnim) {
@@ -942,11 +1112,11 @@ export class FormicariumScene {
             if (this._tmpRestPos.y < pa.startPos.y - 0.65) {
               // Falling drop under gravity: damp smoothly downward without pinning back up to the jaw
               const k = Math.min(1, dt * 28);
-              entry.group.position.lerp(this._tmpRestPos, k);
-              entry.group.quaternion.slerp(this._tmpRestQuat, k);
-              if (entry.group.position.distanceTo(this._tmpRestPos) < 0.15 || pa.t >= 0.22) {
-                entry.group.position.copy(this._tmpRestPos);
-                entry.group.quaternion.copy(this._tmpRestQuat);
+              entry.pos.lerp(this._tmpRestPos, k);
+              entry.quat.slerp(this._tmpRestQuat, k);
+              if (entry.pos.distanceTo(this._tmpRestPos) < 0.15 || pa.t >= 0.22) {
+                entry.pos.copy(this._tmpRestPos);
+                entry.quat.copy(this._tmpRestQuat);
                 entry.placeAnim = null;
               }
             } else {
@@ -956,39 +1126,39 @@ export class FormicariumScene {
               const carrier = pa.carrierId !== null ? this.antRigs.get(pa.carrierId) : null;
               if (carrier && rawU < 1) {
                 carrier.rig.getMandibleCarryPose(dims.rx, this._tmpCarryPos, this._tmpCarryQuat);
-                entry.group.position.lerpVectors(this._tmpCarryPos, this._tmpRestPos, u);
-                entry.group.quaternion.slerpQuaternions(this._tmpCarryQuat, this._tmpRestQuat, u);
-                entry.group.position.y = Math.min(entry.group.position.y, Math.max(pa.startPos.y, this._tmpCarryPos.y));
+                entry.pos.lerpVectors(this._tmpCarryPos, this._tmpRestPos, u);
+                entry.quat.slerpQuaternions(this._tmpCarryQuat, this._tmpRestQuat, u);
+                entry.pos.y = Math.min(entry.pos.y, Math.max(pa.startPos.y, this._tmpCarryPos.y));
               } else {
-                entry.group.position.lerpVectors(pa.startPos, this._tmpRestPos, u);
-                entry.group.quaternion.slerpQuaternions(pa.startQuat, this._tmpRestQuat, u);
+                entry.pos.lerpVectors(pa.startPos, this._tmpRestPos, u);
+                entry.quat.slerpQuaternions(pa.startQuat, this._tmpRestQuat, u);
               }
               if (pa.t >= pa.dur) {
-                entry.group.position.copy(this._tmpRestPos);
-                entry.group.quaternion.copy(this._tmpRestQuat);
+                entry.pos.copy(this._tmpRestPos);
+                entry.quat.copy(this._tmpRestQuat);
                 entry.placeAnim = null;
               }
             }
           } else if (this._tmpRestPos.y < pa.startPos.y - 0.8) {
             // Mid-air / non-placed drop: fall naturally under gravity
             pa.vy -= 210 * dt;
-            const nextY = entry.group.position.y + pa.vy * dt;
+            const nextY = entry.pos.y + pa.vy * dt;
             const dropU = clamp(pa.t / 0.22, 0, 1);
-            entry.group.position.x = pa.startPos.x + (this._tmpRestPos.x - pa.startPos.x) * dropU;
-            entry.group.position.z = pa.startPos.z + (this._tmpRestPos.z - pa.startPos.z) * dropU;
-            entry.group.quaternion.slerpQuaternions(pa.startQuat, this._tmpRestQuat, dropU);
+            entry.pos.x = pa.startPos.x + (this._tmpRestPos.x - pa.startPos.x) * dropU;
+            entry.pos.z = pa.startPos.z + (this._tmpRestPos.z - pa.startPos.z) * dropU;
+            entry.quat.slerpQuaternions(pa.startQuat, this._tmpRestQuat, dropU);
             if (nextY <= this._tmpRestPos.y) {
-              entry.group.position.copy(this._tmpRestPos);
-              entry.group.quaternion.copy(this._tmpRestQuat);
+              entry.pos.copy(this._tmpRestPos);
+              entry.quat.copy(this._tmpRestQuat);
               entry.placeAnim = null;
             } else {
-              entry.group.position.y = nextY;
+              entry.pos.y = nextY;
             }
           } else {
             const rawU = clamp(pa.t / pa.dur, 0, 1);
             const u = rawU * rawU * (3 - 2 * rawU);
-            entry.group.position.lerpVectors(pa.startPos, this._tmpRestPos, u);
-            entry.group.quaternion.slerpQuaternions(pa.startQuat, this._tmpRestQuat, u);
+            entry.pos.lerpVectors(pa.startPos, this._tmpRestPos, u);
+            entry.quat.slerpQuaternions(pa.startQuat, this._tmpRestQuat, u);
             if (rawU >= 1) entry.placeAnim = null;
           }
         } else if (entry.fall) {
@@ -1005,28 +1175,28 @@ export class FormicariumScene {
               entry.fall = null;
             }
           }
-          entry.group.position.set(
+          entry.pos.set(
             this._tmpRestPos.x,
             (entry.fall ? entry.fall.y : groundY) + groundSeatY,
             zDepth
           );
           this._tmpRestEuler.set(0, entry.variant.restRotY, entry.fall ? entry.fall.rotZ : entry.variant.restRotZ);
-          entry.group.quaternion.setFromEuler(this._tmpRestEuler);
+          entry.quat.setFromEuler(this._tmpRestEuler);
         } else {
           // Smoothly damp uncarried solid food moving between SSE ticks (e.g. gravity drop)
-          const dMove = entry.group.position.distanceTo(this._tmpRestPos);
+          const dMove = entry.pos.distanceTo(this._tmpRestPos);
           if (this._hasSyncedFood && dMove > 0.01 && dMove < 10.0) {
             const k = Math.min(1, dt * 24);
-            entry.group.position.lerp(this._tmpRestPos, k);
+            entry.pos.lerp(this._tmpRestPos, k);
           } else {
-            entry.group.position.copy(this._tmpRestPos);
+            entry.pos.copy(this._tmpRestPos);
           }
-          entry.group.quaternion.copy(this._tmpRestQuat);
+          entry.quat.copy(this._tmpRestQuat);
         }
 
         entry.wasCarried = isCarried;
-        entry.lastWorldPos.copy(entry.group.position);
-        entry.lastWorldQuat.copy(entry.group.quaternion);
+        entry.lastWorldPos.copy(entry.pos);
+        entry.lastWorldQuat.copy(entry.quat);
       } else if (f.t === 'honey') {
         const s = 0.55 + Math.max(0.35, rawFrac) * 0.45;
         const honeyZ = Number.isFinite(f.z) ? f.z : entry.variant.zOff;
@@ -1068,12 +1238,67 @@ export class FormicariumScene {
 
     for (const [id, entry] of this.foodMeshes) {
       if (!alive.has(id)) {
-        this.entityRoot.remove(entry.group);
-        if (entry.type === 'water') {
-          entry.main.material.dispose();
-          if (entry.halo) entry.halo.material.dispose();
+        if (entry.isSolid) {
+          this._detachFoodFromBucket(entry);
+        } else {
+          this.entityRoot.remove(entry.group);
+          if (entry.type === 'water') {
+            entry.main.material.dispose();
+            if (entry.halo) entry.halo.material.dispose();
+          }
         }
         this.foodMeshes.delete(id);
+      }
+    }
+
+    for (const bucket of this._foodPools.values()) {
+      const entries = bucket.entries;
+      let anyWritten = bucket.dirty;
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        const px = e.pos.x;
+        const py = e.pos.y;
+        const pz = e.pos.z;
+        const qx = e.quat.x;
+        const qy = e.quat.y;
+        const qz = e.quat.z;
+        const qw = e.quat.w;
+        const sx = e.dims.rx;
+        const sy = e.dims.ry;
+        const sz = e.dims.rz;
+        if (
+          e.matrixDirty ||
+          e.matX !== px ||
+          e.matY !== py ||
+          e.matZ !== pz ||
+          e.matQx !== qx ||
+          e.matQy !== qy ||
+          e.matQz !== qz ||
+          e.matQw !== qw ||
+          e.matSx !== sx ||
+          e.matSy !== sy ||
+          e.matSz !== sz
+        ) {
+          this._tmpFoodScale.set(sx, sy, sz);
+          this._tmpFoodMatrix.compose(e.pos, e.quat, this._tmpFoodScale);
+          bucket.mesh.setMatrixAt(i, this._tmpFoodMatrix);
+          e.matX = px;
+          e.matY = py;
+          e.matZ = pz;
+          e.matQx = qx;
+          e.matQy = qy;
+          e.matQz = qz;
+          e.matQw = qw;
+          e.matSx = sx;
+          e.matSy = sy;
+          e.matSz = sz;
+          e.matrixDirty = false;
+          anyWritten = true;
+        }
+      }
+      if (anyWritten) {
+        bucket.mesh.instanceMatrix.needsUpdate = true;
+        bucket.dirty = false;
       }
     }
   }
@@ -1352,21 +1577,34 @@ export class FormicariumScene {
       const snapX = Math.round(targetX / texelW) * texelW;
       const snapY = Math.round(targetY / texelH) * texelH;
 
-      const sc = this.keyLight.shadow.camera;
-      sc.left = -spanW;
-      sc.right = spanW;
-      sc.top = spanH;
-      sc.bottom = -spanH;
-      sc.updateProjectionMatrix();
+      const cache = this._shadowCamCache;
+      if (
+        cache.spanW !== spanW ||
+        cache.spanH !== spanH ||
+        cache.snapX !== snapX ||
+        cache.snapY !== snapY
+      ) {
+        cache.spanW = spanW;
+        cache.spanH = spanH;
+        cache.snapX = snapX;
+        cache.snapY = snapY;
 
-      this.keyLight.target.position.set(snapX, snapY, 0);
-      this.keyLight.position.set(
-        snapX + this._keyOffset.x,
-        snapY + this._keyOffset.y,
-        this._keyOffset.z
-      );
-      this.keyLight.shadow.bias = -0.0004 / Math.sqrt(Math.max(1, cs.zoom));
-      this.keyLight.shadow.normalBias = 0.08 / Math.sqrt(Math.max(1, cs.zoom));
+        const sc = this.keyLight.shadow.camera;
+        sc.left = -spanW;
+        sc.right = spanW;
+        sc.top = spanH;
+        sc.bottom = -spanH;
+        sc.updateProjectionMatrix();
+
+        this.keyLight.target.position.set(snapX, snapY, 0);
+        this.keyLight.position.set(
+          snapX + this._keyOffset.x,
+          snapY + this._keyOffset.y,
+          this._keyOffset.z
+        );
+        this.keyLight.shadow.bias = -0.0004 / Math.sqrt(Math.max(1, cs.zoom));
+        this.keyLight.shadow.normalBias = 0.08 / Math.sqrt(Math.max(1, cs.zoom));
+      }
     }
   }
 
@@ -1489,6 +1727,13 @@ export class FormicariumScene {
   }
 
   dispose() {
+    for (const bucket of this._foodPools.values()) {
+      this.entityRoot.remove(bucket.mesh);
+      bucket.mesh.dispose();
+    }
+    this._foodPools.clear();
+    this._skyGrassMesh.geometry.dispose();
+    this._skyGrassMat.dispose();
     this.tunnelMesh.dispose();
     this.detritusLayer.dispose();
     this.waterDishObj.dispose();

@@ -1039,19 +1039,33 @@ export function createBorosilicateWaterDish() {
     for (const b of beads) b.dispose();
   }
 
-  function updateMeniscusCurve(innerW, timeSec) {
-    const pos = meniscusGeo.attributes.position;
+  const meniscusPos = meniscusGeo.attributes.position;
+  const meniscusBaseY = new Float32Array(meniscusPos.count);
+  const meniscusWaveX = new Float32Array(meniscusPos.count);
+  const meniscusWaveZ = new Float32Array(meniscusPos.count);
+  {
     const hw = 0.5;
     const hd = 3.1;
-    for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i);
-      const z = pos.getZ(i);
+    for (let i = 0; i < meniscusPos.count; i++) {
+      const x = meniscusPos.getX(i);
+      const z = meniscusPos.getZ(i);
       const edgeX = Math.pow(Math.min(1, Math.abs(x) / hw), 4.0);
       const edgeZ = Math.pow(Math.min(1, Math.abs(z) / hd), 3.6);
-      // Capillary climb against left cotton pad and glass walls
       const cottonClimb = Math.max(0, 1.0 - Math.abs(x + 0.14) / 0.18) * 0.22;
-      const wave = Math.sin(timeSec * 1.5 + x * 6.0 + z * 0.8) * 0.024;
-      pos.setY(i, (edgeX * 0.18 + edgeZ * 0.24 + cottonClimb) + wave);
+      meniscusBaseY[i] = edgeX * 0.18 + edgeZ * 0.24 + cottonClimb;
+      meniscusWaveX[i] = x * 6.0;
+      meniscusWaveZ[i] = z * 0.8;
+    }
+  }
+  let lastMeniscusUpdateSec = -1;
+
+  function updateMeniscusCurve(timeSec) {
+    if (lastMeniscusUpdateSec >= 0 && timeSec - lastMeniscusUpdateSec < 0.066) return;
+    lastMeniscusUpdateSec = timeSec;
+    const pos = meniscusGeo.attributes.position;
+    const t = timeSec * 1.5;
+    for (let i = 0; i < pos.count; i++) {
+      pos.setY(i, meniscusBaseY[i] + Math.sin(t + meniscusWaveX[i] + meniscusWaveZ[i]) * 0.024);
     }
     pos.needsUpdate = true;
     meniscusGeo.computeVertexNormals();
@@ -1100,7 +1114,7 @@ export function createBorosilicateWaterDish() {
 
         meniscusMesh.scale.set(innerW, 1, 1);
         meniscusMesh.position.set(0, 0.76 + waterH, 0);
-        updateMeniscusCurve(innerW, timeSec);
+        updateMeniscusCurve(timeSec);
 
         if (rippleAge < 1.25) {
           rippleAge += dt;

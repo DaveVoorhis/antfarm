@@ -42,22 +42,32 @@ function valueNoise(x, y, seed) {
  *   128..191-> Warm terracotta clay-loam
  *   192..255-> River gravel / slate stone tones
  */
+export const VARIANT_RGB_LUT = new Float32Array(256 * 3);
+for (let i = 0; i < 256; i++) {
+  let r;
+  let g;
+  let b;
+  if (i < 64) {
+    const t = i / 63;
+    r = lerp(184, 224, t); g = lerp(148, 194, t); b = lerp(103, 146, t);
+  } else if (i < 128) {
+    const t = (i - 64) / 63;
+    r = lerp(122, 168, t); g = lerp(84, 121, t); b = lerp(52, 79, t);
+  } else if (i < 192) {
+    const t = (i - 128) / 63;
+    r = lerp(108, 148, t); g = lerp(64, 92, t); b = lerp(44, 63, t);
+  } else {
+    const t = (i - 192) / 63;
+    r = lerp(96, 152, t); g = lerp(92, 143, t); b = lerp(86, 132, t);
+  }
+  VARIANT_RGB_LUT[i * 3] = r;
+  VARIANT_RGB_LUT[i * 3 + 1] = g;
+  VARIANT_RGB_LUT[i * 3 + 2] = b;
+}
+
 export function variantBaseRGB(variant) {
-  const v = Math.max(0, Math.min(255, variant));
-  if (v < 64) {
-    const t = v / 63;
-    return [lerp(184, 224, t), lerp(148, 194, t), lerp(103, 146, t)];
-  }
-  if (v < 128) {
-    const t = (v - 64) / 63;
-    return [lerp(122, 168, t), lerp(84, 121, t), lerp(52, 79, t)];
-  }
-  if (v < 192) {
-    const t = (v - 128) / 63;
-    return [lerp(108, 148, t), lerp(64, 92, t), lerp(44, 63, t)];
-  }
-  const t = (v - 192) / 63;
-  return [lerp(96, 152, t), lerp(92, 143, t), lerp(86, 132, t)];
+  const v = Math.max(0, Math.min(255, variant | 0)) * 3;
+  return [VARIANT_RGB_LUT[v], VARIANT_RGB_LUT[v + 1], VARIANT_RGB_LUT[v + 2]];
 }
 
 /**

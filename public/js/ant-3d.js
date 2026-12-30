@@ -1019,10 +1019,20 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
   cargoMeshes[CARRY.LARVA].scale.setScalar(0.24);
   cargoMeshes[CARRY.PUPA].scale.setScalar(0.22);
   cargoMeshes[CARRY.CORPSE].scale.setScalar(1.0);
-  for (const m of Object.values(cargoMeshes)) {
-    m.visible = false;
-    cargoGroup.add(m);
-  }
+  const cargoMeshList = Object.entries(cargoMeshes).map(([k, mesh]) => {
+    const kNum = Number(k);
+    mesh.visible = false;
+    cargoGroup.add(mesh);
+    return {
+      kNum,
+      mesh,
+      isFoodPiece:
+        kNum === CARRY.SEED ||
+        kNum === CARRY.PROTEIN ||
+        kNum === CARRY.BREAD ||
+        kNum === CARRY.CHAFF,
+    };
+  });
 
   const dropletMesh = new THREE.Mesh(assets.geo.droplet, assets.mat.droplet);
   dropletMesh.scale.setScalar(0.095);
@@ -1078,6 +1088,14 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
   let lastPa = -1;
   let paElapsed = 0;
   let lastLp = null;
+  let deadPosed = false;
+  let lastDeadX = NaN;
+  let lastDeadY = NaN;
+  let lastDeadZ = NaN;
+  let lastDeadA = NaN;
+  let lastDeadFl = undefined;
+  let legsAtRestPose = false;
+  let legsRestMacro = true;
 
   function setDetailLevel(isMacro) {
     if (isMacro === currentMacro) return;
@@ -1107,6 +1125,40 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
   }
 
   function update(ant, timeSec, hasExternalFoodCargo = false, carriedFoodDims = null, suppressOwnDroplet = false) {
+    if (isDead && deadPosed) {
+      const deadX = ant.x;
+      const deadY = ant.y;
+      const deadZ = clamp(ant.z ?? 0, -4.4, 4.4);
+      const deadA = ant.a || 0;
+      if (
+        deadX !== lastDeadX ||
+        deadY !== lastDeadY ||
+        deadZ !== lastDeadZ ||
+        deadA !== lastDeadA ||
+        ant.fl !== lastDeadFl
+      ) {
+        let deadFl;
+        if (ant.fl === 0 || ant.fl === 1) {
+          deadFl = ant.fl === 1;
+        } else {
+          const cosA = Math.cos(deadA);
+          deadFl = facingLeftById.get(ant.id) ?? cosA < 0;
+          if (cosA < -0.14) deadFl = true;
+          else if (cosA > 0.14) deadFl = false;
+        }
+        facingLeftById.set(ant.id, deadFl);
+        const deadRoll = deadFl ? wrapAngleLocal(deadA - Math.PI) : deadA;
+        root.position.set(deadX - 160, 105 - deadY, deadZ);
+        root.rotation.set(0, 0, -deadRoll);
+        lastDeadX = deadX;
+        lastDeadY = deadY;
+        lastDeadZ = deadZ;
+        lastDeadA = deadA;
+        lastDeadFl = ant.fl;
+      }
+      return;
+    }
+
     const dt = lastTimeSec === null ? 0.016 : clamp(timeSec - lastTimeSec, 0.001, 0.1);
     lastTimeSec = timeSec;
     const angle = ant.a || 0;
@@ -1219,17 +1271,30 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
       yawThorax = 0;
       yawHead = 0;
       yawGaster = 0;
-      visStateById.set(ant.id, {
-        yaw: facingLeft ? Math.PI : 0,
-        roll: simRoll,
-        fl: facingLeft,
-        surfBlend: ant.sf || 0,
-        localTurn: null,
-        prevX: ant.x,
-        prevY: ant.y,
-        prevZ: ant.z ?? 0,
-        travelYaw: 0,
-      });
+      let vis = visStateById.get(ant.id);
+      if (vis) {
+        vis.yaw = facingLeft ? Math.PI : 0;
+        vis.roll = simRoll;
+        vis.fl = facingLeft;
+        vis.surfBlend = ant.sf || 0;
+        vis.localTurn = null;
+        vis.prevX = ant.x;
+        vis.prevY = ant.y;
+        vis.prevZ = ant.z ?? 0;
+        vis.travelYaw = 0;
+      } else {
+        visStateById.set(ant.id, {
+          yaw: facingLeft ? Math.PI : 0,
+          roll: simRoll,
+          fl: facingLeft,
+          surfBlend: ant.sf || 0,
+          localTurn: null,
+          prevX: ant.x,
+          prevY: ant.y,
+          prevZ: ant.z ?? 0,
+          travelYaw: 0,
+        });
+      }
     } else {
       const cached = turnCacheById.get(ant.id);
       if (cached) {
@@ -1548,87 +1613,92 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     const SWING = 0.38;
     const DUTY = 0.62;
     const isDigging = !isDead && ant.st === 'EXCAVATE_DIG';
+    const isAtRestLegs = !isDead && !isMoving && !isDigging && !isGrooming;
 
-    for (let legIdx = 0; legIdx < legs.length; legIdx++) {
-      const leg = legs[legIdx];
-      const l = leg.def;
-      leg.pS.set(l.coxa[0] * 0.85, l.coxa[1] + 0.02, l.coxa[2] * 0.85);
-      leg.pC.set(l.coxa[0], l.coxa[1], l.coxa[2]);
+    if (!isAtRestLegs || !legsAtRestPose || legsRestMacro !== currentMacro) {
+      for (let legIdx = 0; legIdx < legs.length; legIdx++) {
+        const leg = legs[legIdx];
+        const l = leg.def;
+        leg.pS.set(l.coxa[0] * 0.85, l.coxa[1] + 0.02, l.coxa[2] * 0.85);
+        leg.pC.set(l.coxa[0], l.coxa[1], l.coxa[2]);
 
-      if (isDead) {
-        leg.pK.set(l.coxa[0] + (l.foot[0] - l.coxa[0]) * 0.32, l.coxa[1] + 0.30, l.coxa[2] + l.side * 0.14);
-        leg.pF.set(leg.pK.x - (l.foot[0] - l.coxa[0]) * 0.16, leg.pK.y - 0.22, leg.pK.z * 0.85);
-        leg.pT.copy(leg.pF);
-        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
-        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
-        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
-        leg.tibiaBris.visible = false;
-        leg.tarsus.visible = false;
-        leg.kneeCap.position.copy(leg.pK);
-      } else if (isDigging && (legIdx === 0 || legIdx === 1)) {
-        const rakePhase = timeSec * 11.0 + ant.id * 1.9 + legIdx * Math.PI;
-        const rake = Math.sin(rakePhase);
-        const rakeLift = Math.max(0, Math.cos(rakePhase));
-        leg.pK.set(l.knee[0] + 0.08 + rake * 0.06, l.knee[1] + rakeLift * 0.08, l.knee[2] * 0.72);
-        leg.pF.set(l.foot[0] + 0.04 + rake * 0.14, l.foot[1] + 0.18 + rakeLift * 0.12, l.foot[2] * 0.55);
-        leg.pT.set(l.tarsus[0] + rake * 0.16, leg.pF.y - 0.04, leg.pF.z * 0.92);
-        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
-        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
-        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
-        if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
-        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
-        leg.kneeCap.position.copy(leg.pK);
-      } else if (isGrooming && legIdx === groomIdx) {
-        leg.pK.set(l.knee[0] + 0.10, l.knee[1] + 0.16 - groomStroke * 0.04, l.knee[2] * 0.7);
-        leg.pF.set(l.foot[0] + 0.06 + groomStroke * 0.14, 0.16 - groomStroke * 0.14, l.side * 0.22);
-        leg.pT.set(leg.pF.x + 0.07, leg.pF.y - 0.04, leg.pF.z * 0.85);
-        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
-        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
-        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
-        if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
-        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
-        leg.kneeCap.position.copy(leg.pK);
-      } else if (!isMoving) {
-        leg.pK.set(l.knee[0], l.knee[1], l.knee[2]);
-        leg.pF.set(l.foot[0], l.foot[1], l.foot[2]);
-        leg.pT.set(l.tarsus[0], l.tarsus[1], l.tarsus[2]);
-        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
-        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
-        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
-        if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
-        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
-        leg.kneeCap.position.copy(leg.pK);
-      } else {
-        const u = (((gaitFreq + l.phaseOff) / (Math.PI * 2)) % 1 + 1) % 1;
-        let stridePos;
-        let lift;
-        if (u < SWING) {
-          const s = u / SWING;
-          stridePos = -1 + 2 * smoothstep(s);
-          lift = Math.sin(s * Math.PI) * (alarmed ? 0.115 : 0.088);
+        if (isDead) {
+          leg.pK.set(l.coxa[0] + (l.foot[0] - l.coxa[0]) * 0.32, l.coxa[1] + 0.30, l.coxa[2] + l.side * 0.14);
+          leg.pF.set(leg.pK.x - (l.foot[0] - l.coxa[0]) * 0.16, leg.pK.y - 0.22, leg.pK.z * 0.85);
+          leg.pT.copy(leg.pF);
+          orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
+          orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
+          orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
+          leg.tibiaBris.visible = false;
+          leg.tarsus.visible = false;
+          leg.kneeCap.position.copy(leg.pK);
+        } else if (isDigging && (legIdx === 0 || legIdx === 1)) {
+          const rakePhase = timeSec * 11.0 + ant.id * 1.9 + legIdx * Math.PI;
+          const rake = Math.sin(rakePhase);
+          const rakeLift = Math.max(0, Math.cos(rakePhase));
+          leg.pK.set(l.knee[0] + 0.08 + rake * 0.06, l.knee[1] + rakeLift * 0.08, l.knee[2] * 0.72);
+          leg.pF.set(l.foot[0] + 0.04 + rake * 0.14, l.foot[1] + 0.18 + rakeLift * 0.12, l.foot[2] * 0.55);
+          leg.pT.set(l.tarsus[0] + rake * 0.16, leg.pF.y - 0.04, leg.pF.z * 0.92);
+          orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
+          orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
+          orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
+          if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
+          orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
+          leg.kneeCap.position.copy(leg.pK);
+        } else if (isGrooming && legIdx === groomIdx) {
+          leg.pK.set(l.knee[0] + 0.10, l.knee[1] + 0.16 - groomStroke * 0.04, l.knee[2] * 0.7);
+          leg.pF.set(l.foot[0] + 0.06 + groomStroke * 0.14, 0.16 - groomStroke * 0.14, l.side * 0.22);
+          leg.pT.set(leg.pF.x + 0.07, leg.pF.y - 0.04, leg.pF.z * 0.85);
+          orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
+          orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
+          orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
+          if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
+          orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
+          leg.kneeCap.position.copy(leg.pK);
+        } else if (!isMoving) {
+          leg.pK.set(l.knee[0], l.knee[1], l.knee[2]);
+          leg.pF.set(l.foot[0], l.foot[1], l.foot[2]);
+          leg.pT.set(l.tarsus[0], l.tarsus[1], l.tarsus[2]);
+          orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
+          orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
+          orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
+          if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
+          orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
+          leg.kneeCap.position.copy(leg.pK);
         } else {
-          const s = (u - SWING) / DUTY;
-          stridePos = 1 - 2 * s;
-          lift = 0;
+          const u = (((gaitFreq + l.phaseOff) / (Math.PI * 2)) % 1 + 1) % 1;
+          let stridePos;
+          let lift;
+          if (u < SWING) {
+            const s = u / SWING;
+            stridePos = -1 + 2 * smoothstep(s);
+            lift = Math.sin(s * Math.PI) * (alarmed ? 0.115 : 0.088);
+          } else {
+            const s = (u - SWING) / DUTY;
+            stridePos = 1 - 2 * s;
+            lift = 0;
+          }
+          const isOuter = activeTurning && turnYawDir !== 0 && l.side * turnYawDir > 0;
+          const halfSpan = 0.44 * sizeMM;
+          const turnRatio = activeTurning ? clamp((activeTurnR - halfSpan) / (activeTurnR + halfSpan), activeTurnR < halfSpan * 0.85 ? 0.0 : 0.14, 0.72) : 1.0;
+          const strideScale = activeTurning && turnYawDir !== 0 ? (isOuter ? 1.0 : turnRatio) : 1.0;
+          const latGain = activeTurning && turnYawDir !== 0 ? clamp(halfSpan / (activeTurnR + halfSpan), 0.15, 0.50) : 0;
+          const pairBias = legIdx < 2 ? -1 : legIdx >= 4 ? 1 : 0;
+          const sx = stridePos * l.stride * strideScale;
+          const sz = activeTurning ? stridePos * 0.12 * latGain * (pairBias !== 0 ? pairBias * turnYawDir : l.side * 0.35) : 0;
+          leg.pK.set(l.knee[0] + sx * 0.45, l.knee[1] + lift * 0.55, l.knee[2] + sz * 0.5);
+          leg.pF.set(l.foot[0] + sx, l.foot[1] + lift, l.foot[2] + sz);
+          leg.pT.set(l.tarsus[0] + sx, l.tarsus[1], l.tarsus[2] + sz);
+          orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
+          orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
+          orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
+          if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
+          orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
+          leg.kneeCap.position.copy(leg.pK);
         }
-        const isOuter = activeTurning && turnYawDir !== 0 && l.side * turnYawDir > 0;
-        const halfSpan = 0.44 * sizeMM;
-        const turnRatio = activeTurning ? clamp((activeTurnR - halfSpan) / (activeTurnR + halfSpan), activeTurnR < halfSpan * 0.85 ? 0.0 : 0.14, 0.72) : 1.0;
-        const strideScale = activeTurning && turnYawDir !== 0 ? (isOuter ? 1.0 : turnRatio) : 1.0;
-        const latGain = activeTurning && turnYawDir !== 0 ? clamp(halfSpan / (activeTurnR + halfSpan), 0.15, 0.50) : 0;
-        const pairBias = legIdx < 2 ? -1 : legIdx >= 4 ? 1 : 0;
-        const sx = stridePos * l.stride * strideScale;
-        const sz = activeTurning ? stridePos * 0.12 * latGain * (pairBias !== 0 ? pairBias * turnYawDir : l.side * 0.35) : 0;
-        leg.pK.set(l.knee[0] + sx * 0.45, l.knee[1] + lift * 0.55, l.knee[2] + sz * 0.5);
-        leg.pF.set(l.foot[0] + sx, l.foot[1] + lift, l.foot[2] + sz);
-        leg.pT.set(l.tarsus[0] + sx, l.tarsus[1], l.tarsus[2] + sz);
-        orientAnatomicalLimb(leg.coxa, leg.pS, leg.pC, 0.043);
-        orientAnatomicalLimb(leg.femur, leg.pC, leg.pK, 0.037);
-        orientAnatomicalLimb(leg.tibia, leg.pK, leg.pF, 0.0235);
-        if (currentMacro) orientUniformLimb(leg.tibiaBris, leg.pK, leg.pF);
-        orientAnatomicalLimb(leg.tarsus, leg.pF, leg.pT, 0.0175);
-        leg.kneeCap.position.copy(leg.pK);
       }
+      legsAtRestPose = isAtRestLegs;
+      legsRestMacro = currentMacro;
     }
 
     // Mandibles dynamic aperture (right-handed R_y: negative opens outward, positive closes inward)
@@ -1755,15 +1825,10 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
     }
 
     // 3D Carried cargo & trophallaxis droplet
-    for (const [key, mesh] of Object.entries(cargoMeshes)) {
-      const kNum = Number(key);
-      const suppressed =
-        hasExternalFoodCargo &&
-        (kNum === CARRY.SEED ||
-          kNum === CARRY.PROTEIN ||
-          kNum === CARRY.BREAD ||
-          kNum === CARRY.CHAFF);
-      mesh.visible = !isDead && !suppressed && kNum === (ant.ca || CARRY.NONE);
+    const ca = ant.ca || CARRY.NONE;
+    for (let i = 0; i < cargoMeshList.length; i++) {
+      const item = cargoMeshList[i];
+      item.mesh.visible = !isDead && !(hasExternalFoodCargo && item.isFoodPiece) && item.kNum === ca;
     }
     if (!isDead && ant.ca === CARRY.SOIL) {
       const v = ant.cm || 28;
@@ -1774,6 +1839,14 @@ export function createAntRig(caste, isCallow = false, isDead = false) {
       }
     }
     dropletMesh.visible = !isDead && !suppressOwnDroplet && ant.st === 'TROPHALLAXIS' && ant.tfr !== 2;
+    if (isDead) {
+      deadPosed = true;
+      lastDeadX = ant.x;
+      lastDeadY = ant.y;
+      lastDeadZ = renderZ;
+      lastDeadA = angle;
+      lastDeadFl = ant.fl;
+    }
   }
 
   function dispose() {

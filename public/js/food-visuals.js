@@ -23,8 +23,20 @@ export function getFoodMassScale(mass, maxMass) {
   return Math.cbrt(Math.max(0.05, frac));
 }
 
+const variantCacheByType = new Map();
+const MAX_VARIANT_CACHE_PER_TYPE = 4096;
+
 export function getFoodVisualVariant(type, id = 0) {
   const intId = id | 0;
+  const cacheKey = type || 'default';
+  let typeCache = variantCacheByType.get(cacheKey);
+  if (!typeCache) {
+    typeCache = new Map();
+    variantCacheByType.set(cacheKey, typeCache);
+  }
+  const cached = typeCache.get(intId);
+  if (cached !== undefined) return cached;
+
   const u0 = hashUnit(intId + 17);
   const u1 = hashUnit(intId * 3 + 53);
   const u2 = hashUnit(intId * 7 + 97);
@@ -32,10 +44,11 @@ export function getFoodVisualVariant(type, id = 0) {
   const u4 = hashUnit(intId * 13 + 173);
   const u5 = hashUnit(intId * 17 + 211);
 
+  let variant;
   if (type === 'seeds') {
     const isOat = Math.abs(intId) % 3 === 0;
     if (isOat) {
-      return {
+      variant = Object.freeze({
         subtype: 'oat',
         baseRx: 1.04 + u0 * (1.18 - 1.04),
         baseRy: 0.50 + u1 * (0.56 - 0.50),
@@ -44,22 +57,21 @@ export function getFoodVisualVariant(type, id = 0) {
         restRotZ: -0.12 + u4 * 0.24,
         zOff: -1.2 + u5 * 3.2,
         storedZOff: 1.3 + u5 * 1.0,
-      };
+      });
+    } else {
+      variant = Object.freeze({
+        subtype: 'millet',
+        baseRx: 0.86 + u0 * (1.00 - 0.86),
+        baseRy: 0.55 + u1 * (0.62 - 0.55),
+        baseRz: 0.58 + u2 * (0.66 - 0.58),
+        restRotY: -0.55 + u3 * 1.1,
+        restRotZ: -0.12 + u4 * 0.24,
+        zOff: -1.2 + u5 * 3.2,
+        storedZOff: 1.3 + u5 * 1.0,
+      });
     }
-    return {
-      subtype: 'millet',
-      baseRx: 0.86 + u0 * (1.00 - 0.86),
-      baseRy: 0.55 + u1 * (0.62 - 0.55),
-      baseRz: 0.58 + u2 * (0.66 - 0.58),
-      restRotY: -0.55 + u3 * 1.1,
-      restRotZ: -0.12 + u4 * 0.24,
-      zOff: -1.2 + u5 * 3.2,
-      storedZOff: 1.3 + u5 * 1.0,
-    };
-  }
-
-  if (type === 'protein') {
-    return {
+  } else if (type === 'protein') {
+    variant = Object.freeze({
       subtype: 'protein',
       baseRx: 0.96 + u0 * (1.16 - 0.96),
       baseRy: 0.56 + u1 * (0.65 - 0.56),
@@ -68,11 +80,9 @@ export function getFoodVisualVariant(type, id = 0) {
       restRotZ: -0.13 + u4 * 0.26,
       zOff: -1.2 + u5 * 3.2,
       storedZOff: 1.3 + u5 * 1.0,
-    };
-  }
-
-  if (type === 'bread') {
-    return {
+    });
+  } else if (type === 'bread') {
+    variant = Object.freeze({
       subtype: 'bread',
       baseRx: 0.78 + u0 * 0.16,
       baseRy: 0.44 + u1 * 0.08,
@@ -81,11 +91,9 @@ export function getFoodVisualVariant(type, id = 0) {
       restRotZ: -0.10 + u4 * 0.20,
       zOff: -1.0 + u5 * 2.8,
       storedZOff: 1.3 + u5 * 1.0,
-    };
-  }
-
-  if (type === 'chaff') {
-    return {
+    });
+  } else if (type === 'chaff') {
+    variant = Object.freeze({
       subtype: 'chaff',
       baseRx: 0.86 + u0 * 0.20,
       baseRy: 0.22 + u1 * 0.06,
@@ -94,19 +102,25 @@ export function getFoodVisualVariant(type, id = 0) {
       restRotZ: -0.16 + u4 * 0.32,
       zOff: -1.4 + u5 * 3.4,
       storedZOff: 1.2 + u5 * 1.2,
-    };
+    });
+  } else {
+    variant = Object.freeze({
+      subtype: type || 'default',
+      baseRx: 1.0,
+      baseRy: 1.0,
+      baseRz: 1.0,
+      restRotY: 0,
+      restRotZ: 0,
+      zOff: -1.2 + u5 * 2.4,
+      storedZOff: 1.3 + u5 * 1.0,
+    });
   }
 
-  return {
-    subtype: type || 'default',
-    baseRx: 1.0,
-    baseRy: 1.0,
-    baseRz: 1.0,
-    restRotY: 0,
-    restRotZ: 0,
-    zOff: -1.2 + u5 * 2.4,
-    storedZOff: 1.3 + u5 * 1.0,
-  };
+  if (typeCache.size >= MAX_VARIANT_CACHE_PER_TYPE) {
+    typeCache.clear();
+  }
+  typeCache.set(intId, variant);
+  return variant;
 }
 
 export function getFoodDimensionsMM(type, id, mass, maxMass) {

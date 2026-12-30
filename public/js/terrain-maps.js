@@ -1,4 +1,4 @@
-import { TEX_W, TEX_H, generateMineralTextures, variantBaseRGB } from './textures.js';
+import { TEX_W, TEX_H, generateMineralTextures, VARIANT_RGB_LUT } from './textures.js';
 
 const SOIL = {
   AIR: 0,
@@ -96,6 +96,10 @@ export class TerrainMaps {
     this.backNormalCanvas = bn.canvas;
     this._bnCtx = bn.ctx;
     this._bnImg = bn.img;
+    this._alphaSrc = new Uint8Array(TEX_W * TEX_H);
+    this._alphaDst = new Uint8Array(TEX_W * TEX_H);
+    this._aoHoriz = new Float32Array((gridW + 2) * (gridH + 6));
+    this._aoGrid = new Float32Array((gridW + 2) * (gridH + 2));
   }
 
   setEntranceX(entranceX) {
@@ -340,8 +344,13 @@ export class TerrainMaps {
     const py1 = Math.min(TEX_H - 2, gy1 * this.scaleY + 1);
     const w = px1 - px0 + 1;
     const h = py1 - py0 + 1;
-    let src = new Uint8Array(w * h);
-    let dst = new Uint8Array(w * h);
+    const size = w * h;
+    if (!this._alphaSrc || this._alphaSrc.length < size) {
+      this._alphaSrc = new Uint8Array(size);
+      this._alphaDst = new Uint8Array(size);
+    }
+    let src = this._alphaSrc;
+    let dst = this._alphaDst;
 
     for (let y = 0; y < h; y++) {
       const row = (py0 + y) * TEX_W;
@@ -494,6 +503,72 @@ export class TerrainMaps {
       backTopGy[gx - btStart] = sum / 16 + 0.35 + this.openMouthDip[gx];
     }
 
+    // Separable 2-pass 5x5 Gaussian back-wall AO over [gx0..gx1+1] x [gy0..gy1+1]
+    const aoW = gx1 - gx0 + 2;
+    const aoH = gy1 - gy0 + 2;
+    const aoHorizH = aoH + 4;
+    if (this._aoHoriz.length < aoW * aoHorizH) {
+      this._aoHoriz = new Float32Array(aoW * aoHorizH);
+    }
+    if (this._aoGrid.length < aoW * aoH) {
+      this._aoGrid = new Float32Array(aoW * aoH);
+    }
+    const aoHoriz = this._aoHoriz;
+    const aoGrid = this._aoGrid;
+    const soilType = this.soilType;
+    const gridH = this.gridH;
+    for (let hy = 0; hy < aoHorizH; hy++) {
+      const sgy = gy0 - 2 + hy;
+      const hRow = hy * aoW;
+      if (sgy < 0) {
+        aoHoriz.fill(0, hRow, hRow + aoW);
+      } else if (sgy >= gridH) {
+        aoHoriz.fill(16, hRow, hRow + aoW);
+      } else {
+        const sRow = sgy * w;
+        for (let hx = 0; hx < aoW; hx++) {
+          const sgx = gx0 + hx;
+          let sum = 0;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = sgx + dx;
+            const solid = nx < 0 || nx >= w || soilType[sRow + nx] !== SOIL.AIR;
+            if (solid) sum += AO_W[dx + 2];
+          }
+          aoHoriz[hRow + hx] = sum;
+        }
+      }
+    }
+    for (let ly = 0; ly < aoH; ly++) {
+      const gyA = gy0 + ly;
+      const outRow = ly * aoW;
+      const r0 = ly * aoW;
+      const r1 = r0 + aoW;
+      const r2 = r1 + aoW;
+      const r3 = r2 + aoW;
+      const r4 = r3 + aoW;
+      const inBoundsY = gyA >= 0 && gyA < gridH;
+      const sRow = inBoundsY ? gyA * w : 0;
+      const sRow1 = gyA + 1 < gridH ? (gyA + 1) * w : -1;
+      const sRow2 = gyA + 2 < gridH ? (gyA + 2) * w : -1;
+      for (let lx = 0; lx < aoW; lx++) {
+        const gxA = gx0 + lx;
+        const occ = (
+          aoHoriz[r0 + lx] * 1.32 +
+          aoHoriz[r1 + lx] * 5.28 +
+          aoHoriz[r2 + lx] * 6.0 +
+          aoHoriz[r3 + lx] * 2.48 +
+          aoHoriz[r4 + lx] * 0.62
+        ) / 256;
+        let nearFloor = 0;
+        if (inBoundsY && gxA >= 0 && gxA < w && soilType[sRow + gxA] === SOIL.AIR) {
+          if (sRow1 < 0 || soilType[sRow1 + gxA] !== SOIL.AIR) nearFloor = 0.14;
+          else if (sRow2 < 0 || soilType[sRow2 + gxA] !== SOIL.AIR) nearFloor = 0.08;
+        }
+        const v = 0.90 - occ * 0.46 + nearFloor;
+        aoGrid[outRow + lx] = v < 0.42 ? 0.42 : v > 1.08 ? 1.08 : v;
+      }
+    }
+
     for (let gy = gy0; gy <= gy1; gy++) {
       const pyBase = gy * 2;
       const depthBelowRef = gy * 0.5;
@@ -529,10 +604,11 @@ export class TerrainMaps {
         } else {
           const m = this._sampleMoisture(gx, gy);
           const wetBack = 1.0 - m * 0.30;
-          const aoC = this._sampleBackAO(gx, gy);
-          const aoR = this._sampleBackAO(gx + 1, gy);
-          const aoD = this._sampleBackAO(gx, gy + 1);
-          const aoRD = this._sampleBackAO(gx + 1, gy + 1);
+          const aoIdx = (gy - gy0) * aoW + (gx - gx0);
+          const aoC = aoGrid[aoIdx];
+          const aoR = aoGrid[aoIdx + 1];
+          const aoD = aoGrid[aoIdx + aoW];
+          const aoRD = aoGrid[aoIdx + aoW + 1];
 
           for (let sy = 0; sy < 2; sy++) {
             const py = pyBase + sy;
@@ -687,7 +763,10 @@ export class TerrainMaps {
               }
             }
           }
-          const [sbr, sbg, sbb] = variantBaseRGB(soilFallbackVar);
+          const sfo = soilFallbackVar * 3;
+          const sbr = VARIANT_RGB_LUT[sfo];
+          const sbg = VARIANT_RGB_LUT[sfo + 1];
+          const sbb = VARIANT_RGB_LUT[sfo + 2];
           const soilRoughByte = clampByte(238 * (1 - wetT) + 86 * wetT);
           const sp00 = this._sampleStoneCornerPresence(gx, gy);
           const sp10 = this._sampleStoneCornerPresence(gx + 1, gy);
@@ -737,7 +816,10 @@ export class TerrainMaps {
         }
 
         // Solid SAND / LOAM / CLAY / SPOIL with organic horizontal strata blending & smooth stone borders
-        let [br, bg, bb] = variantBaseRGB(variant);
+        const vo = variant * 3;
+        let br = VARIANT_RGB_LUT[vo];
+        let bg = VARIANT_RGB_LUT[vo + 1];
+        let bb = VARIANT_RGB_LUT[vo + 2];
         if (type === SOIL.SAND || type === SOIL.LOAM || type === SOIL.CLAY) {
           const checkAbove = gy > 2 ? this.soilType[(gy - 3) * w + gx] : type;
           const checkBelow = gy < this.gridH - 4 ? this.soilType[(gy + 3) * w + gx] : type;
@@ -751,10 +833,10 @@ export class TerrainMaps {
             nbVar = this.soilVariant[(gy + 3) * w + gx];
           }
           if (blendT > 0) {
-            const [nr, ng, nb] = variantBaseRGB(nbVar);
-            br = br * (1 - blendT) + nr * blendT;
-            bg = bg * (1 - blendT) + ng * blendT;
-            bb = bb * (1 - blendT) + nb * blendT;
+            const no = nbVar * 3;
+            br = br * (1 - blendT) + VARIANT_RGB_LUT[no] * blendT;
+            bg = bg * (1 - blendT) + VARIANT_RGB_LUT[no + 1] * blendT;
+            bb = bb * (1 - blendT) + VARIANT_RGB_LUT[no + 2] * blendT;
           }
           if (gy > 0 && this.soilType[(gy - 1) * w + gx] === SOIL.STONE) {
             bevel *= 0.72;

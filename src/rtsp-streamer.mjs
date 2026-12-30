@@ -415,6 +415,20 @@ async function readBodyBuffer(req, maxBytes) {
   return Buffer.concat(chunks, total);
 }
 
+async function readBodyIntoBuffer(req, targetBuf, expectedBytes) {
+  let offset = 0;
+  for await (const chunk of req) {
+    if (offset + chunk.length > expectedBytes) {
+      const err = new Error('Payload too large');
+      err.code = 'ETOOBIG';
+      throw err;
+    }
+    chunk.copy(targetBuf, offset);
+    offset += chunk.length;
+  }
+  return offset;
+}
+
 async function waitForAntfarmHealth(antfarmUrl, isStopping, timeoutMs = 60000) {
   const healthUrl = `${antfarmUrl}/api/health`;
   const deadline = Date.now() + timeoutMs;
@@ -499,6 +513,11 @@ export function createRtspStreamer(config, options = {}) {
   let restartingChrome = false;
   let ffmpegProc = null;
   let latestFrame = null;
+  const FRAME_RING_SIZE = 3;
+  const frameRing = Array.from({ length: FRAME_RING_SIZE }, () => Buffer.allocUnsafe(expectedFrameBytes));
+  let frameRingIdx = 0;
+  const inFlightBufs = new Set();
+  const fillingBufs = new Set();
   let lastFrameWallMs = 0;
   let framesReceived = 0;
   let framesWritten = 0;
@@ -603,6 +622,7 @@ export function createRtspStreamer(config, options = {}) {
       if (ffmpegProc === proc) {
         ffmpegProc = null;
         waitingDrain = false;
+        inFlightBufs.clear();
       }
       scheduleFfmpegRestart();
     });
@@ -611,6 +631,7 @@ export function createRtspStreamer(config, options = {}) {
       if (ffmpegProc === proc) {
         ffmpegProc = null;
         waitingDrain = false;
+        inFlightBufs.clear();
       }
       if (!stopping) {
         logger.warn(`[rtsp] ffmpeg exited (code=${code}, signal=${signal})`);
@@ -625,7 +646,11 @@ export function createRtspStreamer(config, options = {}) {
     if (ffmpegProc.stdin.destroyed || !ffmpegProc.stdin.writable) return;
     if (waitingDrain) return;
 
-    const ok = ffmpegProc.stdin.write(latestFrame);
+    const frameRef = latestFrame;
+    inFlightBufs.add(frameRef);
+    const ok = ffmpegProc.stdin.write(frameRef, () => {
+      inFlightBufs.delete(frameRef);
+    });
     framesWritten++;
     if (!ok) {
       waitingDrain = true;
@@ -842,16 +867,32 @@ export function createRtspStreamer(config, options = {}) {
           res.end(JSON.stringify({ error: `Unexpected frame height ${hParam}; expected ${config.height}` }));
           return;
         }
+        let targetBuf = null;
+        let isRingSlot = false;
+        for (let i = 0; i < FRAME_RING_SIZE; i++) {
+          const cand = frameRing[(frameRingIdx + i) % FRAME_RING_SIZE];
+          if (cand !== latestFrame && !inFlightBufs.has(cand) && !fillingBufs.has(cand)) {
+            targetBuf = cand;
+            frameRingIdx = (frameRingIdx + i + 1) % FRAME_RING_SIZE;
+            isRingSlot = true;
+            break;
+          }
+        }
+        if (!targetBuf) {
+          targetBuf = Buffer.allocUnsafe(expectedFrameBytes);
+        } else {
+          fillingBufs.add(targetBuf);
+        }
         try {
-          const buf = await readBodyBuffer(req, expectedFrameBytes);
-          if (buf.length !== expectedFrameBytes) {
+          const received = await readBodyIntoBuffer(req, targetBuf, expectedFrameBytes);
+          if (received !== expectedFrameBytes) {
             writeCorsHead(res, 400, { 'Content-Type': 'application/json' });
             res.end(
-              JSON.stringify({ error: `Expected ${expectedFrameBytes} RGBA bytes, got ${buf.length}` })
+              JSON.stringify({ error: `Expected ${expectedFrameBytes} RGBA bytes, got ${received}` })
             );
             return;
           }
-          handleFrameAccepted(buf);
+          handleFrameAccepted(targetBuf);
           writeCorsHead(res, 204);
           res.end();
         } catch (err) {
@@ -862,6 +903,8 @@ export function createRtspStreamer(config, options = {}) {
           }
           writeCorsHead(res, 500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Internal ingest error' }));
+        } finally {
+          if (isRingSlot) fillingBufs.delete(targetBuf);
         }
         return;
       }

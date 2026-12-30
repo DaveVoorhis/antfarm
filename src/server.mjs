@@ -2,7 +2,10 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const gzipAsync = promisify(zlib.gzip);
 import { FOOD_TYPE, SIM_DEFAULTS, WORLD, parseConfig } from './config.mjs';
 import { SimulationEngine } from './sim/engine.mjs';
 import { PersistenceManager } from './persistence.mjs';
@@ -29,7 +32,8 @@ const VALID_FOOD_TYPES = new Set([
   FOOD_TYPE.WATER,
 ]);
 const VALID_LIGHT_MODES = new Set(['auto', 'on', 'red', 'off']);
-const vendorGzipCache = new Map();
+const staticGzipCache = new Map();
+const MAX_STATIC_GZIP_CACHE = 64;
 
 function sendJson(res, status, obj) {
   const body = Buffer.from(JSON.stringify(obj), 'utf8');
@@ -107,9 +111,15 @@ export function createApp(options = {}) {
     lastBroadcastTick = engine.tickCount;
 
     const viewerCount = sseClients.size;
-    // Share the heavy entity serialization once per tick across all connected clients
-    const base = engine.getClientTickPayload(engine.terrainVersion, viewerCount, false);
+    // Share entity serialization once per tick across all connected clients
+    const fullBase = engine.getClientTickPayload(engine.terrainVersion, viewerCount, false);
+    const packVers = engine.getPackVersions();
     const events = engine.colony.events;
+    const latestTerrainVersion = engine.terrainVersion;
+
+    let fullBaseMsg = null;
+    let deltaBaseObj = null;
+    let deltaBaseMsg = null;
 
     for (const client of sseClients) {
       if (client.res.destroyed || client.res.writableEnded) {
@@ -119,18 +129,92 @@ export function createApp(options = {}) {
 
       const diffInfo = engine.getTerrainDiffsSince(client.lastTerrainVersion);
       const newEvents = events.filter((e) => e.id > client.lastEventId);
+      const hasDiffs = diffInfo.resync || diffInfo.diffs.length > 0;
+      const hasEvents = newEvents.length > 0;
 
-      const payload = {
-        ...base,
-        resyncTerrain: diffInfo.resync,
-        diffs: diffInfo.diffs.length > 0 ? diffInfo.diffs : undefined,
-        newEvents: newEvents.length > 0 ? newEvents : undefined,
-      };
+      let msg;
+      if (client.delta) {
+        const needFood = !client.sentInitial || client.lastFoodVer !== packVers.food;
+        const needBrood = !client.sentInitial || client.lastBroodVer !== packVers.brood;
+        const needCorpses = !client.sentInitial || client.lastCorpsesVer !== packVers.corpses;
+        const needChambers = !client.sentInitial || client.lastChambersVer !== packVers.chambers;
+
+        if (!hasDiffs && !hasEvents && !needFood && !needBrood && !needCorpses && !needChambers) {
+          if (deltaBaseMsg === null) {
+            if (deltaBaseObj === null) {
+              deltaBaseObj = {
+                t: fullBase.t,
+                simTimeSec: fullBase.simTimeSec,
+                tickCount: fullBase.tickCount,
+                terrainVersion: latestTerrainVersion,
+                resyncTerrain: false,
+                viewerCount: fullBase.viewerCount,
+                env: fullBase.env,
+                lastSavedWallMs: fullBase.lastSavedWallMs,
+                saveGeneration: fullBase.saveGeneration,
+                summary: fullBase.summary,
+                ants: fullBase.ants,
+                waterDish: fullBase.waterDish,
+              };
+            }
+            deltaBaseMsg = `data: ${JSON.stringify(deltaBaseObj)}\n\n`;
+          }
+          msg = deltaBaseMsg;
+        } else {
+          if (deltaBaseObj === null) {
+            deltaBaseObj = {
+              t: fullBase.t,
+              simTimeSec: fullBase.simTimeSec,
+              tickCount: fullBase.tickCount,
+              terrainVersion: latestTerrainVersion,
+              resyncTerrain: false,
+              viewerCount: fullBase.viewerCount,
+              env: fullBase.env,
+              lastSavedWallMs: fullBase.lastSavedWallMs,
+              saveGeneration: fullBase.saveGeneration,
+              summary: fullBase.summary,
+              ants: fullBase.ants,
+              waterDish: fullBase.waterDish,
+            };
+          }
+          const payload = {
+            ...deltaBaseObj,
+            resyncTerrain: diffInfo.resync,
+            diffs: diffInfo.diffs.length > 0 ? diffInfo.diffs : undefined,
+            newEvents: hasEvents ? newEvents : undefined,
+          };
+          if (needFood) payload.food = fullBase.food;
+          if (needBrood) payload.brood = fullBase.brood;
+          if (needCorpses) payload.corpses = fullBase.corpses;
+          if (needChambers) payload.chambers = fullBase.chambers;
+          msg = `data: ${JSON.stringify(payload)}\n\n`;
+        }
+      } else if (!hasDiffs && !hasEvents) {
+        if (fullBaseMsg === null) {
+          fullBaseMsg = `data: ${JSON.stringify(fullBase)}\n\n`;
+        }
+        msg = fullBaseMsg;
+      } else {
+        const payload = {
+          ...fullBase,
+          resyncTerrain: diffInfo.resync,
+          diffs: diffInfo.diffs.length > 0 ? diffInfo.diffs : undefined,
+          newEvents: hasEvents ? newEvents : undefined,
+        };
+        msg = `data: ${JSON.stringify(payload)}\n\n`;
+      }
 
       try {
-        client.res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        client.res.write(msg);
         client.lastTerrainVersion = diffInfo.latestVersion;
-        if (newEvents.length > 0) {
+        if (client.delta) {
+          client.sentInitial = true;
+          client.lastFoodVer = packVers.food;
+          client.lastBroodVer = packVers.brood;
+          client.lastCorpsesVer = packVers.corpses;
+          client.lastChambersVer = packVers.chambers;
+        }
+        if (hasEvents) {
           client.lastEventId = newEvents[newEvents.length - 1].id;
         }
       } catch {
@@ -186,7 +270,7 @@ export function createApp(options = {}) {
           'X-Terrain-Version': String(engine.terrainVersion),
         };
         if (acceptEncoding.includes('gzip')) {
-          const gz = zlib.gzipSync(raw, { level: 5 });
+          const gz = await gzipAsync(raw, { level: 3 });
           headers['Content-Encoding'] = 'gzip';
           headers['Content-Length'] = gz.length;
           res.writeHead(200, headers);
@@ -219,6 +303,12 @@ export function createApp(options = {}) {
         const lastEventParam = Number.parseInt(urlObj.searchParams.get('lastEventId') || '', 10);
         const client = {
           res,
+          delta: urlObj.searchParams.get('delta') === '1',
+          sentInitial: false,
+          lastFoodVer: -1,
+          lastBroodVer: -1,
+          lastCorpsesVer: -1,
+          lastChambersVer: -1,
           lastTerrainVersion: Number.isFinite(clientVersionParam) ? clientVersionParam : engine.terrainVersion,
           lastEventId: Number.isFinite(lastEventParam)
             ? lastEventParam
@@ -346,16 +436,16 @@ export function createApp(options = {}) {
           'Cache-Control': cacheControl,
         };
         if (rawData.length > 8192 && acceptEncoding.includes('gzip') && (ext === '.js' || ext === '.mjs' || ext === '.css' || ext === '.html' || ext === '.json' || ext === '.svg')) {
-          if (isVendor) {
-            let cached = vendorGzipCache.get(fullPath);
-            if (!cached || cached.mtimeMs !== stat.mtimeMs) {
-              cached = { mtimeMs: stat.mtimeMs, buf: zlib.gzipSync(rawData, { level: 6 }) };
-              vendorGzipCache.set(fullPath, cached);
+          let cached = staticGzipCache.get(fullPath);
+          if (!cached || cached.mtimeMs !== stat.mtimeMs) {
+            if (staticGzipCache.size >= MAX_STATIC_GZIP_CACHE) {
+              const firstKey = staticGzipCache.keys().next().value;
+              staticGzipCache.delete(firstKey);
             }
-            body = cached.buf;
-          } else {
-            body = zlib.gzipSync(rawData, { level: 6 });
+            cached = { mtimeMs: stat.mtimeMs, buf: await gzipAsync(rawData, { level: 6 }) };
+            staticGzipCache.set(fullPath, cached);
           }
+          body = cached.buf;
           headers['Content-Encoding'] = 'gzip';
         }
         headers['Content-Length'] = body.length;

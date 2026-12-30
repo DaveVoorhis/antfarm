@@ -22,6 +22,170 @@ export class SimulationEngine {
     this.terrainVersion = 0;
     this._diffLog = [];
     this._dirtySinceSave = false;
+
+    this._packedFood = [];
+    this._foodPackSig = null;
+    this._foodPackVersion = 0;
+    this._packedBrood = [];
+    this._broodPackSig = null;
+    this._broodPackVersion = 0;
+    this._packedCorpses = [];
+    this._corpsesPackSig = null;
+    this._corpsesPackVersion = 0;
+    this._chambersSig = null;
+    this._chambersPackVersion = 0;
+  }
+
+  _resetPackCaches() {
+    this._foodPackSig = null;
+    this._foodPackVersion++;
+    this._broodPackSig = null;
+    this._broodPackVersion++;
+    this._corpsesPackSig = null;
+    this._corpsesPackVersion++;
+    this._chambersSig = null;
+    this._chambersPackVersion++;
+  }
+
+  _getPackedFood() {
+    const food = this.colony.food;
+    const prev = this._foodPackSig;
+    if (prev && prev.length === food.length) {
+      let same = true;
+      for (let i = 0; i < food.length; i++) {
+        const f = food[i];
+        const s = prev[i];
+        if (
+          s.id !== f.id || s.t !== f.type || s.x !== f.x || s.y !== f.y ||
+          s.z !== f.z || s.m !== f.mass || s.mm !== f.maxMass ||
+          s.sp !== f.spoiled || s.sr !== f.stored || s.cb !== f.carriedBy
+        ) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return this._packedFood;
+    }
+    const nextPacked = new Array(food.length);
+    const nextSig = new Array(food.length);
+    for (let i = 0; i < food.length; i++) {
+      const f = food[i];
+      nextPacked[i] = this._packFood(f);
+      nextSig[i] = {
+        id: f.id, t: f.type, x: f.x, y: f.y, z: f.z,
+        m: f.mass, mm: f.maxMass, sp: f.spoiled, sr: f.stored, cb: f.carriedBy,
+      };
+    }
+    this._packedFood = nextPacked;
+    this._foodPackSig = nextSig;
+    this._foodPackVersion++;
+    return nextPacked;
+  }
+
+  _getPackedBrood() {
+    const brood = this.colony.brood;
+    const prev = this._broodPackSig;
+    if (prev && prev.length === brood.length) {
+      let same = true;
+      for (let i = 0; i < brood.length; i++) {
+        const b = brood[i];
+        const s = prev[i];
+        if (
+          s.id !== b.id || s.s !== b.stage || s.x !== b.x || s.y !== b.y ||
+          s.z !== b.z || s.p !== b.progress || s.n !== b.nutrition || s.cb !== b.carriedBy
+        ) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return this._packedBrood;
+    }
+    const nextPacked = new Array(brood.length);
+    const nextSig = new Array(brood.length);
+    for (let i = 0; i < brood.length; i++) {
+      const b = brood[i];
+      nextPacked[i] = this._packBrood(b);
+      nextSig[i] = {
+        id: b.id, s: b.stage, x: b.x, y: b.y, z: b.z,
+        p: b.progress, n: b.nutrition, cb: b.carriedBy,
+      };
+    }
+    this._packedBrood = nextPacked;
+    this._broodPackSig = nextSig;
+    this._broodPackVersion++;
+    return nextPacked;
+  }
+
+  _getPackedCorpses() {
+    const corpses = this.colony.corpses;
+    const prev = this._corpsesPackSig;
+    if (prev && prev.length === corpses.length) {
+      let same = true;
+      for (let i = 0; i < corpses.length; i++) {
+        const c = corpses[i];
+        const s = prev[i];
+        if (
+          s.id !== c.id || s.c !== c.caste || s.x !== c.x || s.y !== c.y ||
+          s.z !== c.z || s.a !== c.angle || s.om !== c.onMidden || s.cb !== c.carriedBy
+        ) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return this._packedCorpses;
+    }
+    const nextPacked = new Array(corpses.length);
+    const nextSig = new Array(corpses.length);
+    for (let i = 0; i < corpses.length; i++) {
+      const c = corpses[i];
+      nextPacked[i] = this._packCorpse(c);
+      nextSig[i] = {
+        id: c.id, c: c.caste, x: c.x, y: c.y, z: c.z,
+        a: c.angle, om: c.onMidden, cb: c.carriedBy,
+      };
+    }
+    this._packedCorpses = nextPacked;
+    this._corpsesPackSig = nextSig;
+    this._corpsesPackVersion++;
+    return nextPacked;
+  }
+
+  _refreshChambersVersion() {
+    const chs = this.world.chambers;
+    const prev = this._chambersSig;
+    if (prev && prev.length === chs.length) {
+      let same = true;
+      for (let i = 0; i < chs.length; i++) {
+        const c = chs[i];
+        const s = prev[i];
+        if (
+          s.id !== c.id || s.type !== c.type || s.x !== c.x || s.y !== c.y ||
+          s.rx !== c.rx || s.ry !== c.ry || s.floorY !== c.floorY
+        ) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return this._chambersPackVersion;
+    }
+    this._chambersSig = chs.map((c) => ({
+      id: c.id, type: c.type, x: c.x, y: c.y, rx: c.rx, ry: c.ry, floorY: c.floorY,
+    }));
+    this._chambersPackVersion++;
+    return this._chambersPackVersion;
+  }
+
+  getPackVersions() {
+    this._getPackedFood();
+    this._getPackedBrood();
+    this._getPackedCorpses();
+    this._refreshChambersVersion();
+    return {
+      food: this._foodPackVersion,
+      brood: this._broodPackVersion,
+      corpses: this._corpsesPackVersion,
+      chambers: this._chambersPackVersion,
+    };
   }
 
   initNewColony(seed = null) {
@@ -37,6 +201,7 @@ export class SimulationEngine {
     this.terrainVersion++;
     this._diffLog = [];
     this._dirtySinceSave = true;
+    this._resetPackCaches();
   }
 
   step(dtSec, wallDate = new Date()) {
@@ -133,9 +298,17 @@ export class SimulationEngine {
     };
   }
 
-  getClientTickPayload(clientTerrainVersion = this.terrainVersion, viewerCount = 0, includeOverlays = false) {
+  getClientTickPayload(clientTerrainVersion = this.terrainVersion, viewerCount = 0, includeOverlays = false, opts = null) {
     const now = new Date();
     const diffInfo = this.getTerrainDiffsSince(clientTerrainVersion);
+    const includeFood = !opts || opts.includeFood !== false;
+    const includeBrood = !opts || opts.includeBrood !== false;
+    const includeCorpses = !opts || opts.includeCorpses !== false;
+    const includeChambers = !opts || opts.includeChambers !== false;
+    const packedFood = this._getPackedFood();
+    const packedBrood = this._getPackedBrood();
+    const packedCorpses = this._getPackedCorpses();
+    this._refreshChambersVersion();
     const payload = {
       t: now.getTime(),
       simTimeSec: this.simTimeSec,
@@ -149,12 +322,12 @@ export class SimulationEngine {
       saveGeneration: this.saveGeneration,
       summary: this.colony.getSummary(this.world),
       ants: this.colony.ants.map((a) => this._packAnt(a)),
-      brood: this.colony.brood.map((b) => this._packBrood(b)),
-      food: this.colony.food.map((f) => this._packFood(f)),
-      corpses: this.colony.corpses.map((c) => this._packCorpse(c)),
-      chambers: this.world.chambers,
       waterDish: this.world.waterDish ? { ...this.world.waterDish } : null,
     };
+    if (includeBrood) payload.brood = packedBrood;
+    if (includeFood) payload.food = packedFood;
+    if (includeCorpses) payload.corpses = packedCorpses;
+    if (includeChambers) payload.chambers = this.world.chambers;
     if (includeOverlays) {
       payload.overlays = this.world.getQuantizedOverlays();
     }
@@ -314,5 +487,6 @@ export class SimulationEngine {
     this.terrainVersion++;
     this._diffLog = [];
     this._dirtySinceSave = false;
+    this._resetPackCaches();
   }
 }

@@ -45,12 +45,20 @@ export class WorldSDF {
     this.soilSdf = new Float32Array(CELL_COUNT);
     const maxDim = Math.max(GRID_W, GRID_H) + 2;
     this._v = new Int32Array(maxDim);
+    this._vVal = new Float64Array(maxDim);
     this._z = new Float32Array(maxDim + 1);
     this._f = new Float32Array(maxDim);
     this._d = new Float32Array(maxDim);
+    this._rowOut = new Int32Array(GRID_W);
+    this._rowIn = new Int32Array(GRID_W);
     this._distOut = new Float32Array(CELL_COUNT);
     this._distIn = new Float32Array(CELL_COUNT);
     this._builtSeq = -1;
+    this._cachedDishBox = null;
+    this._cachedDishX = -1;
+    this._cachedDishW = -1;
+    this._cachedDishH = -1;
+    this._cachedDishSurf = -1;
   }
 
   _isSolidCell(gx, gy) {
@@ -61,78 +69,63 @@ export class WorldSDF {
 
   _edt1d(f, d, n) {
     const v = this._v;
+    const vVal = this._vVal;
     const z = this._z;
     let k = -1;
     for (let q = 0; q < n; q++) {
       const fq = f[q];
       if (fq >= INF) continue;
+      const q2 = fq + q * q;
       if (k < 0) {
         k = 0;
         v[0] = q;
+        vVal[0] = q2;
         z[0] = -INF;
         z[1] = INF;
         continue;
       }
-      const q2 = fq + q * q;
-      let vk = v[k];
-      let s = (q2 - (f[vk] + vk * vk)) / (2 * (q - vk));
+      let s = (q2 - vVal[k]) / (2 * (q - v[k]));
       while (s <= z[k]) {
         k--;
-        vk = v[k];
-        s = (q2 - (f[vk] + vk * vk)) / (2 * (q - vk));
+        s = (q2 - vVal[k]) / (2 * (q - v[k]));
       }
       k++;
       v[k] = q;
+      vVal[k] = q2;
       z[k] = s;
       z[k + 1] = INF;
     }
     if (k < 0) {
-      for (let q = 0; q < n; q++) d[q] = INF;
+      d.fill(INF, 0, n);
       return;
     }
     let idx = 0;
     for (let q = 0; q < n; q++) {
       while (z[idx + 1] < q) idx++;
-      const dq = q - v[idx];
-      d[q] = dq * dq + f[v[idx]];
+      const vi = v[idx];
+      const dq = q - vi;
+      d[q] = dq * dq + f[vi];
     }
   }
 
-  _edt2d(grid, wMinX, wMinY, w, h) {
+  _edt2dCols(grid, wMinX, wMinY, w, h) {
     const f = this._f;
     const d = this._d;
-    // Pass 1: rows (horizontal), skipping all-zero or all-INF uniform rows
-    for (let ly = 0; ly < h; ly++) {
-      const rowOff = (wMinY + ly) * GRID_W + wMinX;
-      let hasZero = false;
-      let hasInf = false;
-      for (let lx = 0; lx < w; lx++) {
-        const val = grid[rowOff + lx];
-        f[lx] = val;
-        if (val === 0) hasZero = true;
-        else hasInf = true;
-      }
-      if (!hasZero || !hasInf) continue;
-      this._edt1d(f, d, w);
-      for (let lx = 0; lx < w; lx++) {
-        grid[rowOff + lx] = d[lx];
-      }
-    }
-    // Pass 2: columns (vertical), skipping all-zero or all-INF uniform columns
+    const baseOff = wMinY * GRID_W + wMinX;
     for (let lx = 0; lx < w; lx++) {
-      const gx = wMinX + lx;
+      const colBase = baseOff + lx;
       let hasFinite = false;
       let hasNonZero = false;
-      for (let ly = 0; ly < h; ly++) {
-        const val = grid[(wMinY + ly) * GRID_W + gx];
+      for (let ly = 0, p = colBase; ly < h; ly++, p += GRID_W) {
+        const val = grid[p];
         f[ly] = val;
         if (val < INF) hasFinite = true;
         if (val !== 0) hasNonZero = true;
       }
       if (!hasFinite || !hasNonZero) continue;
       this._edt1d(f, d, h);
-      for (let ly = 0; ly < h; ly++) {
-        grid[(wMinY + ly) * GRID_W + gx] = d[ly];
+      for (let ly = 0, p = colBase; ly < h; ly++, p += GRID_W) {
+        grid[p] = d[ly];
       }
     }
   }
@@ -152,27 +145,75 @@ export class WorldSDF {
     const soilType = this.world.soilType;
     const distOut = this._distOut;
     const distIn = this._distIn;
+    const rowOut = this._rowOut;
+    const rowIn = this._rowIn;
     const rightBound = GRID_W - 2;
     const botBound = GRID_H - 2;
+    const INF_CELL = GRID_W + GRID_H + 10;
 
     for (let gy = wMinY; gy <= wMaxY; gy++) {
-      const rowOff = gy * GRID_W;
-      const isBot = gy >= botBound;
-      for (let gx = wMinX; gx <= wMaxX; gx++) {
-        const idx = rowOff + gx;
-        const solid = gx < 2 || gx >= rightBound || isBot || soilType[idx] !== SOIL.AIR;
+      const rowStart = gy * GRID_W + wMinX;
+      if (gy >= botBound) {
+        distOut.fill(0, rowStart, rowStart + w);
+        distIn.fill(INF, rowStart, rowStart + w);
+        continue;
+      }
+      let dOut = INF_CELL;
+      let dIn = INF_CELL;
+      let hasSolid = false;
+      let hasAir = false;
+      for (let lx = 0; lx < w; lx++) {
+        const gx = wMinX + lx;
+        const solid = gx < 2 || gx >= rightBound || soilType[rowStart + lx] !== SOIL.AIR;
         if (solid) {
-          distOut[idx] = 0;
-          distIn[idx] = INF;
+          hasSolid = true;
+          dOut = 0;
+          dIn = dIn < INF_CELL ? dIn + 1 : INF_CELL;
         } else {
-          distOut[idx] = INF;
+          hasAir = true;
+          dIn = 0;
+          dOut = dOut < INF_CELL ? dOut + 1 : INF_CELL;
+        }
+        rowOut[lx] = dOut;
+        rowIn[lx] = dIn;
+      }
+      if (!hasAir) {
+        distOut.fill(0, rowStart, rowStart + w);
+        distIn.fill(INF, rowStart, rowStart + w);
+        continue;
+      }
+      if (!hasSolid) {
+        distOut.fill(INF, rowStart, rowStart + w);
+        distIn.fill(0, rowStart, rowStart + w);
+        continue;
+      }
+      let rOut = INF_CELL;
+      let rIn = INF_CELL;
+      for (let lx = w - 1; lx >= 0; lx--) {
+        const idx = rowStart + lx;
+        const lo = rowOut[lx];
+        if (lo === 0) {
+          rOut = 0;
+          distOut[idx] = 0;
+        } else {
+          if (rOut < INF_CELL) rOut++;
+          const m = lo < rOut ? lo : rOut;
+          distOut[idx] = m >= INF_CELL ? INF : m * m;
+        }
+        const li = rowIn[lx];
+        if (li === 0) {
+          rIn = 0;
           distIn[idx] = 0;
+        } else {
+          if (rIn < INF_CELL) rIn++;
+          const m = li < rIn ? li : rIn;
+          distIn[idx] = m >= INF_CELL ? INF : m * m;
         }
       }
     }
 
-    this._edt2d(distOut, wMinX, wMinY, w, h);
-    this._edt2d(distIn, wMinX, wMinY, w, h);
+    this._edt2dCols(distOut, wMinX, wMinY, w, h);
+    this._edt2dCols(distIn, wMinX, wMinY, w, h);
 
     const soilSdf = this.soilSdf;
     const halfCell = 0.5 * CELL_MM;
@@ -180,16 +221,14 @@ export class WorldSDF {
     const maxDistSq = maxDistCells * maxDistCells;
     for (let gy = cMinY; gy <= cMaxY; gy++) {
       const rowOff = gy * GRID_W;
-      const isBot = gy >= botBound;
       for (let gx = cMinX; gx <= cMaxX; gx++) {
         const idx = rowOff + gx;
-        const solid = gx < 2 || gx >= rightBound || isBot || soilType[idx] !== SOIL.AIR;
-        if (solid) {
-          const d2 = distIn[idx];
-          soilSdf[idx] = d2 >= maxDistSq ? -MAX_DIST_MM : -(Math.sqrt(d2) * CELL_MM - halfCell);
+        const dIn = distIn[idx];
+        if (dIn > 0) {
+          soilSdf[idx] = dIn >= maxDistSq ? -MAX_DIST_MM : -(Math.sqrt(dIn) * CELL_MM - halfCell);
         } else {
-          const d2 = distOut[idx];
-          soilSdf[idx] = d2 >= maxDistSq ? MAX_DIST_MM : Math.sqrt(d2) * CELL_MM - halfCell;
+          const dOut = distOut[idx];
+          soilSdf[idx] = dOut >= maxDistSq ? MAX_DIST_MM : Math.sqrt(dOut) * CELL_MM - halfCell;
         }
       }
     }
@@ -265,10 +304,23 @@ export class WorldSDF {
   _getDishBox() {
     const dish = this.world?.waterDish;
     if (!dish) return null;
-    const halfW = dish.widthMM * 0.5;
     const surfY = this.world.getSurfaceYMM(dish.x);
+    if (
+      this._cachedDishBox &&
+      this._cachedDishX === dish.x &&
+      this._cachedDishW === dish.widthMM &&
+      this._cachedDishH === dish.heightMM &&
+      this._cachedDishSurf === surfY
+    ) {
+      return this._cachedDishBox;
+    }
+    const halfW = dish.widthMM * 0.5;
     const rimY = this.world.getWaterDishRimYMM();
-    return {
+    this._cachedDishX = dish.x;
+    this._cachedDishW = dish.widthMM;
+    this._cachedDishH = dish.heightMM;
+    this._cachedDishSurf = surfY;
+    this._cachedDishBox = {
       minX: dish.x - halfW + 0.12,
       maxX: dish.x + halfW - 0.12,
       minY: rimY + 0.08,
@@ -276,6 +328,7 @@ export class WorldSDF {
       minZ: -3.7,
       maxZ: 3.7,
     };
+    return this._cachedDishBox;
   }
 
   _evalRaw(x, y, z, clearance, dishBox, includeGlass, filletMM) {
@@ -308,16 +361,17 @@ export class WorldSDF {
     const glassDist = includeGlass ? GLASS_STAND_Z + clearance - Math.abs(z) : Infinity;
     const dist = includeGlass ? smin(envDist, glassDist, filletMM) : envDist;
 
+    const gradDishBox = dishBox && dishDist <= soilDist + 0.85 ? dishBox : null;
     const h = 0.25;
     const gx =
-      this._evalRaw(x + h, y, z, clearance, dishBox, includeGlass, filletMM) -
-      this._evalRaw(x - h, y, z, clearance, dishBox, includeGlass, filletMM);
+      this._evalRaw(x + h, y, z, clearance, gradDishBox, includeGlass, filletMM) -
+      this._evalRaw(x - h, y, z, clearance, gradDishBox, includeGlass, filletMM);
     const gy =
-      this._evalRaw(x, y + h, z, clearance, dishBox, includeGlass, filletMM) -
-      this._evalRaw(x, y - h, z, clearance, dishBox, includeGlass, filletMM);
-    const gz = includeGlass || dishBox
-      ? this._evalRaw(x, y, z + h, clearance, dishBox, includeGlass, filletMM) -
-        this._evalRaw(x, y, z - h, clearance, dishBox, includeGlass, filletMM)
+      this._evalRaw(x, y + h, z, clearance, gradDishBox, includeGlass, filletMM) -
+      this._evalRaw(x, y - h, z, clearance, gradDishBox, includeGlass, filletMM);
+    const gz = includeGlass || gradDishBox
+      ? this._evalRaw(x, y, z + h, clearance, gradDishBox, includeGlass, filletMM) -
+        this._evalRaw(x, y, z - h, clearance, gradDishBox, includeGlass, filletMM)
       : 0;
     const gLen = Math.sqrt(gx * gx + gy * gy + gz * gz);
     let nx = 0;

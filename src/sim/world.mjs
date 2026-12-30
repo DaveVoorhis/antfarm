@@ -50,6 +50,20 @@ export class World {
     this._sdfDirtyMinY = 0;
     this._sdfDirtyMaxX = GRID_W - 1;
     this._sdfDirtyMaxY = GRID_H - 1;
+    this._natSurfLut = new Float64Array(GRID_W + 1);
+    this._natSurfSeed = null;
+    this._surfByFx = new Float32Array(FIELD_W);
+    const makePheroMeta = () => ({ active: false, minFx: FIELD_W, maxFx: -1, minFy: FIELD_H, maxFy: -1 });
+    this._pheroMeta = {
+      trail: makePheroMeta(),
+      home: makePheroMeta(),
+      brood: makePheroMeta(),
+      alarm: makePheroMeta(),
+    };
+    this._grainVisited = null;
+    this._grainCompVisited = null;
+    this._grainStack = null;
+    this._grainStamp = 0;
   }
 
   cellIndex(gx, gy) {
@@ -791,7 +805,21 @@ export class World {
   }
 
   getNaturalSurfaceYMM(x) {
-    // Baseline natural terrain level ignoring spoil mounds (useful for crater limits)
+    if (this._natSurfSeed !== this.seed) {
+      for (let gx = 0; gx <= GRID_W; gx++) {
+        const xm = gx / CELLS_PER_MM;
+        const n1 = fbm2d(xm * 0.018, 0.5, this.seed + 11, 3) - 0.5;
+        const n2 = fbm2d(xm * 0.06, 2.3, this.seed + 29, 2) - 0.5;
+        this._natSurfLut[gx] = WORLD.SURFACE_Y_MM + n1 * 5.2 + n2 * 1.6;
+      }
+      this._natSurfSeed = this.seed;
+    }
+    if (x >= 0 && x <= WIDTH_MM) {
+      const fx = x * CELLS_PER_MM;
+      const i0 = fx | 0;
+      if (fx === i0) return this._natSurfLut[i0];
+    }
+    // Fallback outside tank bounds
     const n1 = fbm2d(x * 0.018, 0.5, this.seed + 11, 3) - 0.5;
     const n2 = fbm2d(x * 0.06, 2.3, this.seed + 29, 2) - 0.5;
     return WORLD.SURFACE_Y_MM + n1 * 5.2 + n2 * 1.6;
@@ -816,11 +844,60 @@ export class World {
     return a + (b - a) * ty;
   }
 
+  _resetPheroMeta(meta) {
+    meta.active = false;
+    meta.minFx = FIELD_W;
+    meta.maxFx = -1;
+    meta.minFy = FIELD_H;
+    meta.maxFy = -1;
+  }
+
+  _getPheroMetaForField(field) {
+    if (field === this.pheromoneTrail) return this._pheroMeta.trail;
+    if (field === this.pheromoneHome) return this._pheroMeta.home;
+    if (field === this.pheromoneBrood) return this._pheroMeta.brood;
+    if (field === this.pheromoneAlarm) return this._pheroMeta.alarm;
+    return null;
+  }
+
+  _markPheroCell(meta, fx, fy) {
+    if (!meta) return;
+    meta.active = true;
+    if (fx < meta.minFx) meta.minFx = fx;
+    if (fx > meta.maxFx) meta.maxFx = fx;
+    if (fy < meta.minFy) meta.minFy = fy;
+    if (fy > meta.maxFy) meta.maxFy = fy;
+  }
+
+  _recomputePheroMeta(field, meta) {
+    let minFx = FIELD_W, maxFx = -1, minFy = FIELD_H, maxFy = -1;
+    for (let fy = 0; fy < FIELD_H; fy++) {
+      const row = fy * FIELD_W;
+      for (let fx = 0; fx < FIELD_W; fx++) {
+        if (field[row + fx] > 0) {
+          if (fx < minFx) minFx = fx;
+          if (fx > maxFx) maxFx = fx;
+          if (fy < minFy) minFy = fy;
+          if (fy > maxFy) maxFy = fy;
+        }
+      }
+    }
+    meta.active = maxFx >= minFx;
+    meta.minFx = minFx;
+    meta.maxFx = maxFx;
+    meta.minFy = minFy;
+    meta.maxFy = maxFy;
+  }
+
   addField(field, x, y, delta, maxVal = 1.0) {
     const fx = this.mmToFieldX(x);
     const fy = this.mmToFieldY(y);
     const idx = fy * FIELD_W + fx;
-    field[idx] = clamp(field[idx] + delta, 0, maxVal);
+    const next = clamp(field[idx] + delta, 0, maxVal);
+    field[idx] = next;
+    if (next > 0) {
+      this._markPheroCell(this._getPheroMetaForField(field), fx, fy);
+    }
   }
 
   getMoistureMM(x, y) {
@@ -880,6 +957,10 @@ export class World {
     this.pheromoneHome.fill(0);
     this.pheromoneBrood.fill(0);
     this.pheromoneAlarm.fill(0);
+    this._resetPheroMeta(this._pheroMeta.trail);
+    this._resetPheroMeta(this._pheroMeta.home);
+    this._resetPheroMeta(this._pheroMeta.brood);
+    this._resetPheroMeta(this._pheroMeta.alarm);
     this.dirtyCells.clear();
     this.chambers = [];
     this.shaftNodes = [];
@@ -1030,6 +1111,7 @@ export class World {
     const maxFx = this.mmToFieldX(cx + radiusMM);
     const minFy = this.mmToFieldY(cy - radiusMM);
     const maxFy = this.mmToFieldY(cy + radiusMM);
+    const meta = this._getPheroMetaForField(field);
     for (let fy = minFy; fy <= maxFy; fy++) {
       for (let fx = minFx; fx <= maxFx; fx++) {
         const dx = (fx + 0.5) * WORLD.FIELD_MM - cx;
@@ -1038,7 +1120,10 @@ export class World {
         if (d < radiusMM) {
           const idx = fy * FIELD_W + fx;
           const v = val * (1 - d / radiusMM);
-          if (v > field[idx]) field[idx] = v;
+          if (v > field[idx]) {
+            field[idx] = v;
+            if (v > 0) this._markPheroCell(meta, fx, fy);
+          }
         }
       }
     }
@@ -1722,10 +1807,10 @@ export class World {
     if (this._envAccumSec >= 1.0) {
       const step = this._envAccumSec;
       this._envAccumSec = 0;
-      this._stepPheromoneField(this.pheromoneTrail, PHEROMONE_DECAY.trail, 0.08, step);
-      this._stepPheromoneField(this.pheromoneHome, PHEROMONE_DECAY.home, 0.03, step);
-      this._stepPheromoneField(this.pheromoneBrood, PHEROMONE_DECAY.brood, 0.06, step);
-      this._stepPheromoneField(this.pheromoneAlarm, PHEROMONE_DECAY.alarm, 0.22, step);
+      this._stepPheromoneField(this.pheromoneTrail, PHEROMONE_DECAY.trail, 0.08, step, this._pheroMeta.trail);
+      this._stepPheromoneField(this.pheromoneHome, PHEROMONE_DECAY.home, 0.03, step, this._pheroMeta.home);
+      this._stepPheromoneField(this.pheromoneBrood, PHEROMONE_DECAY.brood, 0.06, step, this._pheroMeta.brood);
+      this._stepPheromoneField(this.pheromoneAlarm, PHEROMONE_DECAY.alarm, 0.22, step, this._pheroMeta.alarm);
       this._stepMoistureField(step, tempC);
       if (this.waterDish) {
         const dishTemp = clamp((tempC - 12) / 10, 0.4, 1.9);
@@ -1742,23 +1827,30 @@ export class World {
     if (this._settleAccumSec >= 4.0) {
       this._settleAccumSec = 0;
       this._stepLooseSpoilSettling();
-      if (this._terrainChangeSeq !== this._lastGrainSettleSeq) {
+      if (this._sdfChangeSeq !== this._lastGrainSettleSeq) {
         this.settleDetachedSoilGrains(true);
       }
     }
   }
 
-  _stepPheromoneField(field, decayPerSec, diffuseRatePerSec, dtSec) {
+  _stepPheromoneField(field, decayPerSec, diffuseRatePerSec, dtSec, meta = null) {
+    if (meta && !meta.active) return;
     const decayFactor = Math.exp(-decayPerSec * dtSec);
     // Clamp diffusion alpha for numerical stability across large dt steps
     const alpha = Math.min(0.22, diffuseRatePerSec * dtSec);
     const out = this._scratchField;
 
-    for (let fy = 0; fy < FIELD_H; fy++) {
+    const x0 = meta ? Math.max(0, meta.minFx - 1) : 0;
+    const x1 = meta ? Math.min(FIELD_W - 1, meta.maxFx + 1) : FIELD_W - 1;
+    const y0 = meta ? Math.max(0, meta.minFy - 1) : 0;
+    const y1 = meta ? Math.min(FIELD_H - 1, meta.maxFy + 1) : FIELD_H - 1;
+
+    let nMinFx = FIELD_W, nMaxFx = -1, nMinFy = FIELD_H, nMaxFy = -1;
+    for (let fy = y0; fy <= y1; fy++) {
       const row = fy * FIELD_W;
       const up = fy > 0 ? row - FIELD_W : row;
       const dn = fy < FIELD_H - 1 ? row + FIELD_W : row;
-      for (let fx = 0; fx < FIELD_W; fx++) {
+      for (let fx = x0; fx <= x1; fx++) {
         const idx = row + fx;
         const c = field[idx];
         const l = fx > 0 ? field[idx - 1] : c;
@@ -1767,11 +1859,30 @@ export class World {
         const d = field[dn + fx];
         const avg = (l + r + u + d) * 0.25;
         let next = (c + (avg - c) * alpha) * decayFactor;
-        if (next < 1e-4) next = 0;
+        if (next < 1e-4) {
+          next = 0;
+        } else {
+          if (fx < nMinFx) nMinFx = fx;
+          if (fx > nMaxFx) nMaxFx = fx;
+          if (fy < nMinFy) nMinFy = fy;
+          if (fy > nMaxFy) nMaxFy = fy;
+        }
         out[idx] = next;
       }
     }
-    field.set(out);
+    if (meta) {
+      for (let fy = y0; fy <= y1; fy++) {
+        const row = fy * FIELD_W;
+        field.set(out.subarray(row + x0, row + x1 + 1), row + x0);
+      }
+      meta.active = nMaxFx >= nMinFx;
+      meta.minFx = nMinFx;
+      meta.maxFx = nMaxFx;
+      meta.minFy = nMinFy;
+      meta.maxFy = nMaxFy;
+    } else {
+      field.set(out);
+    }
   }
 
   _stepMoistureField(dtSec, tempC) {
@@ -1782,14 +1893,25 @@ export class World {
     const diffAlpha = Math.min(0.18, 0.00055 * dtSec);
     const gravPerSec = Math.min(0.02, 0.000045 * dtSec);
     const out = this._scratchField;
+    const surfByFx = this._surfByFx;
+    let minSurf = HEIGHT_MM;
+    for (let fx = 0; fx < FIELD_W; fx++) {
+      const xMM = (fx + 0.5) * WORLD.FIELD_MM;
+      const s = this.surfaceY[clamp(Math.floor(xMM * CELLS_PER_MM), 0, GRID_W - 1)];
+      surfByFx[fx] = s;
+      if (s < minSurf) minSurf = s;
+    }
+    const minSurfFy = Math.max(0, Math.floor((minSurf - 1.5) / WORLD.FIELD_MM));
+    if (minSurfFy > 0) {
+      out.fill(0, 0, minSurfFy * FIELD_W);
+    }
 
-    for (let fy = 0; fy < FIELD_H; fy++) {
+    for (let fy = minSurfFy; fy < FIELD_H; fy++) {
       const yMM = (fy + 0.5) * WORLD.FIELD_MM;
       const row = fy * FIELD_W;
       for (let fx = 0; fx < FIELD_W; fx++) {
-        const xMM = (fx + 0.5) * WORLD.FIELD_MM;
         const idx = row + fx;
-        const surf = this.surfaceY[clamp(Math.floor(xMM * CELLS_PER_MM), 0, GRID_W - 1)];
+        const surf = surfByFx[fx];
         if (yMM < surf - 1.5) {
           out[idx] = 0;
           continue;
@@ -1863,27 +1985,41 @@ export class World {
   }
 
   settleDetachedSoilGrains(recordDirty = true, maxGrainCells = 14) {
-    const visited = new Uint8Array(CELL_COUNT);
-    const stack = new Int32Array(CELL_COUNT);
+    if (!this._grainVisited) {
+      this._grainVisited = new Uint16Array(CELL_COUNT);
+      this._grainCompVisited = new Uint16Array(CELL_COUNT);
+      this._grainStack = new Int32Array(CELL_COUNT);
+      this._grainStamp = 0;
+    }
+    this._grainStamp++;
+    if (this._grainStamp >= 65535) {
+      this._grainVisited.fill(0);
+      this._grainCompVisited.fill(0);
+      this._grainStamp = 1;
+    }
+    const stamp = this._grainStamp;
+    const visited = this._grainVisited;
+    const compVisited = this._grainCompVisited;
+    const stack = this._grainStack;
     let sp = 0;
 
     // Seed flood-fill from grounded tank boundaries (bottom, left, right)
     for (let gx = 0; gx < GRID_W; gx++) {
       const idx = (GRID_H - 1) * GRID_W + gx;
-      if (this.soilType[idx] !== SOIL.AIR && !visited[idx]) {
-        visited[idx] = 1;
+      if (this.soilType[idx] !== SOIL.AIR && visited[idx] !== stamp) {
+        visited[idx] = stamp;
         stack[sp++] = idx;
       }
     }
     for (let gy = 0; gy < GRID_H; gy++) {
       const lIdx = gy * GRID_W;
-      if (this.soilType[lIdx] !== SOIL.AIR && !visited[lIdx]) {
-        visited[lIdx] = 1;
+      if (this.soilType[lIdx] !== SOIL.AIR && visited[lIdx] !== stamp) {
+        visited[lIdx] = stamp;
         stack[sp++] = lIdx;
       }
       const rIdx = gy * GRID_W + (GRID_W - 1);
-      if (this.soilType[rIdx] !== SOIL.AIR && !visited[rIdx]) {
-        visited[rIdx] = 1;
+      if (this.soilType[rIdx] !== SOIL.AIR && visited[rIdx] !== stamp) {
+        visited[rIdx] = stamp;
         stack[sp++] = rIdx;
       }
     }
@@ -1892,38 +2028,43 @@ export class World {
       const cur = stack[--sp];
       const gx = cur % GRID_W;
       const gy = (cur - gx) / GRID_W;
-      if (gx > 0 && this.soilType[cur - 1] !== SOIL.AIR && !visited[cur - 1]) {
-        visited[cur - 1] = 1;
+      if (gx > 0 && this.soilType[cur - 1] !== SOIL.AIR && visited[cur - 1] !== stamp) {
+        visited[cur - 1] = stamp;
         stack[sp++] = cur - 1;
       }
-      if (gx + 1 < GRID_W && this.soilType[cur + 1] !== SOIL.AIR && !visited[cur + 1]) {
-        visited[cur + 1] = 1;
+      if (gx + 1 < GRID_W && this.soilType[cur + 1] !== SOIL.AIR && visited[cur + 1] !== stamp) {
+        visited[cur + 1] = stamp;
         stack[sp++] = cur + 1;
       }
-      if (gy > 0 && this.soilType[cur - GRID_W] !== SOIL.AIR && !visited[cur - GRID_W]) {
-        visited[cur - GRID_W] = 1;
+      if (gy > 0 && this.soilType[cur - GRID_W] !== SOIL.AIR && visited[cur - GRID_W] !== stamp) {
+        visited[cur - GRID_W] = stamp;
         stack[sp++] = cur - GRID_W;
       }
-      if (gy + 1 < GRID_H && this.soilType[cur + GRID_W] !== SOIL.AIR && !visited[cur + GRID_W]) {
-        visited[cur + GRID_W] = 1;
+      if (gy + 1 < GRID_H && this.soilType[cur + GRID_W] !== SOIL.AIR && visited[cur + GRID_W] !== stamp) {
+        visited[cur + GRID_W] = stamp;
         stack[sp++] = cur + GRID_W;
       }
     }
 
-    const compVisited = new Uint8Array(CELL_COUNT);
+    let minSurfGy = GRID_H;
+    for (let gx = 0; gx < GRID_W; gx++) {
+      const sg = Math.floor(this.surfaceY[gx] * CELLS_PER_MM);
+      if (sg < minSurfGy) minSurfGy = sg;
+    }
+    const scanStartGy = Math.max(0, minSurfGy - 2);
     const affectedCols = new Set();
     let settled = 0;
 
-    for (let gy = 0; gy < GRID_H - 1; gy++) {
+    for (let gy = scanStartGy; gy < GRID_H - 1; gy++) {
       const row = gy * GRID_W;
       for (let gx = 1; gx < GRID_W - 1; gx++) {
         const start = row + gx;
-        if (this.soilType[start] === SOIL.AIR || visited[start] || compVisited[start]) continue;
+        if (this.soilType[start] === SOIL.AIR || visited[start] === stamp || compVisited[start] === stamp) continue;
 
         const comp = [];
         let hasCohesiveRock = false;
         const q = [start];
-        compVisited[start] = 1;
+        compVisited[start] = stamp;
         while (q.length > 0) {
           const cur = q.pop();
           const t = this.soilType[cur];
@@ -1931,20 +2072,20 @@ export class World {
           comp.push(cur);
           const cx = cur % GRID_W;
           const cy = (cur - cx) / GRID_W;
-          if (cx > 0 && this.soilType[cur - 1] !== SOIL.AIR && !visited[cur - 1] && !compVisited[cur - 1]) {
-            compVisited[cur - 1] = 1;
+          if (cx > 0 && this.soilType[cur - 1] !== SOIL.AIR && visited[cur - 1] !== stamp && compVisited[cur - 1] !== stamp) {
+            compVisited[cur - 1] = stamp;
             q.push(cur - 1);
           }
-          if (cx + 1 < GRID_W && this.soilType[cur + 1] !== SOIL.AIR && !visited[cur + 1] && !compVisited[cur + 1]) {
-            compVisited[cur + 1] = 1;
+          if (cx + 1 < GRID_W && this.soilType[cur + 1] !== SOIL.AIR && visited[cur + 1] !== stamp && compVisited[cur + 1] !== stamp) {
+            compVisited[cur + 1] = stamp;
             q.push(cur + 1);
           }
-          if (cy > 0 && this.soilType[cur - GRID_W] !== SOIL.AIR && !visited[cur - GRID_W] && !compVisited[cur - GRID_W]) {
-            compVisited[cur - GRID_W] = 1;
+          if (cy > 0 && this.soilType[cur - GRID_W] !== SOIL.AIR && visited[cur - GRID_W] !== stamp && compVisited[cur - GRID_W] !== stamp) {
+            compVisited[cur - GRID_W] = stamp;
             q.push(cur - GRID_W);
           }
-          if (cy + 1 < GRID_H && this.soilType[cur + GRID_W] !== SOIL.AIR && !visited[cur + GRID_W] && !compVisited[cur + GRID_W]) {
-            compVisited[cur + GRID_W] = 1;
+          if (cy + 1 < GRID_H && this.soilType[cur + GRID_W] !== SOIL.AIR && visited[cur + GRID_W] !== stamp && compVisited[cur + GRID_W] !== stamp) {
+            compVisited[cur + GRID_W] = stamp;
             q.push(cur + GRID_W);
           }
         }
@@ -2002,8 +2143,8 @@ export class World {
           if (this.soilType[landGy * GRID_W + landGx] === SOIL.AIR) {
             const landIdx = landGy * GRID_W + landGx;
             this._setCell(landGx, landGy, placeType, g.variant, recordDirty);
-            visited[landIdx] = 1;
-            compVisited[landIdx] = 1;
+            visited[landIdx] = stamp;
+            compVisited[landIdx] = stamp;
             affectedCols.add(landGx);
           }
           settled++;
@@ -2014,7 +2155,7 @@ export class World {
     for (const gx of affectedCols) {
       this.recomputeSurfaceColumn(gx);
     }
-    this._lastGrainSettleSeq = this._terrainChangeSeq;
+    this._lastGrainSettleSeq = this._sdfChangeSeq;
     return settled;
   }
 
@@ -2108,6 +2249,11 @@ export class World {
     readF32(this.pheromoneHome);
     readF32(this.pheromoneBrood);
     readF32(this.pheromoneAlarm);
+
+    this._recomputePheroMeta(this.pheromoneTrail, this._pheroMeta.trail);
+    this._recomputePheroMeta(this.pheromoneHome, this._pheroMeta.home);
+    this._recomputePheroMeta(this.pheromoneBrood, this._pheroMeta.brood);
+    this._recomputePheroMeta(this.pheromoneAlarm, this._pheroMeta.alarm);
 
     this.dirtyCells.clear();
     this.recomputeSurfaceProfile();

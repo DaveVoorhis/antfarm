@@ -399,7 +399,7 @@ function connectSSE() {
     eventSource.close();
     eventSource = null;
   }
-  const url = `/api/stream?terrainVersion=${state.terrainVersion}`;
+  const url = `/api/stream?terrainVersion=${state.terrainVersion}&delta=1`;
   eventSource = new EventSource(url);
 
   eventSource.onopen = () => {
@@ -417,24 +417,32 @@ function connectSSE() {
 
     setConnected(true);
     state.env = payload.env || state.env;
-    state.brood = payload.brood || state.brood;
-    const incomingFood = payload.food || state.food;
+    if (payload.brood !== undefined) state.brood = payload.brood;
     const payloadTick = typeof payload.tickCount === 'number' ? payload.tickCount : state.lastTickCount;
-    if (state.pendingFood.size > 0) {
-      const seenIds = new Set(incomingFood.map((f) => f.id));
-      const merged = incomingFood.slice();
+    if (payload.food !== undefined) {
+      const incomingFood = payload.food;
+      if (state.pendingFood.size > 0) {
+        const seenIds = new Set(incomingFood.map((f) => f.id));
+        const merged = incomingFood.slice();
+        for (const [id, entry] of state.pendingFood) {
+          if (seenIds.has(id) || payloadTick > entry.createdAtTick) {
+            state.pendingFood.delete(id);
+          } else {
+            merged.push(entry.item);
+          }
+        }
+        state.food = merged;
+      } else {
+        state.food = incomingFood;
+      }
+    } else if (state.pendingFood.size > 0) {
       for (const [id, entry] of state.pendingFood) {
-        if (seenIds.has(id) || payloadTick > entry.createdAtTick) {
+        if (payloadTick > entry.createdAtTick + 4) {
           state.pendingFood.delete(id);
-        } else {
-          merged.push(entry.item);
         }
       }
-      state.food = merged;
-    } else {
-      state.food = incomingFood;
     }
-    state.corpses = payload.corpses || state.corpses;
+    if (payload.corpses !== undefined) state.corpses = payload.corpses;
     if (payload.waterDish) state.waterDish = payload.waterDish;
     if (typeof payload.tickCount === 'number' && payload.tickCount === state.lastTickCount) {
       return;
@@ -603,7 +611,10 @@ function lerpAngle(a, b, t) {
   return a + angleDiff(a, b) * t;
 }
 
-function slerpQuat(q0, q1, t) {
+const interpAntCache = new Map();
+const interpAntList = [];
+
+function slerpQuatInto(out, q0, q1, t) {
   const u = Math.max(0, Math.min(1, t));
   let x1 = q1[0];
   let y1 = q1[1];
@@ -637,8 +648,11 @@ function slerpQuat(q0, q1, t) {
     qz = q0[2] * s0 + z1 * s1;
     qw = q0[3] * s0 + w1 * s1;
   }
-  const len = Math.hypot(qx, qy, qz, qw) || 1;
-  return [qx / len, qy / len, qz / len, qw / len];
+  const len = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) || 1;
+  out[0] = qx / len;
+  out[1] = qy / len;
+  out[2] = qz / len;
+  out[3] = qw / len;
 }
 
 function getInterpolatedAnt(curr, alpha) {
@@ -674,25 +688,56 @@ function getInterpolatedAnt(curr, alpha) {
     Math.abs(cz - pz) > 1.8 ||
     (prev.sf === 1 && curr.sf === -1) ||
     (prev.sf === -1 && curr.sf === 1);
-  const out = {
-    ...curr,
-    x: prev.x + (curr.x - prev.x) * alpha,
-    y: prev.y + (curr.y - prev.y) * alpha,
-    z: zJump ? cz : pz + (cz - pz) * alpha,
-    a: midFlip ? curr.a : lerpAngle(prev.a, curr.a, alpha),
-    ha: midFlip ? (curr.ha ?? curr.a) : lerpAngle(prev.ha ?? prev.a, curr.ha ?? curr.a, alpha),
-    ga: midFlip ? (curr.ga ?? curr.a) : lerpAngle(prev.ga ?? prev.a, curr.ga ?? curr.a, alpha),
-    lp: prev.lp + (curr.lp - prev.lp) * alpha,
-    tp,
-  };
+
+  let slot = interpAntCache.get(curr.id);
+  if (!slot) {
+    slot = { out: {}, q: [0, 0, 0, 1] };
+    interpAntCache.set(curr.id, slot);
+  }
+  const out = slot.out;
+  out.id = curr.id;
+  out.c = curr.c;
+  out.x = prev.x + (curr.x - prev.x) * alpha;
+  out.y = prev.y + (curr.y - prev.y) * alpha;
+  out.z = zJump ? cz : pz + (cz - pz) * alpha;
+  out.a = midFlip ? curr.a : lerpAngle(prev.a, curr.a, alpha);
+  out.fl = curr.fl;
+  out.ha = midFlip ? (curr.ha ?? curr.a) : lerpAngle(prev.ha ?? prev.a, curr.ha ?? curr.a, alpha);
+  out.ga = midFlip ? (curr.ga ?? curr.a) : lerpAngle(prev.ga ?? prev.a, curr.ga ?? curr.a, alpha);
+  out.sp = curr.sp;
+  out.lp = prev.lp + (curr.lp - prev.lp) * alpha;
+  out.tp = tp;
+  out.age = curr.age;
+  out.e = curr.e;
+  out.cc = curr.cc;
+  out.cp = curr.cp;
+  out.h = curr.h;
+  out.st = curr.st;
+  out.ca = curr.ca;
+  out.cm = curr.cm;
+  out.pid = curr.pid;
+  out.isCallow = curr.isCallow;
+  out.al = curr.al;
+  out.pa = curr.pa;
+  out.sf = curr.sf;
+  out.fe = curr.fe;
+  out.tfr = curr.tfr;
+  out.tfk = curr.tfk;
+
   if (Array.isArray(prev.q) && prev.q.length === 4 && Array.isArray(curr.q) && curr.q.length === 4) {
-    out.q = zJump ? curr.q : slerpQuat(prev.q, curr.q, alpha);
-  }
-  for (const k of ['hb', 'gb', 'hy', 'gy']) {
-    if (Number.isFinite(prev[k]) && Number.isFinite(curr[k])) {
-      out[k] = prev[k] + (curr[k] - prev[k]) * alpha;
+    if (zJump) {
+      out.q = curr.q;
+    } else {
+      slerpQuatInto(slot.q, prev.q, curr.q, alpha);
+      out.q = slot.q;
     }
+  } else {
+    out.q = curr.q;
   }
+  out.hb = Number.isFinite(prev.hb) && Number.isFinite(curr.hb) ? prev.hb + (curr.hb - prev.hb) * alpha : curr.hb;
+  out.gb = Number.isFinite(prev.gb) && Number.isFinite(curr.gb) ? prev.gb + (curr.gb - prev.gb) * alpha : curr.gb;
+  out.hy = Number.isFinite(prev.hy) && Number.isFinite(curr.hy) ? prev.hy + (curr.hy - prev.hy) * alpha : curr.hy;
+  out.gy = Number.isFinite(prev.gy) && Number.isFinite(curr.gy) ? prev.gy + (curr.gy - prev.gy) * alpha : curr.gy;
   if (
     prev.st === 'TROPHALLAXIS' &&
     curr.st === 'TROPHALLAXIS' &&
@@ -701,6 +746,8 @@ function getInterpolatedAnt(curr, alpha) {
     Number.isFinite(curr.tfp)
   ) {
     out.tfp = prev.tfp + (curr.tfp - prev.tfp) * alpha;
+  } else {
+    out.tfp = curr.tfp;
   }
   if (tp >= 0) {
     out.td = td;
@@ -709,6 +756,13 @@ function getInterpolatedAnt(curr, alpha) {
     out.tfl = tfl;
     out.ta = ta;
     out.tr = tr;
+  } else {
+    out.td = undefined;
+    out.tf = undefined;
+    out.tt = undefined;
+    out.tfl = undefined;
+    out.ta = undefined;
+    out.tr = undefined;
   }
   return out;
 }
@@ -722,14 +776,19 @@ function renderOnce(nowMs) {
   const timeSec = nowMs * 0.001;
   const alpha = Math.max(0, Math.min(1, (nowMs - state.lastFrameAt) / Math.max(25, state.frameIntervalMs)));
 
-  const ants = [];
+  interpAntList.length = 0;
   for (const raw of state.currAnts.values()) {
-    ants.push(getInterpolatedAnt(raw, alpha));
+    interpAntList.push(getInterpolatedAnt(raw, alpha));
+  }
+  if (interpAntCache.size > state.currAnts.size * 2 + 32) {
+    for (const id of interpAntCache.keys()) {
+      if (!state.currAnts.has(id)) interpAntCache.delete(id);
+    }
   }
 
   sceneWorld.updateReticle(camConfig.cameraMode ? null : state.tool, state.hoverMM, state.waterDish);
   sceneWorld.renderFrame({
-    ants,
+    ants: interpAntList,
     brood: state.brood,
     food: state.food,
     corpses: state.corpses,

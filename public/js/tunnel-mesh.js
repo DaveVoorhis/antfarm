@@ -1,5 +1,5 @@
 import * as THREE from './vendor/three.module.js';
-import { variantBaseRGB } from './textures.js';
+import { VARIANT_RGB_LUT } from './textures.js';
 import { applySoilMicroDetail } from './soil-detail.js';
 
 const SOIL_AIR = 0;
@@ -176,7 +176,10 @@ export class TunnelWallMesh {
           g = base * (huePick === 0 ? 0.98 : huePick === 1 ? 0.98 : 0.93);
           b = base * (huePick === 0 ? 0.85 : huePick === 1 ? 0.91 : 0.92);
         } else {
-          [r, g, b] = variantBaseRGB(v);
+          const vo = v * 3;
+          r = VARIANT_RGB_LUT[vo];
+          g = VARIANT_RGB_LUT[vo + 1];
+          b = VARIANT_RGB_LUT[vo + 2];
         }
         sumR += r * wt;
         sumG += g * wt;
@@ -216,7 +219,10 @@ export class TunnelWallMesh {
               g = base * (huePick === 0 ? 0.98 : huePick === 1 ? 0.98 : 0.93);
               b = base * (huePick === 0 ? 0.85 : huePick === 1 ? 0.91 : 0.92);
             } else {
-              [r, g, b] = variantBaseRGB(v);
+              const vo = v * 3;
+              r = VARIANT_RGB_LUT[vo];
+              g = VARIANT_RGB_LUT[vo + 1];
+              b = VARIANT_RGB_LUT[vo + 2];
             }
           }
         }
@@ -266,12 +272,87 @@ export class TunnelWallMesh {
     const occY1 = loopGy1 + 2;
     const lw = occX1 - occX0 + 1;
     const lh = occY1 - occY0 + 1;
+
+    // Fast uniform-solid / uniform-air skip including the 2-cell Gaussian filter apron
+    const soilType = this.terrainMaps.soilType;
+    const gW = this.gridW;
+    const gH = this.gridH;
+    const chkY0 = occY0 - 2;
+    const chkY1 = occY1 + 2;
+    const chkX0 = occX0 - 2;
+    const chkX1 = occX1 + 2;
+    const firstSolid = chkY0 < 0 ? 0 : chkY0 >= gH ? 1 : soilType[chkY0 * gW + Math.max(0, Math.min(gW - 1, chkX0))] !== SOIL_AIR ? 1 : 0;
+    let uniform = true;
+    for (let gy = chkY0; gy <= chkY1 && uniform; gy++) {
+      if (gy < 0) {
+        if (firstSolid !== 0) uniform = false;
+        continue;
+      }
+      if (gy >= gH) {
+        if (firstSolid !== 1) uniform = false;
+        continue;
+      }
+      const row = gy * gW;
+      for (let gx = chkX0; gx <= chkX1; gx++) {
+        const cx = gx < 0 ? 0 : gx >= gW ? gW - 1 : gx;
+        const s = soilType[row + cx] !== SOIL_AIR ? 1 : 0;
+        if (s !== firstSolid) {
+          uniform = false;
+          break;
+        }
+      }
+    }
+    if (uniform) {
+      const chunkIdx = cy * this.chunksX + cx;
+      const existing = this.chunks[chunkIdx];
+      if (existing) {
+        this.group.remove(existing);
+        existing.geometry.dispose();
+        this.chunks[chunkIdx] = null;
+      }
+      return;
+    }
+
+    // Separable 2-pass 5x5 Gaussian smoothed occupancy
+    const hRows = lh + 4;
+    const horiz = new Float32Array(lw * hRows);
+    for (let hy = 0; hy < hRows; hy++) {
+      const gy = occY0 - 2 + hy;
+      const hRow = hy * lw;
+      if (gy < 0) {
+        horiz.fill(0, hRow, hRow + lw);
+      } else if (gy >= gH) {
+        horiz.fill(16, hRow, hRow + lw);
+      } else {
+        const sRow = gy * gW;
+        for (let lx = 0; lx < lw; lx++) {
+          const gx = occX0 + lx;
+          let sum = 0;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = gx + dx;
+            const cxN = nx < 0 ? 0 : nx >= gW ? gW - 1 : nx;
+            if (soilType[sRow + cxN] !== SOIL_AIR) sum += GAUSS_W[dx + 2];
+          }
+          horiz[hRow + lx] = sum;
+        }
+      }
+    }
     const occ = new Float32Array(lw * lh);
     for (let ly = 0; ly < lh; ly++) {
-      const gy = occY0 + ly;
-      const row = ly * lw;
+      const outRow = ly * lw;
+      const r0 = ly * lw;
+      const r1 = r0 + lw;
+      const r2 = r1 + lw;
+      const r3 = r2 + lw;
+      const r4 = r3 + lw;
       for (let lx = 0; lx < lw; lx++) {
-        occ[row + lx] = this._smoothedOcc(occX0 + lx, gy);
+        occ[outRow + lx] = (
+          horiz[r0 + lx] +
+          horiz[r1 + lx] * 4 +
+          horiz[r2 + lx] * 6 +
+          horiz[r3 + lx] * 4 +
+          horiz[r4 + lx]
+        ) / 256;
       }
     }
 
@@ -347,7 +428,10 @@ export class TunnelWallMesh {
       }
     };
 
-    const keyOf = (x, y, z) => `${Math.round(x * 200)},${Math.round(y * 200)},${Math.round(z * 200)}`;
+    const keyOf = (x, y, z) =>
+      (Math.round(x * 200) + 65536) * 536870912 +
+      (Math.round(y * 200) + 65536) * 4096 +
+      (Math.round(z * 200) + 2048);
 
     const addNormal = (key, nx, ny, nz) => {
       let acc = normalAccum.get(key);
